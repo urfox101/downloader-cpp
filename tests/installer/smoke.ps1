@@ -31,10 +31,13 @@ function Invoke-Inno([string]$Executable, [string[]]$Arguments) {
     }
 }
 
-function Assert-UserPath($Expected, [string]$Phase) {
+function Assert-UserPath($Expected, $ExpectedKind, [string]$Phase) {
     $actualPath = $pathKey.GetValue('Path', $null, $registryOptions)
     if ($actualPath -cne $Expected) {
         throw "User PATH differs from the expected registry value after $Phase."
+    }
+    if ($null -ne $Expected -and $pathKey.GetValueKind('Path') -ne $ExpectedKind) {
+        throw "User PATH registry type differs from the expected $ExpectedKind after $Phase."
     }
 }
 
@@ -43,23 +46,30 @@ try {
         throw 'The disposable runner already has a Downloader C++ installation or PATH ownership record.'
     }
 
-    foreach ($scenario in @('opt-out', 'opt-in', 'pre-existing', 'path-absent')) {
+    foreach ($scenario in @('opt-out', 'opt-in', 'pre-existing', 'path-absent', 'literal-path')) {
         $installDir = Join-Path $root "Installed App $scenario"
         $uninstaller = Join-Path $installDir 'unins000.exe'
         $before = switch ($scenario) {
             'pre-existing' { "$testPath;$installDir" }
             'path-absent' { $null }
+            'literal-path' { '%USERPROFILE%\Literal Path;' + $testPath }
             default { $testPath }
         }
         $afterInstall = switch ($scenario) {
             'opt-in' { "$before;$installDir" }
+            'literal-path' { "$before;$installDir" }
             'path-absent' { $installDir }
             default { $before }
+        }
+        $pathKind = if ($scenario -eq 'literal-path') {
+            [Microsoft.Win32.RegistryValueKind]::String
+        } else {
+            [Microsoft.Win32.RegistryValueKind]::ExpandString
         }
         if ($null -eq $before) {
             $pathKey.DeleteValue('Path', $false)
         } else {
-            $pathKey.SetValue('Path', $before, [Microsoft.Win32.RegistryValueKind]::ExpandString)
+            $pathKey.SetValue('Path', $before, $pathKind)
         }
         $taskArgs = @()
         if ($scenario -ne 'opt-out') { $taskArgs += '/TASKS=addtopath' }
@@ -70,7 +80,7 @@ try {
             $language = if ($scenario -eq 'opt-in') { 'chinesetraditional' } else { 'english' }
             Invoke-Inno $Installer ($silent + $taskArgs + @('/CURRENTUSER', "/LANG=$language",
                     ('/DIR="{0}"' -f $installDir), ('/LOG="{0}"' -f $installLog)))
-            Assert-UserPath $afterInstall "$scenario install"
+            Assert-UserPath $afterInstall $pathKind "$scenario install"
             $registeredVersion = Get-ItemPropertyValue -LiteralPath $uninstallKey -Name DisplayVersion
             if ($registeredVersion -ne $Version) {
                 throw "Unexpected installed version $registeredVersion (expected $Version)."
@@ -81,7 +91,8 @@ try {
                 $builtHash = (Get-FileHash -LiteralPath (Join-Path $PayloadDir $name)).Hash
                 if ($installedHash -ne $builtHash) { throw "Installed payload differs from build for $name." }
             }
-            foreach ($name in @('README.md', 'LICENSE.txt', 'THIRD-PARTY-NOTICES.txt', 'extension\background.js', 'extension\_locales\zh_TW\messages.json')) {
+            foreach ($name in @('README.md', 'LICENSE.txt', 'THIRD-PARTY-NOTICES.txt', 'LICENSE-Inno-Setup.txt',
+                    'extension\background.js', 'extension\_locales\zh_TW\messages.json')) {
                 if (-not (Test-Path -LiteralPath (Join-Path $installDir $name) -PathType Leaf)) {
                     throw "Installed payload is missing $name."
                 }
@@ -107,7 +118,7 @@ try {
             (Test-Path -LiteralPath $pathOwnerKey)) {
             throw "Uninstall cleanup is incomplete after $scenario."
         }
-        Assert-UserPath $before "$scenario uninstall"
+        Assert-UserPath $before $pathKind "$scenario uninstall"
         Write-Host "Verified install, uninstall, and PATH lifecycle for $scenario."
     }
 } finally {

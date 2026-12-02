@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'release/**']
   pull_request:
   merge_group:
 
@@ -76,6 +76,20 @@ jobs:
           ./scripts/build-installer.ps1 -SrcDir $buildDir -AppVersion $version
           $installer = (Resolve-Path -LiteralPath dist/downloader-cpp-setup-windows-x64.exe).Path
           ./tests/installer/smoke.ps1 -Installer $installer -PayloadDir $buildDir -Version $version
+      - name: Open both installer license dialogs
+        id: wizard
+        shell: pwsh
+        timeout-minutes: 4
+        run: |
+          $installer = (Resolve-Path -LiteralPath dist/downloader-cpp-setup-windows-x64.exe).Path
+          ./tests/installer/inspect-wizard.ps1 -Installer $installer -OutputDir (Join-Path $env:RUNNER_TEMP 'downloader-wizard')
+      - name: Upload wizard screenshots
+        if: ${{ !cancelled() && steps.wizard.outcome != 'skipped' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: windows-installer-wizard
+          path: ${{ runner.temp }}/downloader-wizard/
+          if-no-files-found: error
       - name: Upload tested installer
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:

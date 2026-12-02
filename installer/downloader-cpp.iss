@@ -80,6 +80,44 @@ const
   InstallerKey = 'Software\urfox101\Downloader C++ Setup';
   PathOwnerValue = 'AddedPath';
   CreatedPathValue = 'CreatedPathValue';
+  CurrentUserHandle = -2147483647;  { Win32 HKEY_CURRENT_USER }
+  ReadRawStringType = $10000006;  { RRF_NOEXPAND | RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ }
+  RegistryValueMissing = 2;  { ERROR_FILE_NOT_FOUND }
+  RegistryString = 1;  { REG_SZ }
+  RegistryExpandString = 2;  { REG_EXPAND_SZ }
+
+function GetRegistryValue(RootKey: INT_PTR; SubKey, ValueName: String;
+  Flags: Cardinal; var ValueType: Cardinal; Data: UINT_PTR;
+  var DataSize: Cardinal): Longint;
+  external 'RegGetValueW@advapi32.dll stdcall';
+
+function ReadUserPath(var Paths: String; var ValueType: Cardinal): Boolean;
+var
+  Status: Longint;
+  DataSize: Cardinal;
+begin
+  Paths := '';
+  ValueType := 0;
+  DataSize := 0;
+  Status := GetRegistryValue(CurrentUserHandle, EnvironmentKey, 'Path',
+    ReadRawStringType, ValueType, 0, DataSize);
+  if Status = RegistryValueMissing then begin
+    ValueType := 0;
+    Result := True;
+    exit;
+  end;
+  Result := (Status = 0) and RegQueryStringValue(HKCU, EnvironmentKey, 'Path', Paths);
+  if not Result then
+    Log('Could not read the user PATH without changing its registry type.');
+end;
+
+function WriteUserPath(const Paths: String; ValueType: Cardinal): Boolean;
+begin
+  if ValueType = RegistryString then
+    Result := RegWriteStringValue(HKCU, EnvironmentKey, 'Path', Paths)
+  else
+    Result := RegWriteExpandStringValue(HKCU, EnvironmentKey, 'Path', Paths);
+end;
 
 function PathEntryPosition(const Paths, Dir: String): Integer;
 begin
@@ -89,20 +127,14 @@ end;
 procedure AddToPath(const Dir: String);
 var
   Paths, OwnedDir: String;
-  PathWasMissing: Boolean;
+  ValueType: Cardinal;
 begin
   if Pos(';', Dir) > 0 then begin
     Log('Cannot add the installation directory to PATH because it contains a semicolon.');
     exit;
   end;
-  PathWasMissing := not RegQueryStringValue(HKCU, EnvironmentKey, 'Path', Paths);
-  if PathWasMissing then begin
-    if RegValueExists(HKCU, EnvironmentKey, 'Path') then begin
-      Log('The user PATH exists but could not be read as a string.');
-      exit;
-    end;
-    Paths := '';
-  end;
+  if not ReadUserPath(Paths, ValueType) then
+    exit;
   if PathEntryPosition(Paths, Dir) > 0 then
     exit;
   if RegQueryStringValue(HKCU, InstallerKey, PathOwnerValue, OwnedDir) and
@@ -116,14 +148,15 @@ begin
     Log('Could not record ownership of the PATH entry.');
     exit;
   end;
-  if PathWasMissing then begin
+  if ValueType = 0 then begin
     if not RegWriteDWordValue(HKCU, InstallerKey, CreatedPathValue, 1) then begin
       RegDeleteValue(HKCU, InstallerKey, PathOwnerValue);
       Log('Could not record the missing user PATH value.');
       exit;
     end;
+    ValueType := RegistryExpandString;
   end;
-  if not RegWriteExpandStringValue(HKCU, EnvironmentKey, 'Path', Paths + Dir) then begin
+  if not WriteUserPath(Paths + Dir, ValueType) then begin
     RegDeleteValue(HKCU, InstallerKey, PathOwnerValue);
     RegDeleteValue(HKCU, InstallerKey, CreatedPathValue);
     Log('Could not update the user PATH.');
@@ -134,11 +167,14 @@ procedure RemoveOwnedPath;
 var
   Paths, AddedDir: String;
   EntryStart: Integer;
+  ValueType: Cardinal;
   Updated: Boolean;
 begin
   if not RegQueryStringValue(HKCU, InstallerKey, PathOwnerValue, AddedDir) then
     exit;
-  if (AddedDir <> '') and RegQueryStringValue(HKCU, EnvironmentKey, 'Path', Paths) then begin
+  if not ReadUserPath(Paths, ValueType) then
+    exit;
+  if (AddedDir <> '') and (ValueType <> 0) then begin
     EntryStart := PathEntryPosition(Paths, AddedDir);
     if EntryStart > 0 then begin
       if EntryStart + Length(AddedDir) <= Length(Paths) then
@@ -150,7 +186,7 @@ begin
       if (Paths = '') and RegValueExists(HKCU, InstallerKey, CreatedPathValue) then
         Updated := RegDeleteValue(HKCU, EnvironmentKey, 'Path')
       else
-        Updated := RegWriteExpandStringValue(HKCU, EnvironmentKey, 'Path', Paths);
+        Updated := WriteUserPath(Paths, ValueType);
       if not Updated then begin
         Log('Could not remove the installer-owned user PATH entry.');
         exit;
