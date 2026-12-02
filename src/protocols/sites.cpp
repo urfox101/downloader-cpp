@@ -443,7 +443,7 @@ Result<XResolved> resolve_x(
     HttpRequest req;
     req.method = "GET";
     req.url = endpoint;
-    req.user_agent = "Mozilla/5.0 (compatible; Downloader-Cpp/0.9.0)";
+    req.user_agent = "Mozilla/5.0 (compatible; Downloader-Cpp/0.10.0)";
 
     auto resp = http.send(req, stop);
     if (!resp) return Result<XResolved>::err(resp.error());

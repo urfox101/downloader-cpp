@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(downloader-cpp VERSION 0.9.0 LANGUAGES CXX)
+project(downloader-cpp VERSION 0.10.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -74,10 +74,17 @@ if(WIN32)
     enable_language(RC)
     add_executable(downloader-gui WIN32
         src/gui/main_win32.cpp
+        src/gui/svg_parser.cpp
+        src/gui/svg_icons.cpp
+        src/gui/add_dialog.cpp
+        src/gui/settings_dialog.cpp
+        src/gui/task_dialog.cpp
+        src/gui/compact_window.cpp
+        src/gui/about_dialog.cpp
         src/gui/app.rc
     )
     target_link_libraries(downloader-gui PRIVATE
-        dlcore comctl32 shell32 ole32 uuid gdi32 user32 advapi32)
+        dlcore comctl32 shell32 ole32 uuid gdi32 gdiplus user32 advapi32 comdlg32 dwmapi uxtheme)
     if(NOT MSVC)
         target_compile_options(downloader-gui PRIVATE -Wall -Wextra -Wpedantic)
         target_link_options(downloader-gui PRIVATE -municode)
@@ -112,6 +119,22 @@ if(DOWNLOADER_BUILD_TESTS AND NOT CMAKE_CROSSCOMPILING)
         target_compile_options(test_core PRIVATE -Wall -Wextra -Wpedantic)
     endif()
     add_test(NAME unit_core COMMAND test_core)
+
+    add_executable(test_svg_parser
+        tests/unit/test_svg_parser.cpp
+        src/gui/svg_parser.cpp
+    )
+    target_include_directories(test_svg_parser PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/gui
+    )
+    target_compile_features(test_svg_parser PRIVATE cxx_std_20)
+    if(MSVC)
+        target_compile_options(test_svg_parser PRIVATE /W4)
+    else()
+        target_compile_options(test_svg_parser PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+    add_test(NAME unit_svg_parser
+        COMMAND test_svg_parser "${CMAKE_CURRENT_SOURCE_DIR}/assets/icons")
 
     if(WIN32)
         find_package(Python3 3.9 REQUIRED COMPONENTS Interpreter)
