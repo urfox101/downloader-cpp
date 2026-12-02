@@ -1,0 +1,24 @@
+Downloader C++ Personal Noncommercial License, version 1.0
+Copyright (c) 2026 Ke Sheng Da
+
+An individual may download, install, run, study, and modify this release
+without charge for their own personal, noncommercial purposes. Keep this
+license and all third-party notices with each copy you make. You may share
+the link to the official public repository and release.
+
+Any commercial use requires a separate paid written license from the
+copyright holder before use. Commercial use includes use for an employer
+or client, internal business operations, paid services, or inclusion in
+a commercial product. Request terms from the maintainer through
+https://github.com/urfox101/downloader-cpp/issues . A request does not
+itself grant a license. All other rights are reserved, except as
+permitted by applicable law.
+
+These terms apply to this release to the extent of the copyright
+holder's rights. Separately licensed components retain their own terms.
+See THIRD-PARTY-NOTICES.txt. Rights already granted under an earlier
+license remain in effect for the material covered by that license.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND. TO THE
+EXTENT PERMITTED BY LAW, THE COPYRIGHT HOLDER IS NOT LIABLE FOR ANY
+CLAIM, DAMAGES, OR OTHER LIABILITY ARISING FROM THE SOFTWARE OR ITS USE.
