@@ -1,0 +1,85 @@
+#pragma once
+
+#include <windows.h>
+#include <cstdint>
+
+namespace dl::ui {
+
+inline constexpr UINT WM_APP_REFRESH = WM_APP + 1;
+inline constexpr UINT WM_APP_IPC_COMMAND = WM_APP + 2;
+inline constexpr UINT WM_APP_TRAY_CALLBACK = WM_APP + 3;
+
+inline constexpr UINT_PTR TIMER_UI_TICK = 1;
+
+enum ControlId : int {
+    IDC_TOOLBAR = 1010,
+    IDC_TOTAL_SPEED = 1011,
+    IDC_SIDEBAR_LIST = 1020,
+    IDC_SEARCH_EDIT = 1030,
+    IDC_DOWNLOAD_LIST = 1040,
+    IDC_DETAIL_NAME = 1051,
+    IDC_DETAIL_META = 1053,
+    IDC_DETAIL_SEGBAR = 1054,
+    IDC_STATUS_BAR = 1070,
+    IDC_BTN_ADD = 1101,
+    IDC_BTN_START = 1102,
+    IDC_BTN_PAUSE = 1103,
+    IDC_BTN_START_ALL = 1104,
+    IDC_BTN_PAUSE_ALL = 1105,
+    IDC_BTN_DELETE = 1106,
+    IDC_BTN_CLEAR = 1107,
+    IDC_BTN_SETTINGS = 1108,
+    IDC_BTN_COMPACT = 1109,
+    IDC_BTN_LANG = 1110,
+};
+
+enum CommandId : WORD {
+    IDM_ADD = 2001,
+    IDM_PASTE_ADD = 2002,
+    IDM_START = 2003,
+    IDM_PAUSE = 2004,
+    IDM_TOGGLE_START = 2005,
+    IDM_START_ALL = 2006,
+    IDM_PAUSE_ALL = 2007,
+    IDM_DELETE = 2008,
+    IDM_CLEAR_COMPLETED = 2009,
+    IDM_SETTINGS = 2010,
+    IDM_COMPACT = 2011,
+    IDM_MINIMIZE_TRAY = 2012,
+    IDM_EXIT = 2013,
+    IDM_FOCUS_SEARCH = 2020,
+    IDM_OPEN_FOLDER = 2031,
+    IDM_COPY_URL = 2032,
+    IDM_TOGGLE_LANG = 2033,
+    IDM_REGISTER_BROWSER = 2034,
+    IDM_TRAY_RESTORE = 2101,
+    IDM_TRAY_COMPACT = 2102,
+    IDM_TRAY_EXIT = 2103,
+};
+
+enum ListColumn : int {
+    COL_NAME = 0,
+    COL_SIZE,
+    COL_PROGRESS,
+    COL_SPEED,
+    COL_ETA,
+    COL_STATUS,
+    COL_INTEGRITY,
+    COL_COUNT
+};
+
+enum SidebarFilter : int {
+    FILTER_ALL = 0,
+    FILTER_ACTIVE,
+    FILTER_COMPLETED,
+    FILTER_VIDEO,
+    FILTER_MUSIC,
+    FILTER_ARCHIVES,
+    FILTER_DOCUMENTS,
+    FILTER_PROGRAMS,
+    FILTER_IMAGES,
+    FILTER_OTHER,
+    FILTER_COUNT
+};
+
+}  // namespace dl::ui

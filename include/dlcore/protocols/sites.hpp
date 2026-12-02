@@ -1,0 +1,83 @@
+#pragma once
+
+#include "dlcore/http_client.hpp"
+#include "dlcore/util.hpp"
+
+#include <cstdint>
+#include <optional>
+#include <stop_token>
+#include <string>
+#include <string_view>
+
+namespace dlcore::protocols::sites {
+
+struct MediaStream {
+    std::string url;
+    std::optional<std::uint64_t> length;
+    std::string mime;
+    std::uint32_t itag{0};
+    std::uint32_t height{0};
+    std::uint64_t bitrate{0};
+};
+
+enum class YouTubeChoiceKind : std::uint8_t {
+    Split = 0,
+    Audio = 1,
+    Progressive = 2,
+    Hls = 3,
+};
+
+struct YouTubeResolved {
+    std::string client_name;
+    std::optional<std::string> title;
+    std::string user_agent;
+    YouTubeChoiceKind kind{YouTubeChoiceKind::Progressive};
+    std::optional<MediaStream> video;
+    std::optional<MediaStream> audio;
+    std::optional<MediaStream> progressive;
+    std::optional<std::string> hls_url;
+};
+
+struct FacebookResolved {
+    std::string url;
+    std::optional<std::string> sd_url;
+    std::optional<std::string> title;
+    std::string user_agent;
+    bool is_hd{false};
+};
+
+struct XResolved {
+    std::string url;
+    std::optional<std::string> title;
+    std::uint64_t bitrate{0};
+    bool is_hls{false};
+};
+
+// Pure URL / token helpers (offline-testable)
+[[nodiscard]] std::optional<std::string> youtube_video_id(std::string_view url);
+[[nodiscard]] std::optional<std::string> x_status_id(std::string_view url);
+[[nodiscard]] std::string x_syndication_token(std::string_view status_id);
+[[nodiscard]] std::optional<std::string> facebook_reel_id(std::string_view url);
+
+// Online resolvers (injectable base URL for deterministic loopback tests)
+[[nodiscard]] Result<YouTubeResolved> resolve_youtube(
+    IHttpClient& http,
+    std::string_view url,
+    bool audio_only = false,
+    std::string_view api_base = "https://www.youtube.com/",
+    std::stop_token stop = {});
+
+[[nodiscard]] Result<XResolved> resolve_x(
+    IHttpClient& http,
+    std::string_view url,
+    std::string_view syndication_base = "https://cdn.syndication.twimg.com/",
+    std::stop_token stop = {});
+
+[[nodiscard]] Result<FacebookResolved> resolve_facebook_reel(
+    IHttpClient& http,
+    std::string_view url,
+    std::optional<std::string> cookie = std::nullopt,
+    std::string_view fetch_url_override = {},
+    std::stop_token stop = {});
+
+}  // namespace dlcore::protocols::sites

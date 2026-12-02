@@ -1,0 +1,732 @@
+#include "dlcore/protocols/sites.hpp"
+#include "dlcore/json.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <charconv>
+#include <cmath>
+#include <limits>
+#include <vector>
+
+namespace dlcore::protocols::sites {
+
+namespace {
+
+struct InnerTubeClient {
+    const char* name;
+    std::uint32_t id;
+    const char* version;
+    const char* user_agent;
+    const char* device_make;
+    const char* device_model;
+    const char* os_name;
+    const char* os_version;
+    std::optional<std::uint32_t> android_sdk;
+};
+
+inline constexpr std::array<InnerTubeClient, 3> kClients{{
+    {
+        "ANDROID_VR",
+        28,
+        "1.62.27",
+        "com.google.android.apps.youtube.vr.oculus/1.62.27 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+        "Oculus",
+        "Quest 3",
+        "Android",
+        "12L",
+        32U,
+    },
+    {
+        "ANDROID",
+        3,
+        "20.10.38",
+        "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip",
+        "Google",
+        "Pixel 8",
+        "Android",
+        "14",
+        34U,
+    },
+    {
+        "IOS",
+        5,
+        "20.10.4",
+        "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+        "Apple",
+        "iPhone16,2",
+        "iPhone",
+        "18.3.2.22D82",
+        std::nullopt,
+    },
+}};
+
+inline constexpr std::size_t kMaxApiBody = 4 * 1024 * 1024;
+inline constexpr std::uint32_t kMaxVideoHeight = 1080;
+
+bool is_valid_yt_id(std::string_view id) noexcept {
+    if (id.size() != 11) return false;
+    for (unsigned char c : id) {
+        if (!std::isalnum(c) && c != '-' && c != '_') return false;
+    }
+    return true;
+}
+
+std::vector<std::string_view> split_path(std::string_view path) {
+    std::vector<std::string_view> segs;
+    std::size_t i = 0;
+    while (i < path.size()) {
+        while (i < path.size() && path[i] == '/') ++i;
+        if (i >= path.size()) break;
+        const std::size_t j = path.find('/', i);
+        segs.push_back(path.substr(i, j == std::string_view::npos ? std::string_view::npos : j - i));
+        if (j == std::string_view::npos) break;
+        i = j + 1;
+    }
+    return segs;
+}
+
+bool is_all_digits(std::string_view s) noexcept {
+    if (s.empty()) return false;
+    for (unsigned char c : s) {
+        if (!std::isdigit(c)) return false;
+    }
+    return true;
+}
+
+std::optional<std::uint64_t> parse_u64_field(const json::Value* v) {
+    if (!v) return std::nullopt;
+    if (const auto u = v->as_u64()) return u;
+    if (const auto s = v->as_string()) {
+        std::uint64_t out = 0;
+        const auto [ptr, ec] = std::from_chars(s->data(), s->data() + s->size(), out);
+        if (ec == std::errc() && ptr == s->data() + s->size()) return out;
+    }
+    return std::nullopt;
+}
+
+std::optional<MediaStream> parse_yt_format(const json::Value& fmt) {
+    if (!fmt.is_object()) return std::nullopt;
+    // Skip signatureCipher / cipher streams requiring JS decryption
+    if (fmt.get("signatureCipher") || fmt.get("cipher")) return std::nullopt;
+    const auto* u = fmt.get("url");
+    if (!u || !u->as_string() || u->as_string()->empty()) return std::nullopt;
+
+    MediaStream ms;
+    ms.url = std::string(*u->as_string());
+    ms.length = parse_u64_field(fmt.get("contentLength"));
+    if (const auto* m = fmt.get("mimeType"); m && m->as_string()) {
+        ms.mime = std::string(*m->as_string());
+    }
+    if (const auto itag = parse_u64_field(fmt.get("itag"))) {
+        ms.itag = static_cast<std::uint32_t>(*itag);
+    }
+    if (const auto h = parse_u64_field(fmt.get("height"))) {
+        ms.height = static_cast<std::uint32_t>(*h);
+    }
+    if (const auto br = parse_u64_field(fmt.get("bitrate"))) {
+        ms.bitrate = *br;
+    }
+    return ms;
+}
+
+// V8-compatible base-36 float formatting for X syndication token
+std::string radix36_double(double value) {
+    static constexpr char kDigits[] = "0123456789abcdefghijklmnopqrstuvwxyz";
+    constexpr double kRadix = 36.0;
+    double integer = std::floor(value);
+    double fraction = value - integer;
+    double delta = std::max(
+        0.5 * (std::nextafter(value, std::numeric_limits<double>::infinity()) - value),
+        std::nextafter(0.0, std::numeric_limits<double>::infinity()));
+
+    std::string frac;
+    if (fraction >= delta) {
+        for (int guard = 0; guard < 64; ++guard) {
+            fraction *= kRadix;
+            delta *= kRadix;
+            const auto digit = static_cast<int>(fraction);
+            frac.push_back(kDigits[std::clamp(digit, 0, 35)]);
+            fraction -= static_cast<double>(digit);
+            if ((fraction > 0.5 || (fraction == 0.5 && (digit % 2 == 1))) && fraction + delta > 1.0) {
+                bool carry = true;
+                for (auto it = frac.rbegin(); it != frac.rend() && carry; ++it) {
+                    const char* p = std::find(std::begin(kDigits), std::end(kDigits) - 1, *it);
+                    const int idx = static_cast<int>(p - kDigits) + 1;
+                    if (idx < 36) {
+                        *it = kDigits[idx];
+                        carry = false;
+                    } else {
+                        *it = '0';
+                    }
+                }
+                if (carry) integer += 1.0;
+                break;
+            }
+            if (fraction < delta) break;
+        }
+    }
+
+    std::string int_part;
+    double tmp = integer;
+    do {
+        const auto rem = static_cast<int>(std::fmod(tmp, kRadix));
+        int_part.push_back(kDigits[std::clamp(rem, 0, 35)]);
+        tmp = std::floor(tmp / kRadix);
+    } while (tmp > 0.0);
+    std::reverse(int_part.begin(), int_part.end());
+
+    if (frac.empty()) return int_part;
+    return int_part + "." + frac;
+}
+
+}  // namespace
+
+std::optional<std::string> youtube_video_id(std::string_view url) {
+    const auto parsed = parse_url(url);
+    if (!parsed || (parsed->scheme != "http" && parsed->scheme != "https")) {
+        return std::nullopt;
+    }
+    std::string host = parsed->host;
+    if (!host.empty() && host.back() == '.') host.pop_back();
+    const auto segs = split_path(parsed->path);
+
+    std::optional<std::string> candidate;
+    if (host == "youtu.be") {
+        if (segs.size() == 1) candidate = std::string(segs[0]);
+    } else if (host == "youtube.com" || host == "www.youtube.com" ||
+               host == "m.youtube.com" || host == "music.youtube.com") {
+        if (segs.size() == 1 && segs[0] == "watch" && parsed->query) {
+            std::string_view q = *parsed->query;
+            while (!q.empty()) {
+                const auto amp = q.find('&');
+                const auto part = (amp == std::string_view::npos) ? q : q.substr(0, amp);
+                if (part.starts_with("v=")) {
+                    candidate = std::string(part.substr(2));
+                    break;
+                }
+                if (amp == std::string_view::npos) break;
+                q = q.substr(amp + 1);
+            }
+        } else if (segs.size() == 2 &&
+                   (segs[0] == "shorts" || segs[0] == "embed" || segs[0] == "live")) {
+            candidate = std::string(segs[1]);
+        }
+    }
+    if (candidate && is_valid_yt_id(*candidate)) return candidate;
+    return std::nullopt;
+}
+
+std::optional<std::string> x_status_id(std::string_view url) {
+    const auto parsed = parse_url(url);
+    if (!parsed || (parsed->scheme != "http" && parsed->scheme != "https")) {
+        return std::nullopt;
+    }
+    static constexpr std::array<std::string_view, 6> kHosts{
+        "x.com", "twitter.com", "mobile.x.com", "mobile.twitter.com",
+        "www.x.com", "www.twitter.com",
+    };
+    if (std::find(kHosts.begin(), kHosts.end(), parsed->host) == kHosts.end()) {
+        return std::nullopt;
+    }
+    const auto segs = split_path(parsed->path);
+    std::string_view id;
+    std::size_t tail_start = 0;
+    if (segs.size() >= 4 && segs[0] == "i" && segs[1] == "web" && segs[2] == "status") {
+        id = segs[3];
+        tail_start = 4;
+    } else if (segs.size() >= 3 && segs[0] == "i" && segs[1] == "status") {
+        id = segs[2];
+        tail_start = 3;
+    } else if (segs.size() >= 3 && !segs[0].empty() && segs[1] == "status") {
+        id = segs[2];
+        tail_start = 3;
+    } else {
+        return std::nullopt;
+    }
+    if (!is_all_digits(id)) return std::nullopt;
+    const std::size_t tail_len = segs.size() - tail_start;
+    if (tail_len == 0) return std::string(id);
+    if (tail_len == 2 && (segs[tail_start] == "video" || segs[tail_start] == "photo") &&
+        is_all_digits(segs[tail_start + 1])) {
+        return std::string(id);
+    }
+    return std::nullopt;
+}
+
+std::string x_syndication_token(std::string_view status_id) {
+    double n = 0.0;
+    try {
+        n = std::stod(std::string(status_id));
+    } catch (...) {
+        return {};
+    }
+    constexpr double kPi = 3.14159265358979323846;
+    const std::string raw = radix36_double((n / 1e15) * kPi);
+    std::string out;
+    out.reserve(raw.size());
+    for (char c : raw) {
+        if (c != '0' && c != '.') out.push_back(c);
+    }
+    return out;
+}
+
+Result<YouTubeResolved> resolve_youtube(
+    IHttpClient& http,
+    std::string_view url,
+    bool audio_only,
+    std::string_view api_base,
+    std::stop_token stop) {
+    const auto vid = youtube_video_id(url);
+    if (!vid) {
+        return Result<YouTubeResolved>::err("YouTube: unsupported URL (single video links only)");
+    }
+
+    std::string base(api_base);
+    if (!base.empty() && base.back() != '/') base.push_back('/');
+    const std::string endpoint = base + "youtubei/v1/player?prettyPrint=false";
+
+    std::string last_reason;
+    for (const auto& client : kClients) {
+        if (stop.stop_requested()) return Result<YouTubeResolved>::err("cancelled");
+
+        json::Object cobj;
+        cobj["clientName"] = client.name;
+        cobj["clientVersion"] = client.version;
+        cobj["deviceMake"] = client.device_make;
+        cobj["deviceModel"] = client.device_model;
+        cobj["osName"] = client.os_name;
+        cobj["osVersion"] = client.os_version;
+        cobj["hl"] = "en";
+        cobj["gl"] = "US";
+        if (client.android_sdk) cobj["androidSdkVersion"] = static_cast<std::uint64_t>(*client.android_sdk);
+
+        json::Object ctx;
+        ctx["client"] = std::move(cobj);
+
+        json::Object body;
+        body["videoId"] = *vid;
+        body["context"] = std::move(ctx);
+        body["contentCheckOk"] = true;
+        body["racyCheckOk"] = true;
+
+        HttpRequest req;
+        req.method = "POST";
+        req.url = endpoint;
+        req.user_agent = client.user_agent;
+        req.content_type = "application/json";
+        req.headers.emplace_back("X-YouTube-Client-Name", std::to_string(client.id));
+        req.headers.emplace_back("X-YouTube-Client-Version", client.version);
+        req.body = json::dump_compact(json::Value(std::move(body)));
+
+        auto resp = http.send(req, stop);
+        if (!resp) return Result<YouTubeResolved>::err(resp.error());
+        if (!resp.value().is_success() || !resp.value().body) continue;
+
+        auto text = read_body_limited(*resp.value().body, kMaxApiBody, stop);
+        if (!text) continue;
+        const auto parsed = json::parse(text.value());
+        if (!parsed || !parsed.value->is_object()) continue;
+
+        // Check playabilityStatus
+        if (const auto* ps = parsed.value->get("playabilityStatus"); ps && ps->is_object()) {
+            const auto* st = ps->get("status");
+            if (st && st->as_string() && *st->as_string() != "OK") {
+                if (const auto* r = ps->get("reason"); r && r->as_string()) {
+                    last_reason = std::string(*r->as_string());
+                }
+                continue;
+            }
+        }
+
+        YouTubeResolved out;
+        out.client_name = client.name;
+        out.user_agent = client.user_agent;
+        if (const auto* vd = parsed.value->get("videoDetails"); vd && vd->is_object()) {
+            if (const auto* t = vd->get("title"); t && t->as_string() && !t->as_string()->empty()) {
+                out.title = sanitize_filename(*t->as_string());
+            }
+        }
+
+        const auto* sd = parsed.value->get("streamingData");
+        if (!sd || !sd->is_object()) continue;
+
+        // Parse progressive formats (e.g., itag 18)
+        std::optional<MediaStream> best_prog;
+        if (const auto* fmts = sd->get("formats"); fmts && fmts->as_array()) {
+            for (const auto& f : *fmts->as_array()) {
+                auto ms = parse_yt_format(f);
+                if (!ms) continue;
+                if (to_lower_ascii(ms->mime).find("video/mp4") != std::string::npos) {
+                    if (!best_prog || ms->height > best_prog->height ||
+                        (ms->height == best_prog->height && ms->bitrate > best_prog->bitrate)) {
+                        best_prog = std::move(ms);
+                    }
+                }
+            }
+        }
+        out.progressive = best_prog;
+
+        // Parse adaptive formats (H.264 up to 1080p + AAC audio)
+        std::optional<MediaStream> best_vid;
+        std::optional<MediaStream> best_aud;
+        if (const auto* afmts = sd->get("adaptiveFormats"); afmts && afmts->as_array()) {
+            for (const auto& f : *afmts->as_array()) {
+                auto ms = parse_yt_format(f);
+                if (!ms) continue;
+                const std::string low = to_lower_ascii(ms->mime);
+                if (low.find("video/mp4") != std::string::npos &&
+                    low.find("avc1") != std::string::npos && ms->height <= kMaxVideoHeight) {
+                    if (!best_vid || ms->height > best_vid->height ||
+                        (ms->height == best_vid->height && ms->bitrate > best_vid->bitrate)) {
+                        best_vid = std::move(ms);
+                    }
+                } else if (low.find("audio/mp4") != std::string::npos &&
+                           low.find("mp4a") != std::string::npos) {
+                    if (!best_aud || ms->bitrate > best_aud->bitrate) {
+                        best_aud = std::move(ms);
+                    }
+                }
+            }
+        }
+
+        if (audio_only) {
+            if (best_aud) {
+                out.kind = YouTubeChoiceKind::Audio;
+                out.audio = std::move(best_aud);
+                return Result<YouTubeResolved>::ok(std::move(out));
+            }
+            if (best_prog) {
+                out.kind = YouTubeChoiceKind::Progressive;
+                return Result<YouTubeResolved>::ok(std::move(out));
+            }
+        } else {
+            if (best_vid && best_aud) {
+                out.kind = YouTubeChoiceKind::Split;
+                out.video = std::move(best_vid);
+                out.audio = std::move(best_aud);
+                return Result<YouTubeResolved>::ok(std::move(out));
+            }
+            if (best_prog) {
+                out.kind = YouTubeChoiceKind::Progressive;
+                return Result<YouTubeResolved>::ok(std::move(out));
+            }
+            if (const auto* hls = sd->get("hlsManifestUrl"); hls && hls->as_string()) {
+                out.kind = YouTubeChoiceKind::Hls;
+                out.hls_url = std::string(*hls->as_string());
+                return Result<YouTubeResolved>::ok(std::move(out));
+            }
+        }
+    }
+
+    if (!last_reason.empty()) {
+        return Result<YouTubeResolved>::err("YouTube: " + last_reason);
+    }
+    return Result<YouTubeResolved>::err(
+        "YouTube: no fully downloadable stream (clients tried: ANDROID_VR, ANDROID, IOS)");
+}
+
+Result<XResolved> resolve_x(
+    IHttpClient& http,
+    std::string_view url,
+    std::string_view syndication_base,
+    std::stop_token stop) {
+    const auto sid = x_status_id(url);
+    if (!sid) {
+        return Result<XResolved>::err("x: unsupported URL (status links only)");
+    }
+    std::string base(syndication_base);
+    if (!base.empty() && base.back() != '/') base.push_back('/');
+    const std::string endpoint =
+        base + "tweet-result?id=" + *sid + "&token=" + x_syndication_token(*sid);
+
+    HttpRequest req;
+    req.method = "GET";
+    req.url = endpoint;
+    req.user_agent = "Mozilla/5.0 (compatible; Downloader-Cpp/0.9.0)";
+
+    auto resp = http.send(req, stop);
+    if (!resp) return Result<XResolved>::err(resp.error());
+    if (resp.value().status_code == 404 || !resp.value().is_success() || !resp.value().body) {
+        return Result<XResolved>::err("x: tweet is unavailable");
+    }
+
+    auto body = read_body_limited(*resp.value().body, kMaxApiBody, stop);
+    if (!body) return Result<XResolved>::err("x: failed to read syndication response");
+
+    const auto parsed = json::parse(body.value());
+    if (!parsed || !parsed.value->is_object()) {
+        return Result<XResolved>::err("x: invalid syndication JSON");
+    }
+
+    std::optional<std::string> title;
+    if (const auto* txt = parsed.value->get("text"); txt && txt->as_string()) {
+        std::string first_line(*txt->as_string());
+        if (const auto nl = first_line.find('\n'); nl != std::string::npos) first_line.resize(nl);
+        first_line = trim_ascii(first_line);
+        if (first_line.size() > 80) first_line.resize(80);
+        if (!first_line.empty()) title = sanitize_filename(first_line);
+    }
+
+    std::optional<XResolved> best_mp4;
+    std::optional<XResolved> best_hls;
+
+    auto inspect_variants = [&](const json::Array& vars) {
+        for (const auto& v : vars) {
+            if (!v.is_object()) continue;
+            const auto* src = v.get("src") ? v.get("src") : v.get("url");
+            const auto* ct = v.get("type") ? v.get("type") : v.get("content_type");
+            if (!src || !src->as_string() || !ct || !ct->as_string()) continue;
+            const std::string low_ct = to_lower_ascii(*ct->as_string());
+            const std::uint64_t br = parse_u64_field(v.get("bitrate")).value_or(0);
+            if (low_ct.find("video/mp4") != std::string::npos) {
+                if (!best_mp4 || br > best_mp4->bitrate) {
+                    best_mp4 = XResolved{std::string(*src->as_string()), title, br, false};
+                }
+            } else if (low_ct.find("mpegurl") != std::string::npos) {
+                if (!best_hls) {
+                    best_hls = XResolved{std::string(*src->as_string()), title, 0, true};
+                }
+            }
+        }
+    };
+
+    if (const auto* vid = parsed.value->get("video"); vid && vid->is_object()) {
+        if (const auto* vars = vid->get("variants"); vars && vars->as_array()) {
+            inspect_variants(*vars->as_array());
+        }
+    }
+    if (!best_mp4) {
+        if (const auto* mds = parsed.value->get("mediaDetails"); mds && mds->as_array()) {
+            for (const auto& md : *mds->as_array()) {
+                if (const auto* vi = md.get("video_info"); vi && vi->is_object()) {
+                    if (const auto* vars = vi->get("variants"); vars && vars->as_array()) {
+                        inspect_variants(*vars->as_array());
+                    }
+                }
+            }
+        }
+    }
+
+    if (best_mp4) return Result<XResolved>::ok(std::move(*best_mp4));
+    if (best_hls) return Result<XResolved>::ok(std::move(*best_hls));
+    return Result<XResolved>::err("x: tweet has no video");
+}
+
+
+namespace {
+
+std::string unescape_fb_json_url(std::string_view raw) {
+    std::string out;
+    out.reserve(raw.size());
+    for (std::size_t i = 0; i < raw.size(); ++i) {
+        if (raw[i] == '\\' && i + 1 < raw.size()) {
+            const char next = raw[i + 1];
+            if (next == '/') {
+                out.push_back('/');
+                ++i;
+                continue;
+            }
+            if (next == '\\') {
+                out.push_back('\\');
+                ++i;
+                continue;
+            }
+            if (next == 'u' && i + 5 < raw.size()) {
+                std::uint32_t cp = 0;
+                const auto sv = raw.substr(i + 2, 4);
+                const auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), cp, 16);
+                if (ec == std::errc() && ptr == sv.data() + sv.size() && cp >= 0x20 && cp <= 0x7E) {
+                    out.push_back(static_cast<char>(cp));
+                    i += 5;
+                    continue;
+                }
+            }
+        }
+        out.push_back(raw[i]);
+    }
+    // Decode HTML &amp; if present
+    for (std::size_t p = 0; (p = out.find("&amp;", p)) != std::string::npos;) {
+        out.replace(p, 5, "&");
+    }
+    return out;
+}
+
+std::optional<std::string> extract_json_string_field(std::string_view html, std::string_view key) {
+    const std::string pat = "\"" + std::string(key) + "\"";
+    std::size_t pos = 0;
+    while ((pos = html.find(pat, pos)) != std::string_view::npos) {
+        pos += pat.size();
+        while (pos < html.size() && std::isspace(static_cast<unsigned char>(html[pos]))) ++pos;
+        if (pos >= html.size() || html[pos] != ':') continue;
+        ++pos;
+        while (pos < html.size() && std::isspace(static_cast<unsigned char>(html[pos]))) ++pos;
+        if (pos >= html.size() || html[pos] != '"') continue;
+        ++pos;
+        const std::size_t start = pos;
+        while (pos < html.size()) {
+            if (html[pos] == '\\' && pos + 1 < html.size()) {
+                pos += 2;
+                continue;
+            }
+            if (html[pos] == '"') break;
+            ++pos;
+        }
+        if (pos < html.size() && pos > start) {
+            std::string val = unescape_fb_json_url(html.substr(start, pos - start));
+            if (val.starts_with("http://") || val.starts_with("https://")) {
+                return val;
+            }
+        }
+    }
+    return std::nullopt;
+}
+
+std::optional<std::string> extract_meta_content(std::string_view html, std::string_view prop) {
+    const std::string pat = "property=\"" + std::string(prop) + "\"";
+    const auto p = html.find(pat);
+    if (p == std::string_view::npos) return std::nullopt;
+    const auto tag_end = html.find('>', p);
+    if (tag_end == std::string_view::npos) return std::nullopt;
+    const auto tag = html.substr(p, tag_end - p);
+    const auto cpos = tag.find("content=\"");
+    if (cpos == std::string_view::npos) return std::nullopt;
+    const auto cend = tag.find('"', cpos + 9);
+    if (cend == std::string_view::npos) return std::nullopt;
+    return unescape_fb_json_url(tag.substr(cpos + 9, cend - (cpos + 9)));
+}
+
+}  // namespace
+
+std::optional<std::string> facebook_reel_id(std::string_view url) {
+    const auto parsed = parse_url(url);
+    if (!parsed || (parsed->scheme != "http" && parsed->scheme != "https")) {
+        return std::nullopt;
+    }
+    static constexpr std::array<std::string_view, 6> kFbHosts{
+        "facebook.com", "www.facebook.com", "m.facebook.com",
+        "mbasic.facebook.com", "web.facebook.com", "fb.watch",
+    };
+    if (std::find(kFbHosts.begin(), kFbHosts.end(), parsed->host) == kFbHosts.end()) {
+        return std::nullopt;
+    }
+    const auto segs = split_path(parsed->path);
+    if (parsed->host == "fb.watch") {
+        if (!segs.empty() && !segs[0].empty()) return std::string(segs[0]);
+        return std::nullopt;
+    }
+    // /reel/<ID> or /reels/<ID>
+    if (segs.size() >= 2 && (segs[0] == "reel" || segs[0] == "reels") && is_all_digits(segs[1])) {
+        return std::string(segs[1]);
+    }
+    // /share/r/<CODE> or /share/v/<CODE>
+    if (segs.size() >= 3 && segs[0] == "share" && (segs[1] == "r" || segs[1] == "v") &&
+        !segs[2].empty()) {
+        return std::string(segs[2]);
+    }
+    // /watch/?v=<ID>
+    if (segs.size() == 1 && segs[0] == "watch" && parsed->query) {
+        std::string_view q = *parsed->query;
+        while (!q.empty()) {
+            const auto amp = q.find('&');
+            const auto part = (amp == std::string_view::npos) ? q : q.substr(0, amp);
+            if (part.starts_with("v=") && is_all_digits(part.substr(2))) {
+                return std::string(part.substr(2));
+            }
+            if (amp == std::string_view::npos) break;
+            q = q.substr(amp + 1);
+        }
+    }
+    // /<user>/videos/<ID> or /<user>/videos/<slug>/<ID>
+    if (segs.size() >= 3 && segs[1] == "videos") {
+        const auto last = segs.back();
+        if (is_all_digits(last)) return std::string(last);
+    }
+    return std::nullopt;
+}
+
+Result<FacebookResolved> resolve_facebook_reel(
+    IHttpClient& http,
+    std::string_view url,
+    std::optional<std::string> cookie,
+    std::string_view fetch_url_override,
+    std::stop_token stop) {
+    const auto rid = facebook_reel_id(url);
+    if (!rid) {
+        return Result<FacebookResolved>::err("facebook: unsupported URL (Reel or video links only)");
+    }
+
+    constexpr const char* kFbUa =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+    HttpRequest req;
+    req.method = "GET";
+    req.url = fetch_url_override.empty() ? std::string(url) : std::string(fetch_url_override);
+    req.user_agent = kFbUa;
+    req.cookie = std::move(cookie);
+    req.headers.emplace_back("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
+    req.headers.emplace_back("Accept-Language", "en-US,en;q=0.9");
+    req.headers.emplace_back("Sec-Fetch-Mode", "navigate");
+
+    auto resp = http.send(req, stop);
+    if (!resp) return Result<FacebookResolved>::err(resp.error());
+    if (!resp.value().is_success() || !resp.value().body) {
+        return Result<FacebookResolved>::err(
+            "facebook: HTTP " + std::to_string(resp.value().status_code));
+    }
+
+    auto html_res = read_body_limited(*resp.value().body, 8 * 1024 * 1024, stop);
+    if (!html_res) return Result<FacebookResolved>::err("facebook: failed reading reel page");
+    const std::string& html = html_res.value();
+
+    // Priority HD keys, then SD keys, then og:video meta tags
+    std::optional<std::string> hd;
+    for (const std::string_view key : {"browser_native_hd_url", "playable_url_quality_hd", "hd_src_no_ratelimit", "hd_src"}) {
+        if ((hd = extract_json_string_field(html, key))) break;
+    }
+    std::optional<std::string> sd;
+    for (const std::string_view key : {"browser_native_sd_url", "playable_url", "sd_src_no_ratelimit", "sd_src"}) {
+        if ((sd = extract_json_string_field(html, key))) break;
+    }
+    if (!hd && !sd) {
+        if (auto og = extract_meta_content(html, "og:video:secure_url")) sd = std::move(og);
+        else if (auto og2 = extract_meta_content(html, "og:video")) sd = std::move(og2);
+    }
+
+    if (!hd && !sd) {
+        if (html.find("login_form") != std::string::npos ||
+            html.find("/login/") != std::string::npos) {
+            return Result<FacebookResolved>::err(
+                "facebook: login required or reel is private (pass browser cookies to download)");
+        }
+        return Result<FacebookResolved>::err("facebook: no playable video stream found in reel page");
+    }
+
+    FacebookResolved out;
+    out.user_agent = kFbUa;
+    if (hd) {
+        out.url = *hd;
+        out.sd_url = sd;
+        out.is_hd = true;
+    } else {
+        out.url = *sd;
+        out.is_hd = false;
+    }
+
+    if (auto title = extract_meta_content(html, "og:title"); title && !title->empty()) {
+        std::string t = *title;
+        if (const auto bar = t.rfind(" | Facebook"); bar != std::string::npos) {
+            t.resize(bar);
+        }
+        t = trim_ascii(t);
+        if (t.size() > 80) t.resize(80);
+        if (!t.empty()) out.title = sanitize_filename(t);
+    }
+    if (!out.title) {
+        out.title = "facebook_reel_" + *rid;
+    }
+    return Result<FacebookResolved>::ok(std::move(out));
+}
+
+}  // namespace dlcore::protocols::sites

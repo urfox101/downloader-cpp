@@ -1,0 +1,120 @@
+name: CI
+
+on:
+  push:
+    branches: [main, 'release/**']
+  pull_request:
+  merge_group:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    name: Linux x64 Release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y libssl-dev openssl ninja-build
+      - name: Configure and build
+        run: |
+          cmake -S . -B build-ci -G Ninja -DCMAKE_BUILD_TYPE=Release -DDOWNLOADER_BUILD_TESTS=ON
+          cmake --build build-ci --parallel 2
+      - name: Test
+        run: ctest --test-dir build-ci --output-on-failure --no-tests=error
+
+  windows:
+    name: Windows x64 Release and installer
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-python
+            mingw-w64-ucrt-x86_64-openssl
+      - name: Configure and build
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          cmake -S . -B build-ci -G Ninja -DCMAKE_BUILD_TYPE=Release -DDOWNLOADER_BUILD_TESTS=ON \
+            "-DCMAKE_EXE_LINKER_FLAGS=-static -s"
+          cmake --build build-ci --parallel 2
+          for exe in downloader-gui dlx dlxctl downloader-host; do
+            imports=$(objdump -p "build-ci/$exe.exe")
+            if grep -Ei 'DLL Name: (libgcc_s[^ ]*|libstdc\+\+-6|libwinpthread-1|msys-2\.0)\.dll' <<< "$imports"; then
+              echo "$exe.exe requires a toolchain runtime DLL." >&2
+              exit 1
+            fi
+          done
+      - name: Test
+        shell: msys2 {0}
+        run: ctest --test-dir build-ci --output-on-failure --no-tests=error
+      - name: Build and test the installer
+        shell: pwsh
+        run: |
+          $buildDir = (Resolve-Path -LiteralPath build-ci).Path
+          $cmakeProject = Get-Content -Raw CMakeLists.txt
+          if ($cmakeProject -notmatch '(?im)^\s*project\(downloader-cpp\s+VERSION\s+(\d+\.\d+\.\d+)\b') {
+            throw 'Cannot find the downloader-cpp version in CMakeLists.txt.'
+          }
+          $version = $Matches[1]
+          ./scripts/build-installer.ps1 -SrcDir $buildDir -AppVersion $version
+          $installer = (Resolve-Path -LiteralPath dist/downloader-cpp-setup-windows-x64.exe).Path
+          ./tests/installer/smoke.ps1 -Installer $installer -PayloadDir $buildDir -Version $version
+      - name: Open both installer license dialogs
+        id: wizard
+        shell: pwsh
+        timeout-minutes: 4
+        run: |
+          $installer = (Resolve-Path -LiteralPath dist/downloader-cpp-setup-windows-x64.exe).Path
+          ./tests/installer/inspect-wizard.ps1 -Installer $installer -OutputDir (Join-Path $env:RUNNER_TEMP 'downloader-wizard')
+      - name: Upload wizard screenshots
+        if: ${{ !cancelled() && steps.wizard.outcome != 'skipped' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: windows-installer-wizard
+          path: ${{ runner.temp }}/downloader-wizard/
+          if-no-files-found: error
+      - name: Upload tested installer
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: downloader-cpp-setup-windows-x64
+          path: dist/downloader-cpp-setup-windows-x64.exe
+          if-no-files-found: error
+      - name: Upload installer failure logs
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: windows-installer-logs
+          path: ${{ runner.temp }}/downloader-installer-*/logs/*.log
+          if-no-files-found: ignore
+
+  gate:
+    name: Project Gate
+    if: ${{ always() }}
+    needs: [linux, windows]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      LINUX_RESULT: ${{ needs.linux.result }}
+      WINDOWS_RESULT: ${{ needs.windows.result }}
+    steps:
+      - name: Verify required jobs
+        run: |
+          printf 'Linux: %s\nWindows: %s\n' "$LINUX_RESULT" "$WINDOWS_RESULT"
+          [[ "$LINUX_RESULT" == success && "$WINDOWS_RESULT" == success ]]
