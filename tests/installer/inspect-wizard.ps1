@@ -113,13 +113,13 @@ function Save-WizardScreenshot([IntPtr]$Window, [string]$Destination) {
 }
 
 $null = [InstallerWindow]::SetProcessDPIAware()
-$licenseText = Get-Content -LiteralPath (Join-Path $PSScriptRoot '../../LICENSE') -TotalCount 1
 $exeInfo = (Get-Item -LiteralPath $Installer).VersionInfo
 $titlePart = "Downloader C++ $($exeInfo.FileMajorPart).$($exeInfo.FileMinorPart).$($exeInfo.FileBuildPart)"
 foreach ($locale in @(
-    @{ Name = 'english'; File = 'en-US'; Title = 'Setup'; Heading = 'License Agreement' },
-    @{ Name = 'chinesetraditional'; File = 'zh-TW'; Title = '安裝程式'; Heading = '授權合約' }
+    @{ Name = 'english'; File = 'en-US'; Title = 'Setup'; Heading = 'License Agreement'; FilePath = '../../LICENSE'; Commercial = 'paid written license' },
+    @{ Name = 'chinesetraditional'; File = 'zh-TW'; Title = '安裝程式'; Heading = '授權合約'; FilePath = '../../installer/LICENSE.zh-TW.txt'; Commercial = '付費書面授權' }
 )) {
+    $licenseText = Get-Content -LiteralPath (Join-Path $PSScriptRoot $locale.FilePath) -TotalCount 1
     $log = Join-Path $OutputDir "$($locale.File)-startup.log"
     $setup = Start-Process -FilePath $Installer -ArgumentList @('/SP-', "/LANG=$($locale.Name)", ('/LOG="{0}"' -f $log)) -PassThru
     $wizard = $null
@@ -139,7 +139,7 @@ foreach ($locale in @(
         $title = [InstallerWindow]::Title($window)
         Save-WizardScreenshot $window (Join-Path $OutputDir "$($locale.File).png")
         @($title, $text) | Set-Content (Join-Path $OutputDir "$($locale.File)-controls.txt")
-        if (-not $title.Contains($locale.Title) -or -not $text.Contains($locale.Heading) -or -not $text.Contains($licenseText)) {
+        if (-not $title.Contains($locale.Title) -or -not $text.Contains($locale.Heading) -or -not $text.Contains($licenseText) -or -not $text.Contains($locale.Commercial)) {
             throw "The visible $($locale.File) wizard did not expose the expected localized title, heading, and license text."
         }
         Write-Host "Verified $title and $($locale.Heading) in session $session."

@@ -44,7 +44,7 @@ ShowLanguageDialog=auto
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
 ; Upstream 6.5+ translation from jrsoftware/issrc commit ba3eb2dfdca1a43b9ac06d0cba9568e374c3e03b.
-Name: "chinesetraditional"; MessagesFile: "ChineseTraditional.isl"
+Name: "chinesetraditional"; MessagesFile: "ChineseTraditional.isl"; LicenseFile: "LICENSE.zh-TW.txt"
 
 [CustomMessages]
 chinesetraditional.TaskPath=將 dlx 與 dlxctl 命令列工具加入使用者 PATH
@@ -64,6 +64,7 @@ Source: "{#SrcDir}\downloader-host.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\extension\*"; DestDir: "{app}\extension"; Excludes: "EXTENSION_ID"; Flags: ignoreversion recursesubdirs
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion
+Source: "LICENSE.zh-TW.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\THIRD-PARTY-NOTICES.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "LICENSE-Inno-Setup.txt"; DestDir: "{app}"; Flags: ignoreversion
 

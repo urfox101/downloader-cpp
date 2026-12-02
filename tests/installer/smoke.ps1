@@ -91,7 +91,7 @@ try {
                 $builtHash = (Get-FileHash -LiteralPath (Join-Path $PayloadDir $name)).Hash
                 if ($installedHash -ne $builtHash) { throw "Installed payload differs from build for $name." }
             }
-            foreach ($name in @('README.md', 'LICENSE.txt', 'THIRD-PARTY-NOTICES.txt', 'LICENSE-Inno-Setup.txt',
+            foreach ($name in @('README.md', 'LICENSE.txt', 'LICENSE.zh-TW.txt', 'THIRD-PARTY-NOTICES.txt', 'LICENSE-Inno-Setup.txt',
                     'extension\background.js', 'extension\_locales\zh_TW\messages.json')) {
                 if (-not (Test-Path -LiteralPath (Join-Path $installDir $name) -PathType Leaf)) {
                     throw "Installed payload is missing $name."
