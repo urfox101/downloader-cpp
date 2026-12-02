@@ -2,11 +2,15 @@
 
 Downloader C++ is a Windows download manager with a native desktop application and a command-line downloader. The HTTP/HTTPS engine supports segmented transfers, bandwidth limits, fallback mirrors and checksum verification. The C++20 project is based on [Downloader](https://github.com/stevenke1981/Downloader).
 
+Version 0.10.0 completes the native Win32 desktop app. It adds a menu bar, an SVG icon toolbar with search, a category sidebar with counts, and a sortable task list with progress bars, status and integrity colors. A segment bar shows each connection's progress. The app has dialogs for adding downloads, three-tab settings, task properties with an activity log, and About. It also offers an always-on-top compact window, queue import and export as JSON, drag and drop, and clipboard watching. You can switch between English and Traditional Chinese at runtime. All 35 interface icons are bundled SVG files drawn by a built-in renderer. The app icon is a multi-resolution `.ico` from 16 to 256 px.
+
 ## Install on Windows
 
-Download **downloader-cpp-setup-windows-x64.exe** from the [v0.9.0 release](https://github.com/urfox101/downloader-cpp/releases/tag/v0.9.0). The installer supports Windows 10 and later on x64, runs for the current user, and offers English and Traditional Chinese. Launch **Downloader C++** from Start. Select the PATH option during setup to use the CLI from a newly opened terminal.
+Download **downloader-cpp-setup-windows-x64.exe** from the [v0.10.0 release](https://github.com/urfox101/downloader-cpp/releases/tag/v0.10.0). The installer supports Windows 10 and later on x64, runs for the current user, and offers English and Traditional Chinese. Launch **Downloader C++** from Start. Select the PATH option during setup to use the CLI from a newly opened terminal.
 
-To verify the downloaded installer in PowerShell, compare the hash below with its entry in the release's **SHA256SUMS.txt**.
+The release also provides **downloader-cpp-v0.10.0-windows-x86_64.zip**, a portable bundle you can extract without installing. It contains the four executables in `windows-x86_64`, the `libdlcore.a` static library, public headers and the SVG icon sources.
+
+To verify a download in PowerShell, compare the hash below with its entry in the release's **SHA256SUMS.txt**.
 
 ~~~powershell
 Get-FileHash .\downloader-cpp-setup-windows-x64.exe -Algorithm SHA256
@@ -54,4 +58,4 @@ ctest --test-dir build --output-on-failure
 
 ## License
 
-Personal, noncommercial use is free. Commercial use, including internal business use and work for clients, requires a separate paid written license. 個人非商業用途免費。商業使用須事先取得付費書面授權。 Earlier grants and third-party component licenses continue to apply to the material they cover. [License](https://github.com/urfox101/downloader-cpp/blob/v0.9.0/LICENSE) · [Third-party notices](https://github.com/urfox101/downloader-cpp/blob/v0.9.0/THIRD-PARTY-NOTICES.txt) · [Commercial licensing inquiries](https://github.com/urfox101/downloader-cpp/issues)
+Personal, noncommercial use is free. Commercial use, including internal business use and work for clients, requires a separate paid written license. 個人非商業用途免費。商業使用須事先取得付費書面授權。 Earlier grants and third-party component licenses continue to apply to the material they cover. [License](https://github.com/urfox101/downloader-cpp/blob/v0.10.0/LICENSE) · [Third-party notices](https://github.com/urfox101/downloader-cpp/blob/v0.10.0/THIRD-PARTY-NOTICES.txt) · [Commercial licensing inquiries](https://github.com/urfox101/downloader-cpp/issues)

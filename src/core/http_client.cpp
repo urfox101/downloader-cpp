@@ -389,7 +389,7 @@ public:
         for (std::uint32_t hop = 0; hop <= req.max_redirects; ++hop) {
             if (stop.stop_requested()) return Result<HttpResponse>::err("cancelled");
             const std::wstring ua = utf8_to_wide(
-                req.user_agent.value_or("Downloader-Cpp/0.9.0"));
+                req.user_agent.value_or("Downloader-Cpp/0.10.0"));
             DWORD access_type = WINHTTP_ACCESS_TYPE_DEFAULT_PROXY;
             std::wstring wproxy;
             if (req.proxy && !req.proxy->empty()) {
@@ -829,7 +829,7 @@ public:
                                   (cur_url->scheme == "https" && *port == 443);
             if (!def_port) raw_req += ":" + port_str;
             raw_req += "\r\n";
-            raw_req += "User-Agent: " + req.user_agent.value_or("Downloader-Cpp/0.9.0") + "\r\n";
+            raw_req += "User-Agent: " + req.user_agent.value_or("Downloader-Cpp/0.10.0") + "\r\n";
             raw_req += "Accept: */*\r\n";
             raw_req += "Connection: close\r\n";
             if (req.range) raw_req += "Range: " + *req.range + "\r\n";

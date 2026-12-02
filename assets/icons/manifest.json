@@ -1,0 +1,483 @@
+{
+  "name": "Downloader C++ Fluent Icon Pack",
+  "version": "0.10.0",
+  "icon_count": 35,
+  "style": "Windows 11 Fluent-inspired flat geometric vector (24x24 viewBox with 2px safe margin, 1.85px round-capped strokes, 0.14 two-tone fills)",
+  "svg_subset_contract": {
+    "allowed_elements": [
+      "svg",
+      "g",
+      "path",
+      "rect",
+      "circle",
+      "ellipse",
+      "line",
+      "polyline",
+      "polygon"
+    ],
+    "forbidden_elements": [
+      "style",
+      "defs",
+      "linearGradient",
+      "radialGradient",
+      "filter",
+      "text",
+      "use"
+    ],
+    "color_format": "#RRGGBB or none (no currentColor)",
+    "transforms": "none"
+  },
+  "palette": {
+    "primary_cobalt": "#1565C0",
+    "secondary_cyan": "#0EA5E9",
+    "neutral_slate": "#334155",
+    "success_green": "#16A34A",
+    "warning_amber": "#D97706",
+    "danger_red": "#DC2626"
+  },
+  "provenance": {
+    "image_generator_status": "HTTP 429 RESOURCE_EXHAUSTED (quota unavailable during session)",
+    "grounding_reference": "extension/icons/icon128.png",
+    "authoring_method": "Direct pure-vector authoring following Windows 11 Fluent design principles and brand continuity with extension/icons/icon128.png.",
+    "prompt_summary": {
+      "hero_app_icon": "Modern Windows 11 Fluent-inspired rounded squircle cobalt-blue (#1565C0) to sky-cyan (#0EA5E9) icon with bold crisp white downward download arrow and 3 subtle segmented progress bars below, clean flat vector aesthetic.",
+      "ui_icon_sheet": "Cohesive modern flat geometric 24x24 UI icon pack with uniform 1.85px round strokes, 2px safe margins, and subtle 0.14 two-tone fills covering toolbar actions, sidebar categories, and status/integrity badges."
+    },
+    "visual_notes": "Adopted the rounded squircle silhouette, cobalt-to-cyan oceanic depth, bold downward download arrow, and segmented progress bar motif from extension/icons/icon128.png and the Fluent desktop palette."
+  },
+  "ico_artifacts": [
+    "installer/downloader.ico",
+    "assets/icons/downloader.ico"
+  ],
+  "ico_resolutions": [
+    16,
+    24,
+    32,
+    48,
+    64,
+    128,
+    256
+  ],
+  "icons": [
+    {
+      "id": "App",
+      "resource_id": "IDR_SVG_APP",
+      "filename": "app.svg",
+      "group": "app",
+      "viewBox": "0 0 64 64",
+      "palette": [
+        "#1565C0",
+        "#1976D2",
+        "#0EA5E9",
+        "#38BDF8",
+        "#0D47A1",
+        "#FFFFFF",
+        "#BAE6FD",
+        "#7DD3FC"
+      ],
+      "description": "Windows 11 Fluent rounded squircle in layered cobalt-blue to sky-cyan planes with bold crisp white download arrow and three segmented progress bars below."
+    },
+    {
+      "id": "Add",
+      "resource_id": "IDR_SVG_ADD",
+      "filename": "add.svg",
+      "group": "toolbar",
+      "viewBox": "0 0 24 24",
+      "palette": [
+        "#1565C0"
+      ],
+      "description": "Circular cobalt-accented plus badge for adding a new download."
+    },
+    {
+      "id": "Start",
+      "resource_id": "IDR_SVG_START",
+      "filename": "start.svg",
+      "group": "toolbar",
+      "viewBox": "0 0 24 24",
+      "palette": [
+        "#16A34A"
+      ],
+      "description": "Rounded emerald play triangle for starting or resuming selected download."
+    },
+    {
+      "id": "Pause",
+      "resource_id": "IDR_SVG_PAUSE",
+      "filename": "pause.svg",
+      "group": "toolbar",
+      "viewBox": "0 0 24 24",
+      "palette": [
+        "#D97706"
+      ],
+      "description": "Dual rounded amber pause bars for pausing selected download."
+    },
+    {
+      "id": "StartAll",
+      "resource_id": "IDR_SVG_START_ALL",
+      "filename": "start_all.svg",
+      "group": "toolbar",
+      "viewBox": "0 0 24 24",
+      "palette": [
+        "#16A34A"
+      ],
+      "description": "Double green play triangles representing start all queued downloads."
+    },
+    {
+      "id": "PauseAll",
+      "resource_id": "IDR_SVG_PAUSE_ALL",
+      "filename": "pause_all.svg",
+      "group": "toolbar",
+      "viewBox": "0 0 24 24",
+      "palette": [
+        "#D97706"
+      ],
+      "description": "Twin amber pause bar pairs representing pause all active downloads."
+    },
+    {
+      "id": "Delete",
+      "resource_id": "IDR_SVG_DELETE",
+      "filename": "delete.svg",
+      "group": "toolbar",
+      "viewBox": "0 0 24 24",
+      "palette": [
+        "#DC2626"
+      ],
+      "description": "Red Fluent trash bin icon for removing download tasks."
+    },
+    {
+      "id": "Clear",
+      "resource_id": "IDR_SVG_CLEAR",
+      "filename": "clear.svg",
+      "group": "toolbar",
+      "viewBox": "0 0 24 24",
+      "palette": [
+        "#334155",
+        "#0EA5E9"
+      ],
+      "description": "Diagonal sweeping broom in slate and sky-cyan for clearing completed items."
+    },
+    {
+      "id": "Settings",
+      "resource_id": "IDR_SVG_SETTINGS",
+      "filename": "settings.svg",
+      "group": "toolbar",
+      "viewBox": "0 0 24 24",
+      "palette": [
+        "#334155",
+        "#1565C0"
+      ],
+      "description": "Precision 8-tooth Fluent gear with cobalt center hub."
+    },
+    {
+      "id": "Compact",
+      "resource_id": "IDR_SVG_COMPACT",
+      "filename": "compact.svg",
+      "group": "toolbar",
+      "viewBox": "0 0 24 24",
+      "palette": [
+        "#334155",
+        "#0EA5E9",
+        "#1565C0"
+      ],
+      "description": "Window frame with inset bottom-right floating mini-window for compact mode."
+    },
+    {
+      "id": "Language",
+      "resource_id": "IDR_SVG_LANGUAGE",
+      "filename": "language.svg",
+      "group": "toolbar",
+      "viewBox": "0 0 24 24",
+      "palette": [
+        "#334155",
+        "#0EA5E9",
+        "#1565C0"
+      ],
+      "description": "Geometric globe with meridian and latitude lines for language switching."
+    },
+    {
+      "id": "ImportQueue",
+      "resource_id": "IDR_SVG_IMPORT_QUEUE",
+      "filename": "import_queue.svg",
+      "group": "toolbar",
+      "viewBox": "0 0 24 24",
+      "palette": [
+        "#334155",
+        "#1565C0"
+      ],
+      "description": "Open queue tray with cobalt downward arrow for importing a download queue."
+    },
+    {
+      "id": "ExportQueue",
+      "resource_id": "IDR_SVG_EXPORT_QUEUE",
+      "filename": "export_queue.svg",
+      "group": "toolbar",
+      "viewBox": "0 0 24 24",
+      "palette": [
+        "#334155",
+        "#0EA5E9",
+        "#1565C0"
+      ],
+      "description": "Open queue tray with upward arrow for exporting the download queue."
+    },
+    {
+      "id": "Folder",
+      "resource_id": "IDR_SVG_FOLDER",
+      "filename": "folder.svg",
+      "group": "toolbar",
+      "viewBox": "0 0 24 24",
+      "palette": [
+        "#334155",
+        "#D97706"
+      ],
+      "description": "Fluent folder with warm amber two-tone fill for opening target folders."
+    },
+    {
+      "id": "Info",
+      "resource_id": "IDR_SVG_INFO",
+      "filename": "info.svg",
+      "group": "toolbar",
+      "viewBox": "0 0 24 24",
+      "palette": [
+        "#1565C0",
+        "#0EA5E9"
+      ],
+      "description": "Information circle badge in cobalt and sky-cyan for task properties and about info."
+    },
+    {
+      "id": "Search",
+      "resource_id": "IDR_SVG_SEARCH",
+      "filename": "search.svg",
+      "group": "toolbar",
+      "viewBox": "0 0 24 24",
+      "palette": [
+        "#334155",
+        "#0EA5E9"
+      ],
+      "description": "Crisp magnifying glass for filtering and searching downloads."
+    },
+    {
+      "id": "Speed",
+      "resource_id": "IDR_SVG_SPEED",
+      "filename": "speed.svg",
+      "group": "toolbar",
+      "viewBox": "0 0 24 24",
+      "palette": [
+        "#334155",
+        "#0EA5E9",
+        "#1565C0"
+      ],
+      "description": "Speedometer gauge with dynamic cyan needle for transfer speed and bandwidth limits."
+    },
+    {
+      "id": "CatAll",
+      "resource_id": "IDR_SVG_CAT_ALL",
+      "filename": "cat_all.svg",
+      "group": "category",
+      "viewBox": "0 0 24 24",
+      "palette": [
+        "#1565C0",
+        "#334155",
+        "#0EA5E9"
+      ],
+      "description": "Four-tile rounded grid representing all downloads."
+    },
+    {
+      "id": "CatActive",
+      "resource_id": "IDR_SVG_CAT_ACTIVE",
+      "filename": "cat_active.svg",
+      "group": "category",
+      "viewBox": "0 0 24 24",
+      "palette": [
+        "#0EA5E9",
+        "#1565C0"
+      ],
+      "description": "Active downloads filter badge with sky-cyan rounded frame and cobalt downward stream arrow."
+    },
+    {
+      "id": "CatCompleted",
+      "resource_id": "IDR_SVG_CAT_COMPLETED",
+      "filename": "cat_completed.svg",
+      "group": "category",
+      "viewBox": "0 0 24 24",
+      "palette": [
+        "#16A34A"
+      ],
+      "description": "Rounded emerald square badge with checkmark for completed downloads filter."
+    },
+    {
+      "id": "CatVideo",
+      "resource_id": "IDR_SVG_CAT_VIDEO",
+      "filename": "cat_video.svg",
+      "group": "category",
+      "viewBox": "0 0 24 24",
+      "palette": [
+        "#334155",
+        "#1565C0"
+      ],
+      "description": "Widescreen media frame with central cobalt play glyph for video files."
+    },
+    {
+      "id": "CatMusic",
+      "resource_id": "IDR_SVG_CAT_MUSIC",
+      "filename": "cat_music.svg",
+      "group": "category",
+      "viewBox": "0 0 24 24",
+      "palette": [
+        "#0EA5E9",
+        "#1565C0"
+      ],
+      "description": "Beamed eighth-note pair in sky-cyan and cobalt for audio and music files."
+    },
+    {
+      "id": "CatArchives",
+      "resource_id": "IDR_SVG_CAT_ARCHIVES",
+      "filename": "cat_archives.svg",
+      "group": "category",
+      "viewBox": "0 0 24 24",
+      "palette": [
+        "#334155",
+        "#D97706"
+      ],
+      "description": "Zippered archive package box in slate and amber for compressed archives."
+    },
+    {
+      "id": "CatDocuments",
+      "resource_id": "IDR_SVG_CAT_DOCUMENTS",
+      "filename": "cat_documents.svg",
+      "group": "category",
+      "viewBox": "0 0 24 24",
+      "palette": [
+        "#334155",
+        "#1565C0"
+      ],
+      "description": "Folded-corner document sheet with crisp cobalt text lines."
+    },
+    {
+      "id": "CatPrograms",
+      "resource_id": "IDR_SVG_CAT_PROGRAMS",
+      "filename": "cat_programs.svg",
+      "group": "category",
+      "viewBox": "0 0 24 24",
+      "palette": [
+        "#334155",
+        "#1565C0",
+        "#0EA5E9"
+      ],
+      "description": "Application window with terminal prompt chevron for executable programs and installers."
+    },
+    {
+      "id": "CatImages",
+      "resource_id": "IDR_SVG_CAT_IMAGES",
+      "filename": "cat_images.svg",
+      "group": "category",
+      "viewBox": "0 0 24 24",
+      "palette": [
+        "#334155",
+        "#0EA5E9",
+        "#D97706"
+      ],
+      "description": "Picture frame with sun orb and mountain peaks for image files."
+    },
+    {
+      "id": "CatOther",
+      "resource_id": "IDR_SVG_CAT_OTHER",
+      "filename": "cat_other.svg",
+      "group": "category",
+      "viewBox": "0 0 24 24",
+      "palette": [
+        "#334155",
+        "#0EA5E9"
+      ],
+      "description": "Isometric hexagonal package cube for uncategorized file types."
+    },
+    {
+      "id": "StatusQueued",
+      "resource_id": "IDR_SVG_STATUS_QUEUED",
+      "filename": "status_queued.svg",
+      "group": "status",
+      "viewBox": "0 0 24 24",
+      "palette": [
+        "#334155"
+      ],
+      "description": "Slate clock badge indicating a queued download waiting for a slot."
+    },
+    {
+      "id": "StatusDownloading",
+      "resource_id": "IDR_SVG_STATUS_DOWNLOADING",
+      "filename": "status_downloading.svg",
+      "group": "status",
+      "viewBox": "0 0 24 24",
+      "palette": [
+        "#1565C0",
+        "#0EA5E9"
+      ],
+      "description": "Cobalt and sky-cyan circle badge with download arrow and progress bar."
+    },
+    {
+      "id": "StatusPaused",
+      "resource_id": "IDR_SVG_STATUS_PAUSED",
+      "filename": "status_paused.svg",
+      "group": "status",
+      "viewBox": "0 0 24 24",
+      "palette": [
+        "#D97706"
+      ],
+      "description": "Amber circular status badge with dual vertical pause strokes."
+    },
+    {
+      "id": "StatusVerifying",
+      "resource_id": "IDR_SVG_STATUS_VERIFYING",
+      "filename": "status_verifying.svg",
+      "group": "status",
+      "viewBox": "0 0 24 24",
+      "palette": [
+        "#0EA5E9",
+        "#1565C0"
+      ],
+      "description": "Dual circular scan arcs with inner check indicating checksum verification in progress."
+    },
+    {
+      "id": "StatusCompleted",
+      "resource_id": "IDR_SVG_STATUS_COMPLETED",
+      "filename": "status_completed.svg",
+      "group": "status",
+      "viewBox": "0 0 24 24",
+      "palette": [
+        "#16A34A"
+      ],
+      "description": "Emerald circular status badge with crisp checkmark for completed downloads."
+    },
+    {
+      "id": "StatusError",
+      "resource_id": "IDR_SVG_STATUS_ERROR",
+      "filename": "status_error.svg",
+      "group": "status",
+      "viewBox": "0 0 24 24",
+      "palette": [
+        "#DC2626"
+      ],
+      "description": "Red circular status badge with exclamation mark for failed downloads."
+    },
+    {
+      "id": "ShieldCheck",
+      "resource_id": "IDR_SVG_SHIELD_CHECK",
+      "filename": "shield_check.svg",
+      "group": "status",
+      "viewBox": "0 0 24 24",
+      "palette": [
+        "#16A34A"
+      ],
+      "description": "Emerald Fluent integrity shield with checkmark for verified checksums."
+    },
+    {
+      "id": "ShieldFail",
+      "resource_id": "IDR_SVG_SHIELD_FAIL",
+      "filename": "shield_fail.svg",
+      "group": "status",
+      "viewBox": "0 0 24 24",
+      "palette": [
+        "#DC2626"
+      ],
+      "description": "Red Fluent integrity shield with cross for failed checksum verification."
+    }
+  ]
+}
