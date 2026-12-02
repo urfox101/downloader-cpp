@@ -1,0 +1,806 @@
+#include "dlcore/engine.hpp"
+#include "dlcore/protocols/sites.hpp"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <thread>
+#include <vector>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
+namespace dlcore {
+
+namespace {
+
+class PositionedFile {
+public:
+    PositionedFile() = default;
+    ~PositionedFile() noexcept { close(); }
+    PositionedFile(const PositionedFile&) = delete;
+    PositionedFile& operator=(const PositionedFile&) = delete;
+
+    Result<void> open(const std::filesystem::path& path, bool truncate) {
+        close();
+#ifdef _WIN32
+        const DWORD disp = truncate ? CREATE_ALWAYS : OPEN_ALWAYS;
+        handle_ = CreateFileW(
+            path.wstring().c_str(),
+            GENERIC_WRITE | GENERIC_READ,
+            FILE_SHARE_READ,
+            nullptr,
+            disp,
+            FILE_ATTRIBUTE_NORMAL,
+            nullptr);
+        if (handle_ == INVALID_HANDLE_VALUE) {
+            return Result<void>::err("cannot open file for writing: " + path.string());
+        }
+#else
+        const int flags = O_CREAT | O_RDWR | (truncate ? O_TRUNC : 0);
+        fd_ = ::open(path.c_str(), flags, 0644);
+        if (fd_ < 0) {
+            return Result<void>::err("cannot open file for writing: " + path.string());
+        }
+#endif
+        return Result<void>::ok();
+    }
+
+    Result<void> write_at(std::uint64_t offset, std::span<const std::uint8_t> data) {
+        if (data.empty()) return Result<void>::ok();
+#ifdef _WIN32
+        std::lock_guard lock(win_mu_);
+        LARGE_INTEGER li{};
+        li.QuadPart = static_cast<LONGLONG>(offset);
+        if (!SetFilePointerEx(handle_, li, nullptr, FILE_BEGIN)) {
+            return Result<void>::err("disk write error: seek failed");
+        }
+        std::size_t done = 0;
+        while (done < data.size()) {
+            DWORD written = 0;
+            if (!WriteFile(
+                    handle_, data.data() + done,
+                    static_cast<DWORD>(data.size() - done), &written, nullptr)) {
+                return Result<void>::err("disk write error: WriteFile failed");
+            }
+            done += written;
+        }
+#else
+        std::size_t done = 0;
+        while (done < data.size()) {
+            const ssize_t n = ::pwrite(
+                fd_, data.data() + done, data.size() - done,
+                static_cast<off_t>(offset + done));
+            if (n <= 0) {
+                return Result<void>::err("disk write error: pwrite failed");
+            }
+            done += static_cast<std::size_t>(n);
+        }
+#endif
+        return Result<void>::ok();
+    }
+
+    void sync_and_close() noexcept {
+#ifdef _WIN32
+        if (handle_ != INVALID_HANDLE_VALUE) {
+            FlushFileBuffers(handle_);
+            CloseHandle(handle_);
+            handle_ = INVALID_HANDLE_VALUE;
+        }
+#else
+        if (fd_ >= 0) {
+            ::fsync(fd_);
+            ::close(fd_);
+            fd_ = -1;
+        }
+#endif
+    }
+
+    void close() noexcept {
+#ifdef _WIN32
+        if (handle_ != INVALID_HANDLE_VALUE) {
+            CloseHandle(handle_);
+            handle_ = INVALID_HANDLE_VALUE;
+        }
+#else
+        if (fd_ >= 0) {
+            ::close(fd_);
+            fd_ = -1;
+        }
+#endif
+    }
+
+private:
+#ifdef _WIN32
+    HANDLE handle_{INVALID_HANDLE_VALUE};
+    std::mutex win_mu_;
+#else
+    int fd_{-1};
+#endif
+};
+
+bool is_permanent_http_error(std::uint16_t status) noexcept {
+    return status >= 400 && status < 500 && status != 408 && status != 429;
+}
+
+void sleep_backoff(std::uint32_t attempt, std::stop_token stop) {
+    const std::uint32_t shift = std::min(attempt, 6U);
+    const auto delay = std::chrono::milliseconds(500ULL << shift);
+    const auto deadline = std::chrono::steady_clock::now() + delay;
+    while (!stop.stop_requested() && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+}
+
+}  // namespace
+
+Result<ProbeResult> probe_url(
+    IHttpClient& http, const Source& src, const std::string& proxy, std::stop_token stop) {
+    HttpRequest req;
+    req.method = "GET";
+    req.url = src.url;
+    req.headers = src.headers;
+    req.user_agent = src.user_agent;
+    req.referer = src.referer;
+    req.cookie = src.cookie;
+    req.authorization = src.authorization;
+    req.range = "bytes=0-0";
+    if (!proxy.empty()) req.proxy = proxy;
+
+    auto resp = http.send(req, stop);
+    if (!resp) return Result<ProbeResult>::err(resp.error());
+
+    auto& r = resp.value();
+    if (!r.is_success()) {
+        return Result<ProbeResult>::err("http " + std::to_string(r.status_code) + " " + r.reason_phrase);
+    }
+
+    ProbeResult p;
+    p.final_url = r.final_url;
+    if (const auto cd = r.first_header("content-disposition")) {
+        p.disposition_name = name_from_disposition(*cd);
+    }
+    if (const auto etag = r.first_header("etag")) {
+        const std::string et = trim_ascii(*etag);
+        if (!et.starts_with("W/") && !et.starts_with("w/")) {
+            p.etag = et;
+        }
+    }
+    if (const auto lm = r.first_header("last-modified")) {
+        p.last_modified = trim_ascii(*lm);
+    }
+
+    if (r.status_code == 206) {
+        const auto cr_headers = r.all_headers("content-range");
+        if (cr_headers.size() != 1) {
+            return Result<ProbeResult>::err("http error: invalid multiple Content-Range headers");
+        }
+        const auto cr = parse_content_range(cr_headers[0]);
+        if (!cr || cr->start != 0 || cr->end != 0) {
+            return Result<ProbeResult>::err("http error: unexpected Content-Range on probe");
+        }
+        if (cr->total) {
+            p.total = *cr->total;
+            p.range = true;
+        }
+        p.header_checksums = checksums_from_headers(r.headers, false);
+    } else {
+        p.total = r.content_length;
+        p.range = false;
+        p.header_checksums = checksums_from_headers(r.headers, true);
+    }
+    return Result<ProbeResult>::ok(std::move(p));
+}
+
+Verification verify_downloaded_file(
+    Task& task,
+    std::mutex& task_mu,
+    IHttpClient& http,
+    bool auto_verify,
+    const std::string& proxy,
+    std::stop_token stop) {
+    Verification v;
+    std::optional<Checksum> target;
+    std::filesystem::path file_path;
+    std::string final_url;
+    std::string file_name;
+    std::vector<Checksum> header_cs;
+    std::optional<std::string> etag;
+    std::shared_ptr<std::atomic<std::uint64_t>> progress;
+
+    {
+        std::lock_guard lock(task_mu);
+        target = task.checksum;
+        file_path = task.final_path();
+        final_url = task.final_url.value_or(task.url);
+        file_name = task.display_name();
+        header_cs = task.header_checksums;
+        etag = task.etag;
+        progress = task.verify_done;
+        if (progress) progress->store(0, std::memory_order_relaxed);
+    }
+
+    if (!target && !auto_verify) {
+        v.state = VerifyState::Unverified;
+        v.note = "auto-verify disabled";
+        return v;
+    }
+
+    // Pick strongest header checksum if no user checksum
+    if (!target && !header_cs.empty()) {
+        for (const auto& cs : header_cs) {
+            if (!target || algo_strength(cs.algo) > algo_strength(target->algo)) {
+                target = cs;
+            }
+        }
+    }
+
+    // Probe sidecar checksums (.sha256, SHA256SUMS) when auto_verify is on
+    if (!target && auto_verify) {
+        if (const auto parsed = parse_url(final_url)) {
+            static constexpr std::array<std::string_view, 2> kSidecars{".sha256", ".md5"};
+            for (const auto ext : kSidecars) {
+                if (stop.stop_requested()) break;
+                HttpRequest req;
+                req.url = final_url + std::string(ext);
+                if (!proxy.empty()) req.proxy = proxy;
+                if (auto r = http.send(req, stop); r && r.value().is_success() && r.value().body) {
+                    if (auto body = read_body_limited(*r.value().body, 1024 * 1024, stop)) {
+                        if (auto cs = find_in_checksum_list(
+                                body.value(), file_name, algo_from_file_name(ext), true)) {
+                            cs->source = req.url;
+                            target = *cs;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (!target) {
+                const auto slash = parsed->path.rfind('/');
+                const std::string dir_path =
+                    (slash == std::string::npos) ? "/" : parsed->path.substr(0, slash + 1);
+                ParsedUrl sum_url = *parsed;
+                sum_url.query.reset();
+                sum_url.fragment.reset();
+                sum_url.path = dir_path + "SHA256SUMS";
+                HttpRequest req;
+                req.url = sum_url.to_string();
+                if (!proxy.empty()) req.proxy = proxy;
+                if (auto r = http.send(req, stop); r && r.value().is_success() && r.value().body) {
+                    if (auto body = read_body_limited(*r.value().body, 2 * 1024 * 1024, stop)) {
+                        if (auto cs = find_in_checksum_list(
+                                body.value(), file_name, HashAlgo::Sha256, false)) {
+                            cs->source = req.url;
+                            target = *cs;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback reference: ETag MD5
+    if (!target && etag) {
+        target = etag_md5(*etag);
+    }
+
+    if (!target) {
+        v.state = VerifyState::NoChecksum;
+        v.note = "size and segments verified; no checksum available";
+        return v;
+    }
+
+    v.algo = target->algo;
+    v.expected = target->expected;
+    v.source = target->source;
+
+    auto actual = hash_file(file_path, target->algo, progress.get());
+    if (!actual) {
+        v.state = VerifyState::Failed;
+        v.note = actual.error();
+        return v;
+    }
+    v.actual = actual.value();
+    if (to_lower_ascii(v.actual) == to_lower_ascii(v.expected)) {
+        v.state = VerifyState::Verified;
+    } else {
+        v.state = VerifyState::Failed;
+        v.note = "verification failed: checksum mismatch";
+    }
+    return v;
+}
+
+Outcome download_task(Task& task, std::mutex& task_mu, const EngineCtx& ctx) {
+    if (!ctx.http) {
+        std::lock_guard lock(task_mu);
+        task.status = Status::Error;
+        task.error = "internal error: missing HTTP client";
+        return Outcome::Failed;
+    }
+
+    std::string raw_url;
+    std::optional<std::string> raw_cookie;
+    DownloadKind raw_kind = DownloadKind::Auto;
+    {
+        std::lock_guard lock(task_mu);
+        task.status = Status::Downloading;
+        task.error.reset();
+        raw_url = task.url;
+        raw_cookie = task.cookie;
+        raw_kind = task.kind;
+    }
+
+    // Built-in site auto-resolution for GUI, Manager, and CLI tasks (Facebook Reel, YouTube, X)
+    if (protocols::sites::facebook_reel_id(raw_url)) {
+        auto fb = protocols::sites::resolve_facebook_reel(*ctx.http, raw_url, raw_cookie, {}, ctx.stop);
+        if (!fb) {
+            std::lock_guard lock(task_mu);
+            task.status = Status::Error;
+            task.error = fb.error();
+            return Outcome::Failed;
+        }
+        std::lock_guard lock(task_mu);
+        task.resolved_url = fb.value().url;
+        if (fb.value().sd_url) task.module_mirrors.push_back(*fb.value().sd_url);
+        if (!task.suggested_name && fb.value().title) task.suggested_name = *fb.value().title + ".mp4";
+        if (!task.user_agent) task.user_agent = fb.value().user_agent;
+    } else if (protocols::sites::youtube_video_id(raw_url)) {
+        auto yt = protocols::sites::resolve_youtube(
+            *ctx.http, raw_url, raw_kind == DownloadKind::Audio, "https://www.youtube.com/", ctx.stop);
+        if (!yt) {
+            std::lock_guard lock(task_mu);
+            task.status = Status::Error;
+            task.error = yt.error();
+            return Outcome::Failed;
+        }
+        std::lock_guard lock(task_mu);
+        if (yt.value().progressive) task.resolved_url = yt.value().progressive->url;
+        else if (yt.value().audio) task.resolved_url = yt.value().audio->url;
+        else if (yt.value().video) task.resolved_url = yt.value().video->url;
+        if (!task.suggested_name && yt.value().title) {
+            task.suggested_name = *yt.value().title + (raw_kind == DownloadKind::Audio ? ".m4a" : ".mp4");
+        }
+        if (!task.user_agent) task.user_agent = yt.value().user_agent;
+    } else if (protocols::sites::x_status_id(raw_url)) {
+        auto xv = protocols::sites::resolve_x(*ctx.http, raw_url, "https://cdn.syndication.twimg.com/", ctx.stop);
+        if (!xv) {
+            std::lock_guard lock(task_mu);
+            task.status = Status::Error;
+            task.error = xv.error();
+            return Outcome::Failed;
+        }
+        std::lock_guard lock(task_mu);
+        task.resolved_url = xv.value().url;
+        if (!task.suggested_name && xv.value().title) {
+            task.suggested_name = *xv.value().title + (xv.value().is_hls ? ".m3u8" : ".mp4");
+        }
+    }
+
+    std::vector<Source> sources;
+    {
+        std::lock_guard lock(task_mu);
+        sources = build_sources(task);
+    }
+
+    std::string primary_error;
+
+    for (std::size_t src_idx = 0; src_idx < sources.size(); ++src_idx) {
+        if (ctx.stop.stop_requested()) {
+            std::lock_guard lock(task_mu);
+            task.status = Status::Paused;
+            return Outcome::Paused;
+        }
+        const Source& src = sources[src_idx];
+        const bool is_mirror = src.mirror.has_value();
+
+        // Probe with retries
+        Result<ProbeResult> probe_res = Result<ProbeResult>::err("not probed");
+        for (std::uint32_t attempt = 0; attempt <= ctx.retries; ++attempt) {
+            if (ctx.stop.stop_requested()) {
+                std::lock_guard lock(task_mu);
+                task.status = Status::Paused;
+                return Outcome::Paused;
+            }
+            probe_res = probe_url(*ctx.http, src, ctx.proxy, ctx.stop);
+            if (probe_res) break;
+            if (!mirror_worthy(probe_res.error())) break;
+            if (attempt < ctx.retries) sleep_backoff(attempt, ctx.stop);
+        }
+
+        if (!probe_res) {
+            if (!is_mirror) primary_error = probe_res.error();
+            if (!mirror_worthy(probe_res.error())) {
+                std::lock_guard lock(task_mu);
+                task.status = Status::Error;
+                task.error = primary_error.empty() ? probe_res.error() : primary_error;
+                return Outcome::Failed;
+            }
+            continue;
+        }
+
+        const ProbeResult& probe = probe_res.value();
+        std::filesystem::path dir;
+        std::filesystem::path part_path;
+        std::filesystem::path publish_path;
+        std::filesystem::path overwrite_target;
+        std::uint32_t conns = 8;
+        bool use_range = false;
+        bool truncate_part = true;
+        std::optional<std::uint64_t> total_size = probe.total;
+
+        {
+            std::lock_guard lock(task_mu);
+            const bool has_partial =
+                !task.segments.empty() && task.resumable && std::filesystem::exists(task.part_path());
+
+            if (is_mirror) {
+                if (!mirror_accepts(task.total, has_partial, probe)) {
+                    task.append_log("mirror skipped due to size/range mismatch");
+                    continue;
+                }
+            }
+
+            // Determine filename if not set yet
+            if (task.file_name.empty()) {
+                std::string candidate;
+                if (task.suggested_name && !task.suggested_name->empty()) {
+                    candidate = sanitize_filename(*task.suggested_name);
+                } else if (probe.disposition_name && !probe.disposition_name->empty()) {
+                    candidate = sanitize_filename(*probe.disposition_name);
+                } else {
+                    candidate = name_from_url(probe.final_url);
+                }
+                auto resolved = resolve_conflict(task.dir, candidate, task.conflict);
+                if (!resolved) {
+                    task.status = Status::Error;
+                    task.error = resolved.error();
+                    return Outcome::Failed;
+                }
+                task.file_name = resolved.value();
+                task.category = category_from_name(task.file_name);
+            }
+
+            // Disk space precheck
+            if (total_size) {
+                if (const auto avail = free_space(task.dir)) {
+                    const std::uint64_t needed =
+                        *total_size > task.downloaded() ? (*total_size - task.downloaded()) : 0;
+                    if (needed > *avail) {
+                        task.status = Status::Error;
+                        task.error = "not enough disk space: need " + human_size(needed) +
+                                     ", available " + human_size(*avail);
+                        return Outcome::Failed;
+                    }
+                }
+            }
+
+            // Decide resume vs fresh start
+            bool can_resume = has_partial && probe.range;
+            if (can_resume && task.total != total_size) can_resume = false;
+            if (can_resume && !is_mirror && task.etag && probe.etag && *task.etag != *probe.etag) {
+                can_resume = false;
+            }
+            if (can_resume && !is_mirror && task.last_modified && probe.last_modified &&
+                *task.last_modified != *probe.last_modified) {
+                can_resume = false;
+            }
+
+            if (!can_resume) {
+                task.total = total_size;
+                task.resumable = probe.range;
+                if (!is_mirror) {
+                    task.etag = probe.etag;
+                    task.last_modified = probe.last_modified;
+                }
+                task.final_url = probe.final_url;
+                task.header_checksums = probe.header_checksums;
+                if (total_size && probe.range) {
+                    task.segments = plan_segments(*total_size, task.connections);
+                } else {
+                    task.segments = {Seg::make(0, total_size.value_or(kUnknownEnd))};
+                }
+                truncate_part = true;
+            } else {
+                for (auto& s : task.segments) s.busy = false;
+                truncate_part = false;
+            }
+
+            std::error_code ec;
+            std::filesystem::create_directories(task.dir, ec);
+
+            dir = task.dir;
+            part_path = task.part_path();
+            publish_path = task.final_path();
+            if (task.conflict == ConflictPolicy::Overwrite && std::filesystem::exists(publish_path, ec)) {
+                overwrite_target = publish_path;
+                publish_path = dir / unique_name(dir, task.file_name);
+                part_path = dir / (publish_path.filename().string() + ".part");
+            }
+            conns = std::clamp(task.connections, 1U, kMaxConnections);
+            use_range = task.resumable && total_size.has_value();
+        }
+
+        PositionedFile file;
+        if (auto open_res = file.open(part_path, truncate_part); !open_res) {
+            std::lock_guard lock(task_mu);
+            task.status = Status::Error;
+            task.error = open_res.error();
+            return Outcome::Failed;
+        }
+
+        // Launch worker threads
+        const std::uint32_t worker_count = use_range ? conns : 1U;
+        std::atomic<bool> failed{false};
+        std::mutex err_mu;
+        std::string worker_err;
+        std::stop_source worker_stop;
+
+        std::stop_callback forward_stop(ctx.stop, [&] { worker_stop.request_stop(); });
+
+        auto worker_fn = [&]() {
+            std::array<std::uint8_t, 32768> buf{};
+            while (!worker_stop.stop_requested() && !failed.load(std::memory_order_acquire)) {
+                std::optional<std::size_t> seg_idx;
+                std::uint64_t cur_pos = 0;
+                std::uint64_t cur_end = 0;
+                {
+                    std::lock_guard lock(task_mu);
+                    seg_idx = claim_segment(task.segments, use_range);
+                    if (seg_idx) {
+                        cur_pos = task.segments[*seg_idx].pos;
+                        cur_end = task.segments[*seg_idx].end;
+                    }
+                }
+                if (!seg_idx) break;
+
+                std::uint32_t attempt = 0;
+                while (!worker_stop.stop_requested() && !failed.load(std::memory_order_acquire)) {
+                    {
+                        std::lock_guard lock(task_mu);
+                        cur_pos = task.segments[*seg_idx].pos;
+                        cur_end = task.segments[*seg_idx].end;
+                    }
+                    if (cur_pos >= cur_end) break;
+
+                    HttpRequest req;
+                    req.method = "GET";
+                    req.url = src.url;
+                    req.headers = src.headers;
+                    req.user_agent = src.user_agent;
+                    req.referer = src.referer;
+                    req.cookie = src.cookie;
+                    req.authorization = src.authorization;
+                    if (!ctx.proxy.empty()) req.proxy = ctx.proxy;
+                    if (use_range) {
+                        req.range = "bytes=" + std::to_string(cur_pos) + "-" +
+                                    std::to_string(cur_end - 1);
+                    }
+
+                    auto resp = ctx.http->send(req, worker_stop.get_token());
+                    if (!resp) {
+                        if (worker_stop.stop_requested()) break;
+                        if (++attempt > ctx.retries) {
+                            std::lock_guard el(err_mu);
+                            if (worker_err.empty()) worker_err = resp.error();
+                            failed.store(true, std::memory_order_release);
+                            worker_stop.request_stop();
+                            break;
+                        }
+                        sleep_backoff(attempt, worker_stop.get_token());
+                        continue;
+                    }
+
+                    auto& r = resp.value();
+                    if (!r.is_success()) {
+                        const std::string err =
+                            "http " + std::to_string(r.status_code) + " " + r.reason_phrase;
+                        if (is_permanent_http_error(r.status_code) || ++attempt > ctx.retries) {
+                            std::lock_guard el(err_mu);
+                            if (worker_err.empty()) worker_err = err;
+                            failed.store(true, std::memory_order_release);
+                            worker_stop.request_stop();
+                            break;
+                        }
+                        sleep_backoff(attempt, worker_stop.get_token());
+                        continue;
+                    }
+
+                    if (use_range && r.status_code != 206) {
+                        std::lock_guard el(err_mu);
+                        if (worker_err.empty()) worker_err = "the file changed on the server";
+                        failed.store(true, std::memory_order_release);
+                        worker_stop.request_stop();
+                        break;
+                    }
+
+                    bool progressed = false;
+                    bool stream_error = false;
+                    std::string stream_err_msg;
+
+                    while (!worker_stop.stop_requested() && !failed.load(std::memory_order_acquire)) {
+                        std::uint64_t live_end = 0;
+                        {
+                            std::lock_guard lock(task_mu);
+                            live_end = task.segments[*seg_idx].end;
+                        }
+                        if (cur_pos >= live_end) break;
+
+                        std::size_t to_read = buf.size();
+                        if (live_end != kUnknownEnd) {
+                            const std::uint64_t rem = live_end - cur_pos;
+                            if (rem < to_read) to_read = static_cast<std::size_t>(rem);
+                        }
+                        auto rd = r.body->read(
+                            std::span<std::uint8_t>(buf.data(), to_read), worker_stop.get_token());
+                        if (!rd) {
+                            stream_error = true;
+                            stream_err_msg = rd.error();
+                            break;
+                        }
+                        const std::size_t n = rd.value();
+                        if (n == 0) {
+                            if (live_end == kUnknownEnd) {
+                                std::lock_guard lock(task_mu);
+                                task.segments[*seg_idx].end = cur_pos;
+                                task.total = cur_pos;
+                            }
+                            break;
+                        }
+
+                        if (ctx.task_limiter && ctx.global_limiter) {
+                            if (!RateLimiter::acquire_dual(
+                                    *ctx.task_limiter, *ctx.global_limiter, n, worker_stop.get_token())) {
+                                break;
+                            }
+                        } else if (ctx.task_limiter) {
+                            if (!ctx.task_limiter->acquire(n, worker_stop.get_token())) break;
+                        } else if (ctx.global_limiter) {
+                            if (!ctx.global_limiter->acquire(n, worker_stop.get_token())) break;
+                        }
+
+                        auto wr = file.write_at(cur_pos, std::span<const std::uint8_t>(buf.data(), n));
+                        if (!wr) {
+                            std::lock_guard el(err_mu);
+                            if (worker_err.empty()) worker_err = wr.error();
+                            failed.store(true, std::memory_order_release);
+                            worker_stop.request_stop();
+                            break;
+                        }
+
+                        cur_pos += n;
+                        progressed = true;
+                        {
+                            std::lock_guard lock(task_mu);
+                            task.segments[*seg_idx].pos = cur_pos;
+                        }
+                    }
+
+                    if (worker_stop.stop_requested() || failed.load(std::memory_order_acquire)) {
+                        break;
+                    }
+
+                    if (stream_error) {
+                        if (use_range && progressed) attempt = 0;
+                        if (!use_range) {
+                            std::lock_guard lock(task_mu);
+                            task.segments[*seg_idx].pos = task.segments[*seg_idx].start;
+                        }
+                        if (++attempt > ctx.retries) {
+                            std::lock_guard el(err_mu);
+                            if (worker_err.empty()) worker_err = stream_err_msg;
+                            failed.store(true, std::memory_order_release);
+                            worker_stop.request_stop();
+                            break;
+                        }
+                        sleep_backoff(attempt, worker_stop.get_token());
+                        continue;
+                    }
+                    break;
+                }
+
+                std::lock_guard lock(task_mu);
+                task.segments[*seg_idx].busy = false;
+            }
+        };
+
+        {
+            std::vector<std::jthread> workers;
+            workers.reserve(worker_count);
+            for (std::uint32_t i = 0; i < worker_count; ++i) {
+                workers.emplace_back(worker_fn);
+            }
+        }
+
+        file.sync_and_close();
+
+        if (ctx.stop.stop_requested()) {
+            std::lock_guard lock(task_mu);
+            task.status = Status::Paused;
+            return Outcome::Paused;
+        }
+
+        if (failed.load(std::memory_order_acquire)) {
+            if (!is_mirror) primary_error = worker_err;
+            if (mirror_worthy(worker_err) && src_idx + 1 < sources.size()) {
+                continue;
+            }
+            std::lock_guard lock(task_mu);
+            task.status = Status::Error;
+            task.error = primary_error.empty() ? worker_err : primary_error;
+            return Outcome::Failed;
+        }
+
+        // Verify segment coverage
+        {
+            std::lock_guard lock(task_mu);
+            if (task.total) {
+                if (auto cov = verify_segment_coverage(task.segments, *task.total); !cov) {
+                    task.status = Status::Error;
+                    task.error = cov.error();
+                    return Outcome::Failed;
+                }
+            }
+            task.status = Status::Verifying;
+        }
+
+        // Publish .part -> publish_path
+        std::error_code ec;
+        std::filesystem::rename(part_path, publish_path, ec);
+        if (ec) {
+            std::lock_guard lock(task_mu);
+            task.status = Status::Error;
+            task.error = "failed to finalize file: " + ec.message();
+            return Outcome::Failed;
+        }
+
+        // Integrity verification
+        Verification ver = verify_downloaded_file(
+            task, task_mu, *ctx.http, ctx.auto_verify, ctx.proxy, ctx.stop);
+
+        if (ver.state == VerifyState::Failed) {
+            std::filesystem::remove(publish_path, ec);
+            std::lock_guard lock(task_mu);
+            task.verification = ver;
+            task.status = Status::Error;
+            task.error = ver.note.empty() ? "verification failed" : ver.note;
+            return Outcome::Failed;
+        }
+
+        // If Overwrite mode used a temporary publish_path, atomically replace overwrite_target
+        if (!overwrite_target.empty()) {
+            std::filesystem::rename(publish_path, overwrite_target, ec);
+            if (ec) {
+                std::filesystem::remove(overwrite_target, ec);
+                ec.clear();
+                std::filesystem::rename(publish_path, overwrite_target, ec);
+            }
+        }
+
+        {
+            std::lock_guard lock(task_mu);
+            task.verification = ver;
+            task.status = Status::Completed;
+            task.error.reset();
+        }
+        return Outcome::Completed;
+    }
+
+    std::lock_guard lock(task_mu);
+    task.status = Status::Error;
+    task.error = primary_error.empty() ? "all download sources failed" : primary_error;
+    return Outcome::Failed;
+}
+
+}  // namespace dlcore

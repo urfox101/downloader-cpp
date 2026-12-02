@@ -1,0 +1,46 @@
+#pragma once
+
+#include "dlcore/http_client.hpp"
+#include "dlcore/limiter.hpp"
+#include "dlcore/segments.hpp"
+#include "dlcore/task.hpp"
+
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <stop_token>
+#include <string>
+
+namespace dlcore {
+
+enum class Outcome : std::uint8_t {
+    Completed = 0,
+    Paused = 1,
+    Failed = 2,
+};
+
+struct EngineCtx {
+    std::shared_ptr<IHttpClient> http;
+    std::shared_ptr<RateLimiter> global_limiter;
+    std::shared_ptr<RateLimiter> task_limiter;
+    std::uint32_t retries{5};
+    bool auto_verify{true};
+    std::string proxy;
+    std::stop_token stop;
+};
+
+[[nodiscard]] Result<ProbeResult> probe_url(
+    IHttpClient& http, const Source& src, const std::string& proxy, std::stop_token stop);
+
+[[nodiscard]] Outcome download_task(
+    Task& task, std::mutex& task_mu, const EngineCtx& ctx);
+
+[[nodiscard]] Verification verify_downloaded_file(
+    Task& task,
+    std::mutex& task_mu,
+    IHttpClient& http,
+    bool auto_verify,
+    const std::string& proxy,
+    std::stop_token stop);
+
+}  // namespace dlcore
