@@ -348,7 +348,8 @@ Outcome download_task(Task& task, std::mutex& task_mu, const EngineCtx& ctx) {
         raw_kind = task.kind;
     }
 
-    // Built-in site auto-resolution for GUI, Manager, and CLI tasks (Facebook Reel, YouTube, X)
+    bool github_archive = false;
+    // Built-in site auto-resolution for GUI, Manager, and CLI tasks.
     if (protocols::sites::facebook_reel_id(raw_url)) {
         auto fb = protocols::sites::resolve_facebook_reel(*ctx.http, raw_url, raw_cookie, {}, ctx.stop);
         if (!fb) {
@@ -397,6 +398,25 @@ Outcome download_task(Task& task, std::mutex& task_mu, const EngineCtx& ctx) {
             task.suggested_name = *xv.value().title + (xv.value().is_hls ? ".m3u8" : ".mp4");
             task.category = Category::Video;  // an HLS playlist is still the post's video
         }
+    } else if (protocols::sites::github_repo_ref(raw_url)) {
+        auto archive = protocols::sites::resolve_github_repo(
+            *ctx.http, raw_url, "https://api.github.com", ctx.stop, ctx.proxy);
+        std::lock_guard lock(task_mu);
+        if (!archive) {
+            if (ctx.stop.stop_requested()) {
+                task.status = Status::Paused;
+                return Outcome::Paused;
+            }
+            task.status = Status::Error;
+            task.error = archive.error();
+            return Outcome::Failed;
+        }
+        github_archive = true;
+        task.resolved_url = std::move(archive.value().url);
+        if (!task.suggested_name || task.suggested_name->empty()) {
+            task.suggested_name = std::move(archive.value().filename);
+        }
+        task.category = Category::Archive;
     } else if (ctx.modules) {
         // Built-in site resolvers above take precedence over resolver modules.
         if (auto prepared = ctx.modules->prepare(task, task_mu, ctx.stop); !prepared) {
@@ -412,6 +432,16 @@ Outcome download_task(Task& task, std::mutex& task_mu, const EngineCtx& ctx) {
     {
         std::lock_guard lock(task_mu);
         sources = build_sources(task);
+    }
+    if (github_archive) {
+        const auto origin = parse_url(raw_url);
+        for (auto& source : sources) {
+            const auto destination = parse_url(source.url);
+            if (!origin || !destination || !same_origin(*origin, *destination)) {
+                source.headers.clear();
+                source.referer.reset();
+            }
+        }
     }
 
     std::string primary_error;
@@ -489,7 +519,7 @@ Outcome download_task(Task& task, std::mutex& task_mu, const EngineCtx& ctx) {
                     return Outcome::Failed;
                 }
                 task.file_name = resolved.value();
-                task.category = category_from_name(task.file_name);
+                if (!github_archive) task.category = category_from_name(task.file_name);
             }
 
             // Disk space precheck
@@ -723,6 +753,17 @@ Outcome download_task(Task& task, std::mutex& task_mu, const EngineCtx& ctx) {
                             failed.store(true, std::memory_order_release);
                             worker_stop.request_stop();
                             break;
+                        }
+                        // The retry starts at byte zero when Range was ignored.
+                        // Drop any bytes beyond the new response's eventual EOF.
+                        if (!use_range) {
+                            if (auto reset = file.open(part_path, true); !reset) {
+                                std::lock_guard el(err_mu);
+                                if (worker_err.empty()) worker_err = reset.error();
+                                failed.store(true, std::memory_order_release);
+                                worker_stop.request_stop();
+                                break;
+                            }
                         }
                         sleep_backoff(attempt, worker_stop.get_token());
                         continue;

@@ -1,4 +1,5 @@
 #include "dlcore/manager.hpp"
+#include "dlcore/protocols/sites.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -325,6 +326,7 @@ Result<std::uint64_t> Manager::try_add(NewDownload d) {
     }
 
     const Settings cfg = settings();
+    const auto github_repo = protocols::sites::github_repo_ref(d.url);
     {
         std::lock_guard lock(entries_mu_);
         if (d.unique) {
@@ -341,8 +343,9 @@ Result<std::uint64_t> Manager::try_add(NewDownload d) {
         t->url = std::move(d.url);
         t->kind = d.kind;
         t->suggested_name = std::move(d.suggested_name);
-        const std::string guess_name = t->suggested_name.value_or(name_from_url(t->url));
-        t->category = category_from_name(guess_name);
+        const std::string guess_name = t->suggested_name.value_or(
+            github_repo ? github_repo->repo + ".zip" : name_from_url(t->url));
+        t->category = github_repo ? Category::Archive : category_from_name(guess_name);
         t->dir = d.dir.value_or(cfg.folder_for_name(guess_name, t->category));
         t->connections = std::clamp(d.connections.value_or(cfg.max_connections), 1U, 32U);
         t->speed_limit = d.speed_limit.value_or(cfg.per_download_limit);

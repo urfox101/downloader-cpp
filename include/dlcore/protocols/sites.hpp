@@ -53,11 +53,27 @@ struct XResolved {
     bool is_hls{false};
 };
 
+struct GitHubRepoRef {
+    std::string owner;
+    std::string repo;
+    std::optional<std::string> ref;
+    // A tree URL with a literal slash may carry the rest of the ref as well as a path.
+    std::string tree_suffix;
+    // Empty for an unqualified ref, otherwise its Git namespace.
+    std::string_view ref_namespace;
+};
+
+struct GitHubRepoResolved {
+    std::string url;
+    std::string filename;
+};
+
 // Pure URL / token helpers (offline-testable)
 [[nodiscard]] std::optional<std::string> youtube_video_id(std::string_view url);
 [[nodiscard]] std::optional<std::string> x_status_id(std::string_view url);
 [[nodiscard]] std::string x_syndication_token(std::string_view status_id);
 [[nodiscard]] std::optional<std::string> facebook_reel_id(std::string_view url);
+[[nodiscard]] std::optional<GitHubRepoRef> github_repo_ref(std::string_view url);
 
 // Online resolvers (injectable base URL for deterministic loopback tests)
 [[nodiscard]] Result<YouTubeResolved> resolve_youtube(
@@ -79,5 +95,12 @@ struct XResolved {
     std::optional<std::string> cookie = std::nullopt,
     std::string_view fetch_url_override = {},
     std::stop_token stop = {});
+
+[[nodiscard]] Result<GitHubRepoResolved> resolve_github_repo(
+    IHttpClient& http,
+    std::string_view url,
+    std::string_view api_base = "https://api.github.com",
+    std::stop_token stop = {},
+    std::string_view proxy = {});
 
 }  // namespace dlcore::protocols::sites
