@@ -4,7 +4,7 @@
     建置 Downloader C++20 Windows x64 Inno Setup 安裝程式。
 #>
 param(
-    [string]$AppVersion = "0.10.0",
+    [string]$AppVersion = "0.11.0",
     [string]$SrcDir = "",
     [string]$OutputDir = "",
     [string]$IsccPath = ""

@@ -114,7 +114,7 @@ function Save-WizardScreenshot([IntPtr]$Window, [string]$Destination) {
 
 $null = [InstallerWindow]::SetProcessDPIAware()
 $exeInfo = (Get-Item -LiteralPath $Installer).VersionInfo
-$titlePart = "Downloader C++ $($exeInfo.FileMajorPart).$($exeInfo.FileMinorPart).$($exeInfo.FileBuildPart)"
+$titlePart = "Downloader $($exeInfo.FileMajorPart).$($exeInfo.FileMinorPart).$($exeInfo.FileBuildPart)"
 foreach ($locale in @(
     @{ Name = 'english'; File = 'en-US'; Title = 'Setup'; Heading = 'License Agreement'; FilePath = '../../LICENSE'; Commercial = 'paid written license' },
     @{ Name = 'chinesetraditional'; File = 'zh-TW'; Title = '安裝程式'; Heading = '授權合約'; FilePath = '../../installer/LICENSE.zh-TW.txt'; Commercial = '付費書面授權' }

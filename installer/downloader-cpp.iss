@@ -1,12 +1,12 @@
 ﻿; Build with scripts\build-installer.ps1 after compiling the Release payload.
 
 #ifndef AppVersion
-  #define AppVersion "0.10.0"
+  #define AppVersion "0.11.0"
 #endif
 #ifndef SrcDir
   #define SrcDir "..\build-release-win64"
 #endif
-#define AppName "Downloader C++"
+#define AppName "Downloader"
 #define AppExe "downloader-gui.exe"
 
 [Setup]
@@ -89,6 +89,9 @@ const
   RegistryValueMissing = 2;  { ERROR_FILE_NOT_FOUND }
   RegistryString = 1;  { REG_SZ }
   RegistryExpandString = 2;  { REG_EXPAND_SZ }
+  { Releases up to 0.10.0 installed into "Downloader C++"; upgrades move to "Downloader". }
+  LegacyDirName = 'Downloader C++';
+  UninstallKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{6C1F7E52-0B7A-4C2E-9E3B-5B8D2A41D7C4}_is1';
 
 function GetRegistryValue(RootKey: INT_PTR; SubKey, ValueName: String;
   Flags: Cardinal; var ValueType: Cardinal; Data: UINT_PTR;
@@ -200,6 +203,40 @@ begin
   RegDeleteValue(HKCU, InstallerKey, PathOwnerValue);
   RegDeleteValue(HKCU, InstallerKey, CreatedPathValue);
   RegDeleteKeyIfEmpty(HKCU, InstallerKey);
+end;
+
+function IsLegacyDir(const Dir: String): Boolean;
+begin
+  Result := (Dir <> '') and
+    (CompareText(ExtractFileName(RemoveBackslashUnlessRoot(Dir)), LegacyDirName) = 0);
+end;
+
+procedure InitializeWizard;
+begin
+  { Only replace the remembered legacy folder; an explicit /DIR is kept. }
+  if IsLegacyDir(WizardForm.PrevAppDir) and
+     (CompareText(WizardForm.DirEdit.Text, WizardForm.PrevAppDir) = 0) then
+    WizardForm.DirEdit.Text := ExpandConstant('{autopf}\{#AppName}');
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Uninstaller: String;
+  ExitCode: Integer;
+begin
+  Result := '';
+  if not IsLegacyDir(WizardForm.PrevAppDir) or
+     (CompareText(WizardForm.PrevAppDir, WizardDirValue) = 0) then
+    exit;
+  if not RegQueryStringValue(HKCU, UninstallKey, 'UninstallString', Uninstaller) then
+    exit;
+  Uninstaller := RemoveQuotes(Uninstaller);
+  if not FileExists(Uninstaller) then
+    exit;
+  Log('Removing the previous installation in ' + WizardForm.PrevAppDir);
+  if not Exec(Uninstaller, '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART', '',
+              SW_HIDE, ewWaitUntilTerminated, ExitCode) or (ExitCode <> 0) then
+    Log('The previous installation could not be removed; continuing.');
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
