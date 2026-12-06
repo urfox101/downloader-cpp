@@ -1,4 +1,4 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
-<rect x="3.6" y="3.6" width="16.8" height="16.8" rx="3.6" ry="3.6" fill="#16A34A" fill-opacity="0.14" stroke="#16A34A" stroke-width="1.85"/>
-  <polyline points="8.0,12.3 10.8,15.1 16.2,9.2" fill="none" stroke="#16A34A" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="4" y="4" width="16" height="16" rx="3" fill="#137447" fill-opacity="0.1" stroke="#137447" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M8 12.2L10.7 14.8L16 9.6" fill="none" stroke="#137447" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>
