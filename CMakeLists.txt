@@ -83,6 +83,14 @@ if(WIN32)
         src/gui/about_dialog.cpp
         src/gui/app.rc
     )
+    # MinGW's resource compiler does not track files embedded by app.rc.
+    file(GLOB downloader_svg_icons CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/assets/icons/*.svg")
+    set_property(SOURCE src/gui/app.rc APPEND PROPERTY OBJECT_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/gui/app.manifest"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/gui/resource_ids.hpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/installer/downloader.ico"
+        ${downloader_svg_icons}
+    )
     target_link_libraries(downloader-gui PRIVATE
         dlcore comctl32 shell32 ole32 uuid gdi32 gdiplus user32 advapi32 comdlg32 dwmapi uxtheme)
     if(NOT MSVC)

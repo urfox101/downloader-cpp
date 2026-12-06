@@ -1,8 +1,8 @@
 {
-  "name": "Downloader C++ Fluent Icon Pack",
+  "name": "Downloader C++ icon pack",
   "version": "0.10.0",
   "icon_count": 35,
-  "style": "Windows 11 Fluent-inspired flat geometric vector (24x24 viewBox with 2px safe margin, 1.85px round-capped strokes, 0.14 two-tone fills)",
+  "style": "24 px geometric symbols with rounded strokes, restrained fills, and distinct status silhouettes.",
   "svg_subset_contract": {
     "allowed_elements": [
       "svg",
@@ -28,22 +28,23 @@
     "transforms": "none"
   },
   "palette": {
-    "primary_cobalt": "#1565C0",
-    "secondary_cyan": "#0EA5E9",
-    "neutral_slate": "#334155",
-    "success_green": "#16A34A",
-    "warning_amber": "#D97706",
-    "danger_red": "#DC2626"
+    "ink": "#334155",
+    "blue": "#1859AD",
+    "cyan": "#087EAA",
+    "green": "#137447",
+    "amber": "#9B5108",
+    "red": "#B42335",
+    "brand_cobalt": "#154DB8",
+    "brand_blue": "#1973DB",
+    "brand_sky": "#81CFFF",
+    "brand_gold": "#FFD34D",
+    "white": "#FFFFFF"
   },
   "provenance": {
-    "image_generator_status": "HTTP 429 RESOURCE_EXHAUSTED (quota unavailable during session)",
-    "grounding_reference": "extension/icons/icon128.png",
-    "authoring_method": "Direct pure-vector authoring following Windows 11 Fluent design principles and brand continuity with extension/icons/icon128.png.",
-    "prompt_summary": {
-      "hero_app_icon": "Modern Windows 11 Fluent-inspired rounded squircle cobalt-blue (#1565C0) to sky-cyan (#0EA5E9) icon with bold crisp white downward download arrow and 3 subtle segmented progress bars below, clean flat vector aesthetic.",
-      "ui_icon_sheet": "Cohesive modern flat geometric 24x24 UI icon pack with uniform 1.85px round strokes, 2px safe margins, and subtle 0.14 two-tone fills covering toolbar actions, sidebar categories, and status/integrity badges."
-    },
-    "visual_notes": "Adopted the rounded squircle silhouette, cobalt-to-cyan oceanic depth, bold downward download arrow, and segmented progress bar motif from extension/icons/icon128.png and the Fluent desktop palette."
+    "visual_reference": "Built-in GPT Image generated the app emblem concept and the glyph design sheet.",
+    "authoring_method": "The reference artwork was redrawn as editable SVG in the Win32 renderer's supported subset. Browser PNGs, Windows ICOs and the wizard header use the same app emblem.",
+    "upstream_brand_reference": "https://github.com/stevenke1981/Downloader/blob/91fdd6de97b15090f9ba3cb23872f4c1d0b92b69/gui/ui/icons/app.svg",
+    "installer_banner": "Built-in GPT Image generated the blue backplate behind the shared app emblem."
   },
   "ico_artifacts": [
     "installer/downloader.ico",
@@ -66,16 +67,13 @@
       "group": "app",
       "viewBox": "0 0 64 64",
       "palette": [
-        "#1565C0",
-        "#1976D2",
-        "#0EA5E9",
-        "#38BDF8",
-        "#0D47A1",
+        "#154DB8",
+        "#1973DB",
+        "#81CFFF",
         "#FFFFFF",
-        "#BAE6FD",
-        "#7DD3FC"
+        "#FFD34D"
       ],
-      "description": "Windows 11 Fluent rounded squircle in layered cobalt-blue to sky-cyan planes with bold crisp white download arrow and three segmented progress bars below."
+      "description": "Cobalt badge with a white download arrow, two sky-blue motion marks and a gold tray."
     },
     {
       "id": "Add",
@@ -84,9 +82,9 @@
       "group": "toolbar",
       "viewBox": "0 0 24 24",
       "palette": [
-        "#1565C0"
+        "#1859AD"
       ],
-      "description": "Circular cobalt-accented plus badge for adding a new download."
+      "description": "Circled plus for adding a download."
     },
     {
       "id": "Start",
@@ -95,9 +93,9 @@
       "group": "toolbar",
       "viewBox": "0 0 24 24",
       "palette": [
-        "#16A34A"
+        "#137447"
       ],
-      "description": "Rounded emerald play triangle for starting or resuming selected download."
+      "description": "Green play triangle for starting or resuming one download."
     },
     {
       "id": "Pause",
@@ -106,9 +104,9 @@
       "group": "toolbar",
       "viewBox": "0 0 24 24",
       "palette": [
-        "#D97706"
+        "#9B5108"
       ],
-      "description": "Dual rounded amber pause bars for pausing selected download."
+      "description": "Two amber bars for pausing one download."
     },
     {
       "id": "StartAll",
@@ -117,9 +115,9 @@
       "group": "toolbar",
       "viewBox": "0 0 24 24",
       "palette": [
-        "#16A34A"
+        "#137447"
       ],
-      "description": "Double green play triangles representing start all queued downloads."
+      "description": "Two green play triangles for starting the queue."
     },
     {
       "id": "PauseAll",
@@ -128,9 +126,9 @@
       "group": "toolbar",
       "viewBox": "0 0 24 24",
       "palette": [
-        "#D97706"
+        "#9B5108"
       ],
-      "description": "Twin amber pause bar pairs representing pause all active downloads."
+      "description": "Four amber bars in two pairs for pausing the queue."
     },
     {
       "id": "Delete",
@@ -139,9 +137,9 @@
       "group": "toolbar",
       "viewBox": "0 0 24 24",
       "palette": [
-        "#DC2626"
+        "#B42335"
       ],
-      "description": "Red Fluent trash bin icon for removing download tasks."
+      "description": "Red trash can for removing a download."
     },
     {
       "id": "Clear",
@@ -150,10 +148,10 @@
       "group": "toolbar",
       "viewBox": "0 0 24 24",
       "palette": [
-        "#334155",
-        "#0EA5E9"
+        "#1859AD",
+        "#334155"
       ],
-      "description": "Diagonal sweeping broom in slate and sky-cyan for clearing completed items."
+      "description": "Angled broom for clearing completed entries."
     },
     {
       "id": "Settings",
@@ -162,10 +160,10 @@
       "group": "toolbar",
       "viewBox": "0 0 24 24",
       "palette": [
-        "#334155",
-        "#1565C0"
+        "#1859AD",
+        "#334155"
       ],
-      "description": "Precision 8-tooth Fluent gear with cobalt center hub."
+      "description": "Eight-tooth gear with a blue hub for preferences."
     },
     {
       "id": "Compact",
@@ -175,10 +173,9 @@
       "viewBox": "0 0 24 24",
       "palette": [
         "#334155",
-        "#0EA5E9",
-        "#1565C0"
+        "#1859AD"
       ],
-      "description": "Window frame with inset bottom-right floating mini-window for compact mode."
+      "description": "Window outline with a blue inset for compact mode."
     },
     {
       "id": "Language",
@@ -187,11 +184,9 @@
       "group": "toolbar",
       "viewBox": "0 0 24 24",
       "palette": [
-        "#334155",
-        "#0EA5E9",
-        "#1565C0"
+        "#1859AD"
       ],
-      "description": "Geometric globe with meridian and latitude lines for language switching."
+      "description": "Globe and meridians for switching language."
     },
     {
       "id": "ImportQueue",
@@ -200,10 +195,10 @@
       "group": "toolbar",
       "viewBox": "0 0 24 24",
       "palette": [
-        "#334155",
-        "#1565C0"
+        "#1859AD",
+        "#334155"
       ],
-      "description": "Open queue tray with cobalt downward arrow for importing a download queue."
+      "description": "Downward arrow over a tray for importing a queue."
     },
     {
       "id": "ExportQueue",
@@ -212,11 +207,11 @@
       "group": "toolbar",
       "viewBox": "0 0 24 24",
       "palette": [
+        "#1859AD",
         "#334155",
-        "#0EA5E9",
-        "#1565C0"
+        "#087EAA"
       ],
-      "description": "Open queue tray with upward arrow for exporting the download queue."
+      "description": "Upward arrow over a tray for exporting a queue."
     },
     {
       "id": "Folder",
@@ -225,10 +220,11 @@
       "group": "toolbar",
       "viewBox": "0 0 24 24",
       "palette": [
+        "#FFD34D",
         "#334155",
-        "#D97706"
+        "#9B5108"
       ],
-      "description": "Fluent folder with warm amber two-tone fill for opening target folders."
+      "description": "Tab folder with a low-contrast amber fill for opening a location."
     },
     {
       "id": "Info",
@@ -237,10 +233,9 @@
       "group": "toolbar",
       "viewBox": "0 0 24 24",
       "palette": [
-        "#1565C0",
-        "#0EA5E9"
+        "#1859AD"
       ],
-      "description": "Information circle badge in cobalt and sky-cyan for task properties and about info."
+      "description": "Blue circled i for details."
     },
     {
       "id": "Search",
@@ -249,10 +244,10 @@
       "group": "toolbar",
       "viewBox": "0 0 24 24",
       "palette": [
-        "#334155",
-        "#0EA5E9"
+        "#1859AD",
+        "#334155"
       ],
-      "description": "Crisp magnifying glass for filtering and searching downloads."
+      "description": "Magnifying glass with a blue handle."
     },
     {
       "id": "Speed",
@@ -262,10 +257,9 @@
       "viewBox": "0 0 24 24",
       "palette": [
         "#334155",
-        "#0EA5E9",
-        "#1565C0"
+        "#1859AD"
       ],
-      "description": "Speedometer gauge with dynamic cyan needle for transfer speed and bandwidth limits."
+      "description": "Speedometer with clear ticks and a blue needle for traffic settings."
     },
     {
       "id": "CatAll",
@@ -274,11 +268,10 @@
       "group": "category",
       "viewBox": "0 0 24 24",
       "palette": [
-        "#1565C0",
-        "#334155",
-        "#0EA5E9"
+        "#1859AD",
+        "#334155"
       ],
-      "description": "Four-tile rounded grid representing all downloads."
+      "description": "Four square tiles for all downloads."
     },
     {
       "id": "CatActive",
@@ -287,10 +280,9 @@
       "group": "category",
       "viewBox": "0 0 24 24",
       "palette": [
-        "#0EA5E9",
-        "#1565C0"
+        "#1859AD"
       ],
-      "description": "Active downloads filter badge with sky-cyan rounded frame and cobalt downward stream arrow."
+      "description": "Blue download arrow and open tray for active downloads."
     },
     {
       "id": "CatCompleted",
@@ -299,9 +291,9 @@
       "group": "category",
       "viewBox": "0 0 24 24",
       "palette": [
-        "#16A34A"
+        "#137447"
       ],
-      "description": "Rounded emerald square badge with checkmark for completed downloads filter."
+      "description": "Outlined green square with a check for the completed filter."
     },
     {
       "id": "CatVideo",
@@ -310,10 +302,10 @@
       "group": "category",
       "viewBox": "0 0 24 24",
       "palette": [
-        "#334155",
-        "#1565C0"
+        "#1859AD",
+        "#334155"
       ],
-      "description": "Widescreen media frame with central cobalt play glyph for video files."
+      "description": "Widescreen frame with a central play glyph."
     },
     {
       "id": "CatMusic",
@@ -322,10 +314,9 @@
       "group": "category",
       "viewBox": "0 0 24 24",
       "palette": [
-        "#0EA5E9",
-        "#1565C0"
+        "#1859AD"
       ],
-      "description": "Beamed eighth-note pair in sky-cyan and cobalt for audio and music files."
+      "description": "Beamed notes for audio files."
     },
     {
       "id": "CatArchives",
@@ -334,10 +325,11 @@
       "group": "category",
       "viewBox": "0 0 24 24",
       "palette": [
+        "#FFD34D",
         "#334155",
-        "#D97706"
+        "#9B5108"
       ],
-      "description": "Zippered archive package box in slate and amber for compressed archives."
+      "description": "Archive box with a lid and gold label."
     },
     {
       "id": "CatDocuments",
@@ -346,10 +338,10 @@
       "group": "category",
       "viewBox": "0 0 24 24",
       "palette": [
-        "#334155",
-        "#1565C0"
+        "#1859AD",
+        "#334155"
       ],
-      "description": "Folded-corner document sheet with crisp cobalt text lines."
+      "description": "Folded-corner document with two blue lines."
     },
     {
       "id": "CatPrograms",
@@ -358,11 +350,10 @@
       "group": "category",
       "viewBox": "0 0 24 24",
       "palette": [
-        "#334155",
-        "#1565C0",
-        "#0EA5E9"
+        "#1859AD",
+        "#334155"
       ],
-      "description": "Application window with terminal prompt chevron for executable programs and installers."
+      "description": "Application window with a prompt chevron and cursor."
     },
     {
       "id": "CatImages",
@@ -371,11 +362,11 @@
       "group": "category",
       "viewBox": "0 0 24 24",
       "palette": [
+        "#1859AD",
         "#334155",
-        "#0EA5E9",
-        "#D97706"
+        "#9B5108"
       ],
-      "description": "Picture frame with sun orb and mountain peaks for image files."
+      "description": "Picture frame with a gold sun and blue mountain silhouettes."
     },
     {
       "id": "CatOther",
@@ -384,10 +375,10 @@
       "group": "category",
       "viewBox": "0 0 24 24",
       "palette": [
-        "#334155",
-        "#0EA5E9"
+        "#1859AD",
+        "#334155"
       ],
-      "description": "Isometric hexagonal package cube for uncategorized file types."
+      "description": "Three-dimensional package for uncategorized files."
     },
     {
       "id": "StatusQueued",
@@ -396,9 +387,10 @@
       "group": "status",
       "viewBox": "0 0 24 24",
       "palette": [
+        "#1859AD",
         "#334155"
       ],
-      "description": "Slate clock badge indicating a queued download waiting for a slot."
+      "description": "Clock face for an item waiting in the queue."
     },
     {
       "id": "StatusDownloading",
@@ -407,10 +399,9 @@
       "group": "status",
       "viewBox": "0 0 24 24",
       "palette": [
-        "#1565C0",
-        "#0EA5E9"
+        "#1859AD"
       ],
-      "description": "Cobalt and sky-cyan circle badge with download arrow and progress bar."
+      "description": "Blue circle with an arrow and shelf for an active transfer."
     },
     {
       "id": "StatusPaused",
@@ -419,9 +410,10 @@
       "group": "status",
       "viewBox": "0 0 24 24",
       "palette": [
-        "#D97706"
+        "#FFD34D",
+        "#9B5108"
       ],
-      "description": "Amber circular status badge with dual vertical pause strokes."
+      "description": "Amber ring with solid pause bars for a paused item."
     },
     {
       "id": "StatusVerifying",
@@ -430,10 +422,9 @@
       "group": "status",
       "viewBox": "0 0 24 24",
       "palette": [
-        "#0EA5E9",
-        "#1565C0"
+        "#087EAA"
       ],
-      "description": "Dual circular scan arcs with inner check indicating checksum verification in progress."
+      "description": "Open cyan scan arcs and a check for ongoing integrity verification."
     },
     {
       "id": "StatusCompleted",
@@ -442,9 +433,10 @@
       "group": "status",
       "viewBox": "0 0 24 24",
       "palette": [
-        "#16A34A"
+        "#137447",
+        "#FFFFFF"
       ],
-      "description": "Emerald circular status badge with crisp checkmark for completed downloads."
+      "description": "Solid green circle with a white check for a completed download."
     },
     {
       "id": "StatusError",
@@ -453,9 +445,10 @@
       "group": "status",
       "viewBox": "0 0 24 24",
       "palette": [
-        "#DC2626"
+        "#B42335",
+        "#FFFFFF"
       ],
-      "description": "Red circular status badge with exclamation mark for failed downloads."
+      "description": "Solid red circle with a white exclamation mark for an error."
     },
     {
       "id": "ShieldCheck",
@@ -464,9 +457,9 @@
       "group": "status",
       "viewBox": "0 0 24 24",
       "palette": [
-        "#16A34A"
+        "#137447"
       ],
-      "description": "Emerald Fluent integrity shield with checkmark for verified checksums."
+      "description": "Outlined shield with a check for a verified checksum."
     },
     {
       "id": "ShieldFail",
@@ -475,9 +468,25 @@
       "group": "status",
       "viewBox": "0 0 24 24",
       "palette": [
-        "#DC2626"
+        "#B42335"
       ],
-      "description": "Red Fluent integrity shield with cross for failed checksum verification."
+      "description": "Outlined shield with a cross for a checksum mismatch."
     }
-  ]
+  ],
+  "extension_png_resolutions": [
+    16,
+    32,
+    48,
+    128
+  ],
+  "installer_images": {
+    "installer/wizard-small.bmp": [
+      160,
+      160
+    ],
+    "installer/wizard-banner.bmp": [
+      492,
+      942
+    ]
+  }
 }
