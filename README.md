@@ -1,61 +1,109 @@
-# Downloader C++
+# Downloader
 
-Downloader C++ is a Windows download manager with a native desktop application and a command-line downloader. The HTTP/HTTPS engine supports segmented transfers, bandwidth limits, fallback mirrors and checksum verification. The C++20 project is based on [Downloader](https://github.com/stevenke1981/Downloader).
+[![CI](https://github.com/urfox101/downloader-cpp/actions/workflows/ci.yml/badge.svg)](https://github.com/urfox101/downloader-cpp/actions/workflows/ci.yml)
+[![Latest release](https://img.shields.io/github/v/release/urfox101/downloader-cpp)](https://github.com/urfox101/downloader-cpp/releases/latest)
 
-Version 0.10.0 completes the native Win32 desktop app. It adds a menu bar, an SVG icon toolbar with search, a category sidebar with counts, and a sortable task list with progress bars, status and integrity colors. A segment bar shows each connection's progress. The app has dialogs for adding downloads, three-tab settings, task properties with an activity log, and About. It also offers an always-on-top compact window, queue import and export as JSON, drag and drop, and clipboard watching. You can switch between English and Traditional Chinese at runtime. All 35 interface icons are bundled SVG files drawn by a built-in renderer. The app icon is a multi-resolution `.ico` from 16 to 256 px.
+A fast Windows download manager written in C++20, with a native desktop app, a command-line downloader and a remote-control tool. It is a C++ port of [Downloader](https://github.com/stevenke1981/Downloader) and follows its 0.9 feature set.
 
-## Install on Windows
+![Downloader main window](docs/images/main-window.png)
 
-Download **downloader-cpp-setup-windows-x64.exe** from the [v0.10.0 release](https://github.com/urfox101/downloader-cpp/releases/tag/v0.10.0). The installer supports Windows 10 and later on x64, runs for the current user, and offers English and Traditional Chinese. Launch **Downloader C++** from Start. Select the PATH option during setup to use the CLI from a newly opened terminal.
+## Features
 
-The release also provides **downloader-cpp-v0.10.0-windows-x86_64.zip**, a portable bundle you can extract without installing. It contains the four executables in `windows-x86_64`, the `libdlcore.a` static library, public headers and the SVG icon sources.
+- **Segmented HTTP/HTTPS downloads** with resume, up to 32 connections per task, fallback mirrors, per-task and global speed limits, and MD5/SHA-1/SHA-256/SHA-512/BLAKE2b verification.
+- **GitHub repositories:** paste a repository, branch or tag URL to download the project's source ZIP.
+- **Site support** for YouTube, X and Facebook Reels links.
+- **Desktop app:** category sidebar, search, rounded progress bars, a segment bar for each connection, an always-on-top compact window, a tray icon, drag and drop, clipboard watching, JSON queue import and export, and English and Traditional Chinese.
+- **Remote control API:** a token-protected local HTTP API and the `dlxctl` client for adding, waiting on and managing downloads from scripts.
+- **Modules:** opt-in external resolver and hook programs. Each module must be approved and is pinned to the SHA-256 of its manifest.
+- **Browser extension** for Chrome, Brave and Edge via Native Messaging.
 
-To verify a download in PowerShell, compare the hash below with its entry in the release's **SHA256SUMS.txt**.
+## Install
+
+Download **downloader-cpp-setup-windows-x64.exe** from the [latest release](https://github.com/urfox101/downloader-cpp/releases/latest).
+
+- Supports Windows 10 and later, x64.
+- Installs for the current user into `%LOCALAPPDATA%\Programs\Downloader`. Administrator rights are not needed.
+- Upgrading from 0.10.0 or earlier moves the app out of the old `Downloader C++` folder automatically. Your settings and download queue are kept.
+- Offers English and Traditional Chinese. Select the PATH option during setup to use `dlx` and `dlxctl` from a new terminal.
+
+The **portable ZIP** (`downloader-cpp-v<version>-windows-x86_64.zip`) runs without installing. It also contains `libdlcore.a`, the public headers and the SVG icon sources.
+
+To verify a download, compare its hash with **SHA256SUMS.txt** from the release:
 
 ~~~powershell
 Get-FileHash .\downloader-cpp-setup-windows-x64.exe -Algorithm SHA256
 ~~~
 
-### Command line
+## Command line
 
 ~~~powershell
-dlx --help
+dlx --connections 8 --dir .\downloads https://example.org/file.zip
+dlx https://github.com/owner/repo            # source ZIP of the default branch
+dlx --json https://example.org/file.zip      # progress as newline-delimited JSON
 dlx --schema
-dlx --connections 4 --dir .\downloads https://example.org/file.zip
-dlxctl --json doctor
 ~~~
 
-Replace the example URL with the file you want to download. Use `dlx --json` with a URL to emit progress events as newline-delimited JSON. The control tool can list and export the queue, crawl links and list FTP directories. The project also contains protocol parsers that are not exposed as end-to-end download commands in this version.
+`dlxctl` talks to a running app or to `dlxctl serve` over the remote API:
 
-### Optional browser extension
+~~~powershell
+$env:DOWNLOADER_REMOTE_TOKEN = dlxctl generate-token
+dlxctl serve --bind 127.0.0.1:8765           # headless manager; run in its own terminal
+dlxctl --json add https://example.org/file.zip   # returns the new download id
+dlxctl wait <id>
+dlxctl list
+dlxctl modules list
+dlxctl --json doctor
+dlxctl help <command>
+~~~
 
-Open the installation directory in PowerShell and register the bundled Native Messaging host for the current user. Registration shares a host identifier with the upstream Downloader. Register this copy only if you intend to direct the browser to it.
+The desktop app can run the same API: turn on remote control in **Settings → Automation & Browser**.
+
+Exit codes: 0 ok, 1 failed, 2 usage, 3 network, 4 auth, 5 verify, 6 conflict, 7 module, 130 interrupted.
+
+## Browser extension
+
+From the installation folder, register the Native Messaging host for the current user:
 
 ~~~powershell
 .\dlxctl.exe register-browser (Resolve-Path .\downloader-host.exe).Path
 ~~~
 
-In Chrome, Brave or Edge, open the extensions page, enable developer mode, and choose **Load unpacked**. Select the installed **extension** folder and start the desktop application. If this copy is still the registered host, run ` .\dlxctl.exe unregister-browser ` before uninstalling and remove the extension in the browser. Windows Settings → Apps → Installed apps removes the desktop application.
+Then load the extension:
+
+1. In Chrome, Brave or Edge, open the extensions page.
+2. Turn on developer mode and choose **Load unpacked**.
+3. Select the installed `extension` folder.
+
+The host identifier is shared with the upstream Downloader, so register only the copy you want the browser to use. Run `.\dlxctl.exe unregister-browser` before uninstalling.
 
 ## Build from source
 
-Windows requires a C++20 MinGW-w64 x64 POSIX-thread toolchain, CMake 3.20+, Ninja and Inno Setup 6.5–6.7 for the installer. Install Python 3.9+ and the OpenSSL command-line tool for the tests.
+Windows needs:
+
+- a C++20 MinGW-w64 x64 toolchain with POSIX threads
+- CMake 3.20 or later, and Ninja
+- [Inno Setup 6](https://jrsoftware.org/isinfo.php) for the installer
+- Python 3.9 or later and the OpenSSL command-line tool for the tests
 
 ~~~powershell
-cmake -S . -B build-release-win64 -G Ninja -DCMAKE_BUILD_TYPE=Release "-DCMAKE_EXE_LINKER_FLAGS=-static -s"
+cmake -S . -B build-release-win64 -G Ninja -DCMAKE_BUILD_TYPE=Release -DDOWNLOADER_BUILD_TESTS=ON "-DCMAKE_EXE_LINKER_FLAGS=-static -s"
 cmake --build build-release-win64
 ctest --test-dir build-release-win64 --output-on-failure
 .\scripts\build-installer.ps1 -SrcDir .\build-release-win64
 ~~~
 
-The installer is written to `dist/downloader-cpp-setup-windows-x64.exe`. On Linux the CLI and core build with a C++20 compiler, Ninja, CMake and OpenSSL development headers.
+The installer is written to `dist\downloader-cpp-setup-windows-x64.exe`.
+
+On Linux, the core library and the CLI build with a C++20 compiler, CMake, Ninja and the OpenSSL development headers:
 
 ~~~sh
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DDOWNLOADER_BUILD_TESTS=ON
 cmake --build build
 ctest --test-dir build --output-on-failure
 ~~~
 
 ## License
 
-Personal, noncommercial use is free. Commercial use, including internal business use and work for clients, requires a separate paid written license. 個人非商業用途免費。商業使用須事先取得付費書面授權。 Earlier grants and third-party component licenses continue to apply to the material they cover. [License](https://github.com/urfox101/downloader-cpp/blob/v0.10.0/LICENSE) · [Third-party notices](https://github.com/urfox101/downloader-cpp/blob/v0.10.0/THIRD-PARTY-NOTICES.txt) · [Commercial licensing inquiries](https://github.com/urfox101/downloader-cpp/issues)
+Personal, noncommercial use is free. Commercial use, including internal business use and work for clients, requires a separate paid written license. 個人非商業用途免費；商業使用須事先取得付費書面授權。 Earlier grants and third-party component licenses continue to apply to the material they cover.
+
+[License](LICENSE) · [Third-party notices](THIRD-PARTY-NOTICES.txt) · [Commercial licensing inquiries](https://github.com/urfox101/downloader-cpp/issues)

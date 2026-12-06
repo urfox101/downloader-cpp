@@ -121,6 +121,36 @@ try {
         Assert-UserPath $before $pathKind "$scenario uninstall"
         Write-Host "Verified install, uninstall, and PATH lifecycle for $scenario."
     }
+
+    # Releases up to 0.10.0 installed into "Downloader C++"; an upgrade without /DIR
+    # must move to the default "Downloader" folder and remove the old copy.
+    $pathKey.SetValue('Path', $testPath, [Microsoft.Win32.RegistryValueKind]::ExpandString)
+    $legacyDir = Join-Path $root 'Downloader C++'
+    $defaultDir = Join-Path $env:LOCALAPPDATA 'Programs\Downloader'
+    if (Test-Path -LiteralPath $defaultDir) { throw "The runner already has $defaultDir." }
+    try {
+        Invoke-Inno $Installer ($silent + @('/CURRENTUSER', '/LANG=english', ('/DIR="{0}"' -f $legacyDir),
+                ('/LOG="{0}"' -f (Join-Path $logs.FullName 'legacy-install.log'))))
+        Invoke-Inno $Installer ($silent + @('/CURRENTUSER', '/LANG=english',
+                ('/LOG="{0}"' -f (Join-Path $logs.FullName 'legacy-upgrade.log'))))
+        if (Test-Path -LiteralPath $legacyDir) { throw 'The legacy "Downloader C++" folder was not removed on upgrade.' }
+        if (-not (Test-Path -LiteralPath (Join-Path $defaultDir 'downloader-gui.exe') -PathType Leaf)) {
+            throw "The upgrade did not install into $defaultDir."
+        }
+        $appPath = Get-ItemPropertyValue -LiteralPath $uninstallKey -Name 'Inno Setup: App Path'
+        if ($appPath -ne $defaultDir) { throw "Unexpected registered install folder $appPath." }
+    } finally {
+        foreach ($dir in @($defaultDir, $legacyDir)) {
+            $uninstaller = Join-Path $dir 'unins000.exe'
+            if (Test-Path -LiteralPath $uninstaller -PathType Leaf) {
+                Invoke-Inno $uninstaller ($silent + ('/LOG="{0}"' -f (Join-Path $logs.FullName 'legacy-uninstall.log')))
+            }
+        }
+    }
+    if ((Test-Path -LiteralPath $defaultDir) -or (Test-Path -LiteralPath $uninstallKey)) {
+        throw 'Uninstall cleanup is incomplete after the legacy upgrade.'
+    }
+    Write-Host 'Verified the upgrade from the legacy "Downloader C++" folder.'
 } finally {
     if ($null -eq $originalPath) {
         $pathKey.DeleteValue('Path', $false)
