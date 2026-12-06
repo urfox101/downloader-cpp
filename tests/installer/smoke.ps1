@@ -129,10 +129,14 @@ try {
     $defaultDir = Join-Path $env:LOCALAPPDATA 'Programs\Downloader'
     if (Test-Path -LiteralPath $defaultDir) { throw "The runner already has $defaultDir." }
     try {
-        Invoke-Inno $Installer ($silent + @('/CURRENTUSER', '/LANG=english', ('/DIR="{0}"' -f $legacyDir),
+        # Select the PATH task both times: the old uninstaller must finish removing its
+        # PATH entry before the upgrade adds the new folder.
+        Invoke-Inno $Installer ($silent + @('/CURRENTUSER', '/LANG=english', '/TASKS=addtopath', ('/DIR="{0}"' -f $legacyDir),
                 ('/LOG="{0}"' -f (Join-Path $logs.FullName 'legacy-install.log'))))
-        Invoke-Inno $Installer ($silent + @('/CURRENTUSER', '/LANG=english',
+        Assert-UserPath "$testPath;$legacyDir" ([Microsoft.Win32.RegistryValueKind]::ExpandString) 'legacy install'
+        Invoke-Inno $Installer ($silent + @('/CURRENTUSER', '/LANG=english', '/TASKS=addtopath',
                 ('/LOG="{0}"' -f (Join-Path $logs.FullName 'legacy-upgrade.log'))))
+        Assert-UserPath "$testPath;$defaultDir" ([Microsoft.Win32.RegistryValueKind]::ExpandString) 'legacy upgrade'
         if (Test-Path -LiteralPath $legacyDir) { throw 'The legacy "Downloader C++" folder was not removed on upgrade.' }
         if (-not (Test-Path -LiteralPath (Join-Path $defaultDir 'downloader-gui.exe') -PathType Leaf)) {
             throw "The upgrade did not install into $defaultDir."
@@ -147,9 +151,11 @@ try {
             }
         }
     }
-    if ((Test-Path -LiteralPath $defaultDir) -or (Test-Path -LiteralPath $uninstallKey)) {
+    if ((Test-Path -LiteralPath $defaultDir) -or (Test-Path -LiteralPath $uninstallKey) -or
+        (Test-Path -LiteralPath $pathOwnerKey)) {
         throw 'Uninstall cleanup is incomplete after the legacy upgrade.'
     }
+    Assert-UserPath $testPath ([Microsoft.Win32.RegistryValueKind]::ExpandString) 'legacy uninstall'
     Write-Host 'Verified the upgrade from the legacy "Downloader C++" folder.'
 } finally {
     if ($null -eq $originalPath) {

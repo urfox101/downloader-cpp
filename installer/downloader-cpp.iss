@@ -219,10 +219,23 @@ begin
     WizardForm.DirEdit.Text := ExpandConstant('{autopf}\{#AppName}');
 end;
 
+{ The uninstaller hands off to a copy of itself in TEMP and returns at once, so Exec
+  cannot wait for it. Wait until its uninstall key, its uninstaller and (when it owned
+  the PATH entry) its PATH ownership record are gone before this setup writes them. }
+function LegacyUninstallFinished(const Uninstaller, OwnedPath: String): Boolean;
+var
+  Owner: String;
+begin
+  Result := not RegKeyExists(HKCU, UninstallKey) and not FileExists(Uninstaller);
+  if Result and (OwnedPath <> '') and
+     RegQueryStringValue(HKCU, InstallerKey, PathOwnerValue, Owner) then
+    Result := CompareText(Owner, OwnedPath) <> 0;
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
-  Uninstaller: String;
-  ExitCode: Integer;
+  Uninstaller, OwnedPath: String;
+  ExitCode, Waited: Integer;
 begin
   Result := '';
   if not IsLegacyDir(WizardForm.PrevAppDir) or
@@ -233,10 +246,23 @@ begin
   Uninstaller := RemoveQuotes(Uninstaller);
   if not FileExists(Uninstaller) then
     exit;
+  if not RegQueryStringValue(HKCU, InstallerKey, PathOwnerValue, OwnedPath) then
+    OwnedPath := '';
   Log('Removing the previous installation in ' + WizardForm.PrevAppDir);
   if not Exec(Uninstaller, '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART', '',
-              SW_HIDE, ewWaitUntilTerminated, ExitCode) or (ExitCode <> 0) then
+              SW_HIDE, ewWaitUntilTerminated, ExitCode) or (ExitCode <> 0) then begin
     Log('The previous installation could not be removed; continuing.');
+    exit;
+  end;
+  Waited := 0;
+  while not LegacyUninstallFinished(Uninstaller, OwnedPath) and (Waited < 60000) do begin
+    Sleep(250);
+    Waited := Waited + 250;
+  end;
+  if Waited >= 60000 then
+    Log('The previous uninstaller did not finish within 60 seconds; continuing.')
+  else
+    Log(Format('The previous installation was removed after %d ms.', [Waited]));
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
