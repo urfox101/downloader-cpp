@@ -15,7 +15,7 @@
 
 namespace dlcore {
 
-inline constexpr std::string_view kAppVersion = "0.11.0-cpp";
+inline constexpr std::string_view kAppVersion = "0.11.1-cpp";
 inline constexpr std::string_view kNativeHostName = "io.github.stevenke1981.downloader";
 inline constexpr std::string_view kExtensionId = "dikofgcelgoincfekonbdlmodjehgaah";
 
