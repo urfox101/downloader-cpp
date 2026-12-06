@@ -4,6 +4,7 @@
 #include "dlcore/util.hpp"
 #include "i18n.hpp"
 #include "resource_ids.hpp"
+#include "rounded.hpp"
 #include "theme.hpp"
 #include "win32_raii.hpp"
 
@@ -353,6 +354,7 @@ struct AddDialogState {
             reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDCANCEL)), hinst, nullptr);
 
         apply_fonts();
+        rounded::style_children(hwnd, theme::kBgWindow);
         layout();
     }
 
@@ -539,6 +541,7 @@ struct AddDialogState {
                     suggested->right - suggested->left, suggested->bottom - suggested->top,
                     SWP_NOZORDER | SWP_NOACTIVATE);
                 self->apply_fonts();
+                rounded::style_children(self->hwnd, theme::kBgWindow);
                 self->layout();
                 InvalidateRect(hwnd, nullptr, TRUE);
                 return 0;

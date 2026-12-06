@@ -1,5 +1,6 @@
 #pragma once
 
+#include "rounded.hpp"
 #include "theme.hpp"
 #include "win32_raii.hpp"
 
@@ -53,23 +54,6 @@ public:
     [[nodiscard]] HWND hwnd() const noexcept { return hwnd_; }
 
 private:
-    [[nodiscard]] std::wstring resolve_label() const {
-        if (!overlay_text_.empty()) return overlay_text_;
-        if (slices_.empty()) return {};
-        double total_w = 0.0;
-        double done_w = 0.0;
-        for (const auto& s : slices_) {
-            const double sw = std::max(0.0, static_cast<double>(s.w));
-            total_w += sw;
-            done_w += sw * std::clamp(static_cast<double>(s.done), 0.0, 1.0);
-        }
-        if (total_w <= 0.0) return L"0%";
-        const double pct = std::clamp((done_w / total_w) * 100.0, 0.0, 100.0);
-        std::wostringstream oss;
-        oss << std::fixed << std::setprecision(pct >= 99.95 || pct <= 0.05 ? 0 : 1) << pct << L"%";
-        return oss.str();
-    }
-
     static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         auto* self = reinterpret_cast<SegmentBarControl*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
         switch (msg) {
@@ -99,128 +83,57 @@ private:
         }
     }
 
+    // Upstream "Segments" map: #e6e9ee rounded track (radius 3), #42a5f5 done portion per
+    // segment and a 1px white divider at each segment end. No label, no border.
     static void paint_control(
         HWND hwnd, HDC target_dc, const RECT& rc, const SegmentBarControl* self) noexcept {
         const int w = rc.right - rc.left;
         const int h = rc.bottom - rc.top;
         const UINT dpi = query_dpi(hwnd);
-        const int radius = std::clamp(scale_px(5, dpi), 3, std::max(3, h / 2));
+        const int radius = std::min(scale_px(3, dpi), h / 2);
 
-        // 2x supersampled offscreen canvas for crisp anti-aliased rounded geometry & dividers
-        constexpr int kScale = 2;
-        const int sw_px = w * kScale;
-        const int sh_px = h * kScale;
-
-        UniqueDc ss_dc(CreateCompatibleDC(target_dc));
-        UniqueBitmap ss_bmp(CreateCompatibleBitmap(target_dc, sw_px, sh_px));
-        UniqueDc out_dc(CreateCompatibleDC(target_dc));
-        UniqueBitmap out_bmp(CreateCompatibleBitmap(target_dc, w, h));
-        if (!ss_dc || !ss_bmp || !out_dc || !out_bmp) return;
-
-        HGDIOBJ old_ss = SelectObject(ss_dc.get(), ss_bmp.get());
-        HGDIOBJ old_out = SelectObject(out_dc.get(), out_bmp.get());
-
-        // Clear outer margin with parent surface color
+        UniqueDc dc(CreateCompatibleDC(target_dc));
+        UniqueBitmap bmp(CreateCompatibleBitmap(target_dc, w, h));
+        if (!dc || !bmp) return;
+        HGDIOBJ old = SelectObject(dc.get(), bmp.get());
         {
-            UniqueBrush outer_bg(CreateSolidBrush(theme::kBgWindow));
-            RECT ss_rc{0, 0, sw_px, sh_px};
-            FillRect(ss_dc.get(), &ss_rc, outer_bg.get());
+            UniqueBrush outer(CreateSolidBrush(self ? self->outer_color_ : theme::kBgDetails));
+            FillRect(dc.get(), &rc, outer.get());
         }
-
-        const int ss_rad = radius * kScale;
-        const RECT inner_ss{0, 0, sw_px, sh_px};
-
-        // Track fill clipped to rounded interior
-        UniqueRegion clip_rgn(CreateRoundRectRgn(0, 0, sw_px + 1, sh_px + 1, ss_rad * 2, ss_rad * 2));
-        SelectClipRgn(ss_dc.get(), clip_rgn.get());
-        {
-            UniqueBrush track_bg(CreateSolidBrush(theme::kBgTrack));
-            FillRect(ss_dc.get(), &inner_ss, track_bg.get());
-        }
+        rounded::fill(dc.get(), rc, radius, theme::kBgTrack);
 
         if (self && !self->slices_.empty()) {
-            const COLORREF base_fill = self->fill_color_;
-            UniqueBrush fill_br(CreateSolidBrush(base_fill));
+            UniqueRegion clip(CreateRoundRectRgn(0, 0, w + 1, h + 1, radius * 2, radius * 2));
+            SelectClipRgn(dc.get(), clip.get());
+            UniqueBrush fill_br(CreateSolidBrush(self->fill_color_));
             UniqueBrush div_br(CreateSolidBrush(RGB(0xFF, 0xFF, 0xFF)));
-
-            for (std::size_t i = 0; i < self->slices_.size(); ++i) {
-                const auto& s = self->slices_[i];
-                const int sx = static_cast<int>(std::lround(
-                    std::clamp(s.x, 0.0f, 1.0f) * static_cast<float>(sw_px)));
-                const int seg_w = std::max(
-                    kScale, static_cast<int>(std::lround(
-                                std::clamp(s.w, 0.0f, 1.0f) * static_cast<float>(sw_px))));
-                const float done = std::clamp(s.done, 0.0f, 1.0f);
-                const int done_w = static_cast<int>(std::lround(static_cast<float>(seg_w) * done));
-                if (done_w > 0) {
-                    RECT fr{sx, 0, std::min(sw_px, sx + done_w), sh_px};
-                    FillRect(ss_dc.get(), &fr, fill_br.get());
+            for (const auto& s : self->slices_) {
+                const int sx = static_cast<int>(std::lround(std::clamp(s.x, 0.0f, 1.0f) * static_cast<float>(w)));
+                const int sw = std::max(1, static_cast<int>(std::lround(
+                                               std::clamp(s.w, 0.0f, 1.0f) * static_cast<float>(w))));
+                const int dw = static_cast<int>(std::lround(static_cast<float>(sw) * std::clamp(s.done, 0.0f, 1.0f)));
+                if (dw > 0) {
+                    RECT fr{sx, 0, std::min(w, sx + dw), h};
+                    FillRect(dc.get(), &fr, fill_br.get());
                 }
-                if (i > 0 && sx > 0 && sx < sw_px) {
-                    RECT sep{sx, 0, std::min(sw_px, sx + kScale), sh_px};
-                    FillRect(ss_dc.get(), &sep, div_br.get());
+                const int end = sx + sw;
+                if (end > 0 && end < w) {
+                    RECT sep{end - 1, 0, end, h};
+                    FillRect(dc.get(), &sep, div_br.get());
                 }
             }
+            SelectClipRgn(dc.get(), nullptr);
         }
 
-        SelectClipRgn(ss_dc.get(), nullptr);
-
-        // Crisp rounded border around the track
-        {
-            UniquePen border_pen(CreatePen(PS_SOLID, kScale, theme::kBorder));
-            HGDIOBJ old_pen = SelectObject(ss_dc.get(), border_pen.get());
-            HGDIOBJ old_br = SelectObject(ss_dc.get(), GetStockObject(NULL_BRUSH));
-            RoundRect(ss_dc.get(), 0, 0, sw_px, sh_px, ss_rad * 2, ss_rad * 2);
-            SelectObject(ss_dc.get(), old_br);
-            SelectObject(ss_dc.get(), old_pen);
-        }
-
-        // Downsample 2x -> 1x with HALFTONE for anti-aliased edges
-        SetStretchBltMode(out_dc.get(), HALFTONE);
-        SetBrushOrgEx(out_dc.get(), 0, 0, nullptr);
-        StretchBlt(out_dc.get(), 0, 0, w, h, ss_dc.get(), 0, 0, sw_px, sh_px, SRCCOPY);
-
-        // Draw ClearType centered percentage / status label at native 1x resolution
-        if (self) {
-            const std::wstring label = self->resolve_label();
-            if (!label.empty()) {
-                UniqueFont fallback_font;
-                HFONT use_font = self->font_;
-                if (!use_font) {
-                    fallback_font = create_ui_font(dpi, 8, FW_SEMIBOLD);
-                    use_font = fallback_font.get();
-                }
-                HGDIOBJ old_font = use_font ? SelectObject(out_dc.get(), use_font) : nullptr;
-                SetBkMode(out_dc.get(), TRANSPARENT);
-
-                // Subtle white halo behind dark text for readability over partial fill boundary
-                RECT text_rc{0, 0, w, h};
-                RECT halo_rc = text_rc;
-                OffsetRect(&halo_rc, 0, 1);
-                SetTextColor(out_dc.get(), RGB(0xFF, 0xFF, 0xFF));
-                DrawTextW(
-                    out_dc.get(), label.c_str(), static_cast<int>(label.size()), &halo_rc,
-                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-
-                SetTextColor(out_dc.get(), theme::kTextPrimary);
-                DrawTextW(
-                    out_dc.get(), label.c_str(), static_cast<int>(label.size()), &text_rc,
-                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-
-                if (old_font) SelectObject(out_dc.get(), old_font);
-            }
-        }
-
-        BitBlt(target_dc, 0, 0, w, h, out_dc.get(), 0, 0, SRCCOPY);
-
-        SelectObject(out_dc.get(), old_out);
-        SelectObject(ss_dc.get(), old_ss);
+        BitBlt(target_dc, 0, 0, w, h, dc.get(), 0, 0, SRCCOPY);
+        SelectObject(dc.get(), old);
     }
 
     HWND hwnd_{nullptr};
     HFONT font_{nullptr};
     std::vector<SegmentSlice> slices_;
-    COLORREF fill_color_{theme::kAccent};
+    COLORREF fill_color_{theme::kSegmentFill};
+    COLORREF outer_color_{theme::kBgDetails};
     std::wstring overlay_text_;
 };
 

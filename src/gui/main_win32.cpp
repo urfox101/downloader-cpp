@@ -20,12 +20,14 @@
 #include "about_dialog.hpp"
 #include "add_dialog.hpp"
 #include "compact_window.hpp"
+#include "dlcore/checksum.hpp"
 #include "dlcore/ipc.hpp"
 #include "dlcore/manager.hpp"
 #include "dlcore/remote.hpp"
 #include "dlcore/util.hpp"
 #include "i18n.hpp"
 #include "resource_ids.hpp"
+#include "rounded.hpp"
 #include "segment_bar.hpp"
 #include "settings_dialog.hpp"
 #include "svg_icons.hpp"
@@ -62,66 +64,120 @@ constexpr UINT_PTR kToolbarBtnSubclassId = 1;
 constexpr UINT_PTR kSidebarSubclassId = 2;
 constexpr UINT_PTR kListViewSubclassId = 3;
 
+// Controls added by the Rust-style layout (not used by app.rc, so kept local).
+constexpr int kIdcBtnTools = 1111;
+constexpr int kIdcBtnStatusTray = 1112;
+constexpr int kIdcBtnStatusExit = 1113;
+constexpr int kIdcBtnDetailPreview = 1058;
+constexpr int kIdcDetailPath = 1060;
+constexpr int kIdcDetailSize = 1061;
+constexpr int kIdcDetailError = 1062;
+constexpr int kIdcDetailVerify = 1063;
+constexpr int kIdcDetailSegLabel = 1064;
+constexpr int kIdcStatusText = 1071;
+constexpr int kIdcStatusHint = 1072;
+
+// Geometry at 96 DPI, taken from the upstream Slint UI (gui/ui/app.slint, widgets.slint).
+constexpr int kToolbarH = 66;
+constexpr int kToolBtnH = 58;
+constexpr int kToolBtnMinW = 64;
+constexpr int kToolIcon = 28;
+constexpr int kSidebarW = 196;
+constexpr int kSideRowH = 34;          // 32px item + 2px spacing
+constexpr int kSideHeaderH = 30;       // "Categories" caption above the first category
+constexpr int kListRowH = 40;
+constexpr int kListHeaderH = 30;
+constexpr int kStatusBarH = 34;
+constexpr int kDetailsH = 188;
+constexpr int kMargin = 8;
+constexpr int kSearchH = 34;
+constexpr int kCellPad = 10;
+
 struct ColumnSpec {
     StrKey key;
-    int base_width;
+    int base_width;  // 0 = stretch (Name)
+    bool right;
 };
 
+// Widths include the 10px spacing between Slint cells.
 constexpr std::array<ColumnSpec, COL_COUNT> kColumnSpecs = {{
-    {StrKey::ColName, 264},
-    {StrKey::ColSize, 88},
-    {StrKey::ColProgress, 140},
-    {StrKey::ColSpeed, 95},
-    {StrKey::ColEta, 82},
-    {StrKey::ColStatus, 124},
-    {StrKey::ColIntegrity, 112},
+    {StrKey::ColName, 0, false},
+    {StrKey::ColSize, 90, false},
+    {StrKey::ColProgress, 180, false},
+    {StrKey::ColSpeed, 96, false},
+    {StrKey::ColEta, 80, false},
+    {StrKey::ColStatus, 100, false},
+    {StrKey::ColIntegrity, 122, false},
 }};
+constexpr int kNameMinW = 180;
 
 struct SidebarSpec {
     StrKey key;
-    IconId icon;
+    COLORREF dot;
 };
 
 constexpr std::array<SidebarSpec, FILTER_COUNT> kSidebarSpecs = {{
-    {StrKey::FilterAll, IconId::CatAll},
-    {StrKey::FilterActive, IconId::CatActive},
-    {StrKey::FilterCompleted, IconId::CatCompleted},
-    {StrKey::CatVideo, IconId::CatVideo},
-    {StrKey::CatMusic, IconId::CatMusic},
-    {StrKey::CatArchives, IconId::CatArchives},
-    {StrKey::CatDocuments, IconId::CatDocuments},
-    {StrKey::CatPrograms, IconId::CatPrograms},
-    {StrKey::CatImages, IconId::CatImages},
-    {StrKey::CatOther, IconId::CatOther},
+    {StrKey::FilterAll, RGB(0x54, 0x6E, 0x7A)},
+    {StrKey::FilterActive, RGB(0x1E, 0x88, 0xE5)},
+    {StrKey::FilterCompleted, RGB(0x2E, 0xAA, 0x5C)},
+    {StrKey::CatVideo, RGB(0x8E, 0x44, 0xAD)},
+    {StrKey::CatMusic, RGB(0xE6, 0x7E, 0x22)},
+    {StrKey::CatArchives, RGB(0xC0, 0x39, 0x2B)},
+    {StrKey::CatDocuments, RGB(0x29, 0x80, 0xB9)},
+    {StrKey::CatPrograms, RGB(0x16, 0xA0, 0x85)},
+    {StrKey::CatImages, RGB(0xD3, 0x54, 0x00)},
+    {StrKey::CatOther, RGB(0x7F, 0x8C, 0x8D)},
 }};
 
 struct ButtonSpec {
     int id;
-    WORD cmd;
     IconId icon;
     StrKey label;
     StrKey tip;
-    bool is_toolbar;
+    COLORREF circle;  // filled disc behind the white glyph (upstream icon style)
+    int group;        // toolbar groups are separated by a 1px line
 };
 
-constexpr std::array<ButtonSpec, 10> kToolbarSpecs = {{
-    {IDC_BTN_ADD, IDM_ADD, IconId::Add, StrKey::TbAdd, StrKey::TipAdd, true},
-    {IDC_BTN_START, IDM_START, IconId::Start, StrKey::TbStart, StrKey::TipStart, true},
-    {IDC_BTN_PAUSE, IDM_PAUSE, IconId::Pause, StrKey::TbPause, StrKey::TipPause, true},
-    {IDC_BTN_START_ALL, IDM_START_ALL, IconId::StartAll, StrKey::TbStartAll, StrKey::TipStartAll, true},
-    {IDC_BTN_PAUSE_ALL, IDM_PAUSE_ALL, IconId::PauseAll, StrKey::TbPauseAll, StrKey::TipPauseAll, true},
-    {IDC_BTN_DELETE, IDM_DELETE, IconId::Delete, StrKey::TbDelete, StrKey::TipDelete, true},
-    {IDC_BTN_CLEAR, IDM_CLEAR_COMPLETED, IconId::Clear, StrKey::TbClearCompleted, StrKey::TipClearCompleted, true},
-    {IDC_BTN_SETTINGS, IDM_SETTINGS, IconId::Settings, StrKey::TbSettings, StrKey::TipSettings, true},
-    {IDC_BTN_COMPACT, IDM_COMPACT, IconId::Compact, StrKey::TbCompact, StrKey::TipCompact, true},
-    {IDC_BTN_LANG, IDM_TOGGLE_LANG, IconId::Language, StrKey::TbLang, StrKey::TipLang, true},
+constexpr std::array<ButtonSpec, 9> kToolbarSpecs = {{
+    {IDC_BTN_ADD, IconId::Add, StrKey::TbAdd, StrKey::TipAdd, RGB(0x21, 0xA3, 0x66), 0},
+    {IDC_BTN_START, IconId::Start, StrKey::TbStart, StrKey::TipStart, RGB(0x1E, 0x88, 0xE5), 0},
+    {IDC_BTN_PAUSE, IconId::Pause, StrKey::TbPause, StrKey::TipPause, RGB(0xF3, 0x9C, 0x12), 0},
+    {IDC_BTN_DELETE, IconId::Delete, StrKey::TbDelete, StrKey::TipDelete, RGB(0xE5, 0x48, 0x4D), 0},
+    {IDC_BTN_CLEAR, IconId::Clear, StrKey::TbClearCompleted, StrKey::TipClearCompleted, RGB(0x00, 0x89, 0x7B), 0},
+    {IDC_BTN_START_ALL, IconId::StartAll, StrKey::TbStartAll, StrKey::TipStartAll, RGB(0x15, 0x65, 0xC0), 1},
+    {IDC_BTN_PAUSE_ALL, IconId::PauseAll, StrKey::TbPauseAll, StrKey::TipPauseAll, RGB(0xD3, 0x54, 0x00), 1},
+    {IDC_BTN_SETTINGS, IconId::Settings, StrKey::TbSettings, StrKey::TipSettings, RGB(0x60, 0x7D, 0x8B), 2},
+    {kIdcBtnTools, IconId::Folder, StrKey::TbTools, StrKey::TipTools, RGB(0xF5, 0xB9, 0x42), 2},
 }};
 
-constexpr std::array<ButtonSpec, 3> kDetailButtonSpecs = {{
-    {IDC_BTN_DETAIL_PROPS, IDM_TASK_PROPERTIES, IconId::Info, StrKey::DetailPropsBtn, StrKey::DetailPropsBtn, false},
-    {IDC_BTN_DETAIL_FOLDER, IDM_OPEN_FOLDER, IconId::Folder, StrKey::DetailFolderBtn, StrKey::DetailFolderBtn, false},
-    {IDC_BTN_DETAIL_COPY_URL, IDM_COPY_URL, IconId::CatDocuments, StrKey::DetailCopyUrlBtn, StrKey::DetailCopyUrlBtn, false},
+struct TextButtonSpec {
+    int id;
+    StrKey label;
+};
+
+// Details panel buttons (upstream: Preview / Copy URL / Open folder, plus our log dialog).
+constexpr std::array<TextButtonSpec, 4> kDetailButtonSpecs = {{
+    {kIdcBtnDetailPreview, StrKey::DetailPreviewBtn},
+    {IDC_BTN_DETAIL_COPY_URL, StrKey::DetailCopyUrlBtn},
+    {IDC_BTN_DETAIL_FOLDER, StrKey::DetailFolderBtn},
+    {IDC_BTN_DETAIL_PROPS, StrKey::DetailPropsBtn},
 }};
+
+constexpr std::array<TextButtonSpec, 3> kStatusButtonSpecs = {{
+    {IDC_BTN_COMPACT, StrKey::StatusBtnCompact},
+    {kIdcBtnStatusTray, StrKey::StatusBtnTray},
+    {kIdcBtnStatusExit, StrKey::StatusBtnExit},
+}};
+
+[[nodiscard]] UniqueFont create_px_font(UINT dpi, int px, int weight = FW_NORMAL) noexcept {
+    LOGFONTW lf{};
+    lf.lfHeight = -MulDiv(px, static_cast<int>(dpi), 96);
+    lf.lfWeight = weight;
+    lf.lfCharSet = DEFAULT_CHARSET;
+    lf.lfQuality = CLEARTYPE_QUALITY;
+    lstrcpynW(lf.lfFaceName, L"Segoe UI", LF_FACESIZE);
+    return UniqueFont(CreateFontIndirectW(&lf));
+}
 
 [[nodiscard]] std::wstring status_label(dlcore::Status st) {
     switch (st) {
@@ -388,6 +444,11 @@ private:
         ButtonSpec spec{};
     };
 
+    struct TextButtonEntry {
+        HWND hwnd{nullptr};
+        TextButtonSpec spec{};
+    };
+
     [[nodiscard]] CompactCallbacks make_compact_callbacks() {
         CompactCallbacks cb;
         cb.on_add = [this]() {
@@ -501,13 +562,18 @@ private:
 
     void init_brushes_and_fonts(UINT dpi) {
         dpi_ = dpi;
-        font_ = create_ui_font(dpi_, 9);
-        font_bold_ = create_ui_font(dpi_, 9, FW_SEMIBOLD);
-        font_small_ = create_ui_font(dpi_, 8);
+        font_ = create_px_font(dpi_, 13);
+        font_bold_ = create_px_font(dpi_, 13, FW_SEMIBOLD);
+        font_small_ = create_px_font(dpi_, 12);
+        font_tiny_ = create_px_font(dpi_, 11);
+        font_title_ = create_px_font(dpi_, 15, FW_SEMIBOLD);
+        font_speed_ = create_px_font(dpi_, 18, FW_SEMIBOLD);
 
         if (!bg_window_brush_) bg_window_brush_.reset(CreateSolidBrush(theme::kBgWindow));
         if (!bg_surface_brush_) bg_surface_brush_.reset(CreateSolidBrush(theme::kBgSurface));
         if (!bg_sidebar_brush_) bg_sidebar_brush_.reset(CreateSolidBrush(theme::kBgSidebar));
+        if (!bg_details_brush_) bg_details_brush_.reset(CreateSolidBrush(theme::kBgDetails));
+        if (!bg_status_brush_) bg_status_brush_.reset(CreateSolidBrush(theme::kBgStatusBar));
     }
 
     void apply_font(HWND child, HFONT font) const noexcept {
@@ -670,6 +736,22 @@ private:
         }
     }
 
+    [[nodiscard]] HWND make_static(int id, DWORD extra = 0) const {
+        return CreateWindowExW(
+            0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_NOPREFIX | extra,
+            0, 0, 10, 10, hwnd_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), hinst_, nullptr);
+    }
+
+    [[nodiscard]] HWND make_text_button(const TextButtonSpec& spec, COLORREF outer) const {
+        HWND b = CreateWindowExW(
+            0, L"BUTTON", I18n::tr(spec.label).data(),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 0, 0, 80, 28, hwnd_,
+            reinterpret_cast<HMENU>(static_cast<INT_PTR>(spec.id)), hinst_, nullptr);
+        apply_font(b, font_small_.get());
+        rounded::make_button(b, rounded::ButtonKind::Secondary, outer);
+        return b;
+    }
+
     void create_children() {
         init_brushes_and_fonts(query_dpi(hwnd_));
         rebuild_menu_bar();
@@ -683,22 +765,32 @@ private:
             SendMessageW(tooltip_, TTM_SETMAXTIPWIDTH, 0, scale_px(320, dpi_));
         }
 
-        auto create_icon_btn = [this](const ButtonSpec& spec) {
+        for (const auto& spec : kToolbarSpecs) {
             HWND b = CreateWindowExW(
                 0, L"BUTTON", I18n::tr(spec.label).data(),
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-                0, 0, 80, 30, hwnd_,
+                0, 0, 80, 58, hwnd_,
                 reinterpret_cast<HMENU>(static_cast<INT_PTR>(spec.id)), hinst_, nullptr);
-            apply_font(b, font_.get());
+            apply_font(b, font_small_.get());
             SetWindowSubclass(b, &MainWindow::btn_subclass_proc, kToolbarBtnSubclassId,
                               reinterpret_cast<DWORD_PTR>(this));
             add_tooltip(b, spec.tip);
             buttons_.push_back(ButtonEntry{b, spec});
-        };
-
-        for (const auto& spec : kToolbarSpecs) {
-            create_icon_btn(spec);
         }
+
+        speed_label_ = make_static(IDC_TOTAL_SPEED, SS_RIGHT | SS_CENTERIMAGE);
+        apply_font(speed_label_, font_speed_.get());
+
+        sidebar_ = CreateWindowExW(
+            0, L"LISTBOX", L"",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | LBS_NOTIFY | LBS_OWNERDRAWVARIABLE |
+                LBS_HASSTRINGS | LBS_NOINTEGRALHEIGHT,
+            0, 0, 196, 400, hwnd_, reinterpret_cast<HMENU>(IDC_SIDEBAR_LIST), hinst_, nullptr);
+        apply_font(sidebar_, font_.get());
+        SetWindowSubclass(
+            sidebar_, &MainWindow::sidebar_subclass_proc, kSidebarSubclassId,
+            reinterpret_cast<DWORD_PTR>(this));
+        populate_sidebar();
 
         search_edit_ = CreateWindowExW(
             0, L"EDIT", L"",
@@ -706,28 +798,16 @@ private:
             0, 0, 220, 22, hwnd_, reinterpret_cast<HMENU>(IDC_SEARCH_EDIT), hinst_, nullptr);
         apply_font(search_edit_, font_.get());
         SendMessageW(
-            search_edit_, EM_SETCUEBANNER, FALSE,
+            search_edit_, EM_SETCUEBANNER, TRUE,
             reinterpret_cast<LPARAM>(I18n::tr(StrKey::SearchPlaceholder).data()));
 
-        sidebar_ = CreateWindowExW(
-            WS_EX_CLIENTEDGE, L"LISTBOX", L"",
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | LBS_NOTIFY | LBS_OWNERDRAWFIXED |
-                LBS_HASSTRINGS | WS_VSCROLL,
-            0, 0, 196, 400, hwnd_, reinterpret_cast<HMENU>(IDC_SIDEBAR_LIST), hinst_, nullptr);
-        apply_font(sidebar_, font_.get());
-        SendMessageW(sidebar_, LB_SETITEMHEIGHT, 0, scale_px(32, dpi_));
-        SetWindowSubclass(
-            sidebar_, &MainWindow::sidebar_subclass_proc, kSidebarSubclassId,
-            reinterpret_cast<DWORD_PTR>(this));
-        populate_sidebar();
-
         list_view_ = CreateWindowExW(
-            WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
+            0, WC_LISTVIEWW, L"",
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_OWNERDATA |
                 LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_SHAREIMAGELISTS,
             0, 0, 800, 400, hwnd_, reinterpret_cast<HMENU>(IDC_DOWNLOAD_LIST), hinst_, nullptr);
         apply_font(list_view_, font_.get());
-        SetWindowTheme(list_view_, L"Explorer", nullptr);
+        // No "Explorer" theme: its hot-track overlay would tint our own rounded row highlight.
         ListView_SetExtendedListViewStyle(
             list_view_, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
         ListView_SetBkColor(list_view_, theme::kBgSurface);
@@ -738,45 +818,54 @@ private:
             list_view_, &MainWindow::listview_subclass_proc, kListViewSubclassId,
             reinterpret_cast<DWORD_PTR>(this));
         setup_columns();
+        if (HWND hdr = ListView_GetHeader(list_view_)) apply_font(hdr, font_small_.get());
+        SendMessageW(list_view_, WM_CHANGEUISTATE, MAKEWPARAM(UIS_SET, UISF_HIDEFOCUS), 0);
+        rounded::make_field(list_view_, theme::kBgWindow);
+        rounded::make_flat_header(list_view_, kListHeaderH, kCellPad);
 
-        detail_name_ = CreateWindowExW(
-            0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_ENDELLIPSIS | SS_NOPREFIX,
-            0, 0, 400, 20, hwnd_, reinterpret_cast<HMENU>(IDC_DETAIL_NAME), hinst_, nullptr);
-        apply_font(detail_name_, font_bold_.get());
-
-        detail_url_ = CreateWindowExW(
-            0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_ENDELLIPSIS | SS_NOPREFIX,
-            0, 0, 400, 18, hwnd_, reinterpret_cast<HMENU>(IDC_DETAIL_URL), hinst_, nullptr);
+        detail_name_ = make_static(IDC_DETAIL_NAME, SS_ENDELLIPSIS | SS_CENTERIMAGE);
+        apply_font(detail_name_, font_title_.get());
+        detail_url_ = make_static(IDC_DETAIL_URL, SS_ENDELLIPSIS);
         apply_font(detail_url_, font_small_.get());
-
-        detail_meta_ = CreateWindowExW(
-            0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_ENDELLIPSIS | SS_NOPREFIX,
-            0, 0, 400, 18, hwnd_, reinterpret_cast<HMENU>(IDC_DETAIL_META), hinst_, nullptr);
+        detail_path_ = make_static(kIdcDetailPath, SS_PATHELLIPSIS);
+        apply_font(detail_path_, font_small_.get());
+        detail_size_ = make_static(kIdcDetailSize, SS_RIGHT);
+        apply_font(detail_size_, font_small_.get());
+        detail_meta_ = make_static(IDC_DETAIL_META, SS_ENDELLIPSIS);
         apply_font(detail_meta_, font_small_.get());
+        detail_error_ = make_static(kIdcDetailError, SS_ENDELLIPSIS);
+        apply_font(detail_error_, font_small_.get());
+        detail_verify_ = make_static(kIdcDetailVerify, SS_ENDELLIPSIS);
+        apply_font(detail_verify_, font_small_.get());
+        detail_seg_label_ = make_static(kIdcDetailSegLabel);
+        apply_font(detail_seg_label_, font_tiny_.get());
+        SetWindowTextW(detail_seg_label_, I18n::tr(StrKey::DetailSegments).data());
 
         for (const auto& spec : kDetailButtonSpecs) {
-            create_icon_btn(spec);
+            detail_buttons_.push_back(TextButtonEntry{make_text_button(spec, theme::kBgDetails), spec});
         }
 
         HWND seg_hwnd = CreateWindowExW(
             0, SegmentBarControl::kClassName, L"",
             WS_CHILD | WS_VISIBLE,
-            0, 0, 400, 20, hwnd_, reinterpret_cast<HMENU>(IDC_DETAIL_SEGBAR), hinst_, nullptr);
+            0, 0, 400, 18, hwnd_, reinterpret_cast<HMENU>(IDC_DETAIL_SEGBAR), hinst_, nullptr);
         seg_bar_.attach(seg_hwnd);
         seg_bar_hwnd_ = seg_hwnd;
-        apply_font(seg_bar_hwnd_, font_small_.get());
+        apply_font(seg_bar_hwnd_, font_tiny_.get());
 
-        status_bar_ = CreateWindowExW(
-            0, STATUSCLASSNAMEW, I18n::tr(StrKey::StatusHint).data(),
-            WS_CHILD | WS_VISIBLE | SBARS_SIZEGRIP,
-            0, 0, 0, 0, hwnd_, reinterpret_cast<HMENU>(IDC_STATUS_BAR), hinst_, nullptr);
-        apply_font(status_bar_, font_small_.get());
+        status_text_ = make_static(kIdcStatusText, SS_CENTERIMAGE | SS_ENDELLIPSIS);
+        apply_font(status_text_, font_small_.get());
+        status_hint_ = make_static(kIdcStatusHint, SS_RIGHT | SS_CENTERIMAGE | SS_ENDELLIPSIS);
+        apply_font(status_hint_, font_tiny_.get());
+        for (const auto& spec : kStatusButtonSpecs) {
+            status_buttons_.push_back(TextButtonEntry{make_text_button(spec, theme::kBgStatusBar), spec});
+        }
     }
 
     void apply_list_row_height() {
         if (!list_view_) return;
         list_row_iml_.reset(
-            ImageList_Create(1, scale_px(28, dpi_), ILC_COLOR32, 1, 1));
+            ImageList_Create(1, scale_px(kListRowH, dpi_), ILC_COLOR32, 1, 1));
         if (list_row_iml_) {
             ListView_SetImageList(list_view_, list_row_iml_.get(), LVSIL_SMALL);
         }
@@ -790,7 +879,14 @@ private:
                 sidebar_, LB_ADDSTRING, 0,
                 reinterpret_cast<LPARAM>(I18n::tr(spec.key).data()));
         }
+        for (int i = 0; i < FILTER_COUNT; ++i) {
+            SendMessageW(sidebar_, LB_SETITEMHEIGHT, static_cast<WPARAM>(i), sidebar_item_height(i));
+        }
         SendMessageW(sidebar_, LB_SETCURSEL, active_filter_, 0);
+    }
+
+    [[nodiscard]] int sidebar_item_height(int idx) const noexcept {
+        return scale_px(kSideRowH + (idx == FILTER_VIDEO ? kSideHeaderH : 0), dpi_);
     }
 
     void setup_columns() {
@@ -798,13 +894,30 @@ private:
         for (int i = 0; i < COL_COUNT; ++i) {
             const auto& spec = kColumnSpecs[static_cast<std::size_t>(i)];
             LVCOLUMNW col{};
-            col.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM;
-            col.cx = scale_px(spec.base_width, dpi_);
+            col.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM | LVCF_FMT;
+            col.fmt = spec.right ? LVCFMT_RIGHT : LVCFMT_LEFT;
+            col.cx = scale_px(spec.base_width > 0 ? spec.base_width : kNameMinW, dpi_);
             col.pszText = const_cast<LPWSTR>(I18n::tr(spec.key).data());
             col.iSubItem = i;
             ListView_InsertColumn(list_view_, i, &col);
         }
         update_sort_header_arrows();
+        fit_columns();
+    }
+
+    // Name stretches to fill the list, like the Slint header (horizontal-stretch: 1).
+    void fit_columns() const {
+        if (!list_view_) return;
+        RECT rc{};
+        GetClientRect(list_view_, &rc);
+        int fixed = 0;
+        for (int i = 1; i < COL_COUNT; ++i) {
+            fixed += scale_px(kColumnSpecs[static_cast<std::size_t>(i)].base_width, dpi_);
+            ListView_SetColumnWidth(
+                list_view_, i, scale_px(kColumnSpecs[static_cast<std::size_t>(i)].base_width, dpi_));
+        }
+        const int name_w = std::max(scale_px(kNameMinW, dpi_), static_cast<int>(rc.right - rc.left) - fixed);
+        ListView_SetColumnWidth(list_view_, COL_NAME, name_w);
     }
 
     void update_sort_header_arrows() const {
@@ -832,10 +945,18 @@ private:
             SetWindowTextW(btn.hwnd, I18n::tr(btn.spec.label).data());
             InvalidateRect(btn.hwnd, nullptr, FALSE);
         }
+        for (const auto* group : {&detail_buttons_, &status_buttons_}) {
+            for (const auto& btn : *group) {
+                SetWindowTextW(btn.hwnd, I18n::tr(btn.spec.label).data());
+                InvalidateRect(btn.hwnd, nullptr, FALSE);
+            }
+        }
         update_tooltips();
+        SetWindowTextW(detail_seg_label_, I18n::tr(StrKey::DetailSegments).data());
+        SetWindowTextW(status_hint_, I18n::tr(StrKey::StatusDblClickHint).data());
 
         SendMessageW(
-            search_edit_, EM_SETCUEBANNER, FALSE,
+            search_edit_, EM_SETCUEBANNER, TRUE,
             reinterpret_cast<LPARAM>(I18n::tr(StrKey::SearchPlaceholder).data()));
         populate_sidebar();
         setup_columns();
@@ -860,24 +981,26 @@ private:
         }
         update_tray();
 
-        for (const auto& btn : buttons_) {
-            apply_font(btn.hwnd, font_.get());
+        for (const auto& btn : buttons_) apply_font(btn.hwnd, font_small_.get());
+        for (const auto* group : {&detail_buttons_, &status_buttons_}) {
+            for (const auto& btn : *group) apply_font(btn.hwnd, font_small_.get());
         }
+        apply_font(speed_label_, font_speed_.get());
         apply_font(search_edit_, font_.get());
         apply_font(sidebar_, font_.get());
         apply_font(list_view_, font_.get());
-        apply_font(detail_name_, font_bold_.get());
-        apply_font(detail_url_, font_small_.get());
-        apply_font(detail_meta_, font_small_.get());
-        apply_font(seg_bar_hwnd_, font_small_.get());
-        apply_font(status_bar_, font_small_.get());
-
-        SendMessageW(sidebar_, LB_SETITEMHEIGHT, 0, scale_px(32, dpi_));
-        apply_list_row_height();
-        for (int i = 0; i < COL_COUNT; ++i) {
-            ListView_SetColumnWidth(
-                list_view_, i, scale_px(kColumnSpecs[static_cast<std::size_t>(i)].base_width, dpi_));
+        if (HWND hdr = ListView_GetHeader(list_view_)) apply_font(hdr, font_small_.get());
+        apply_font(detail_name_, font_title_.get());
+        for (HWND w : {detail_url_, detail_path_, detail_size_, detail_meta_, detail_error_,
+                       detail_verify_, status_text_}) {
+            apply_font(w, font_small_.get());
         }
+        apply_font(detail_seg_label_, font_tiny_.get());
+        apply_font(status_hint_, font_tiny_.get());
+        apply_font(seg_bar_hwnd_, font_tiny_.get());
+
+        populate_sidebar();
+        apply_list_row_height();
         if (tooltip_) {
             SendMessageW(tooltip_, TTM_SETMAXTIPWIDTH, 0, scale_px(320, dpi_));
         }
@@ -889,18 +1012,25 @@ private:
                 suggested_rect->bottom - suggested_rect->top,
                 SWP_NOZORDER | SWP_NOACTIVATE);
         }
+        // Frames and the flat header recompute their DPI-scaled insets.
+        SetWindowPos(list_view_, nullptr, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
         layout();
         InvalidateRect(hwnd_, nullptr, TRUE);
     }
 
-    [[nodiscard]] int compute_button_width(HDC dc, const ButtonEntry& btn, bool toolbar) const noexcept {
-        const std::wstring_view text = I18n::tr(btn.spec.label);
-        const int text_w = measure_text_width(dc, font_.get(), text);
-        const int icon_sz = toolbar ? scale_px(16, dpi_) : scale_px(14, dpi_);
-        const int pad_x = toolbar ? scale_px(18, dpi_) : scale_px(14, dpi_);
-        const int gap = scale_px(5, dpi_);
-        const int min_w = toolbar ? scale_px(56, dpi_) : scale_px(76, dpi_);
-        return std::max(min_w, pad_x + icon_sz + gap + text_w);
+    [[nodiscard]] int toolbar_button_width(HDC dc, const ButtonEntry& btn) const noexcept {
+        const int text_w = measure_text_width(dc, font_small_.get(), I18n::tr(btn.spec.label));
+        return std::max(scale_px(kToolBtnMinW, dpi_), text_w + scale_px(16, dpi_));
+    }
+
+    [[nodiscard]] int text_button_width(HDC dc, const TextButtonEntry& btn) const noexcept {
+        const int text_w = measure_text_width(dc, font_small_.get(), I18n::tr(btn.spec.label));
+        return std::max(scale_px(64, dpi_), text_w + scale_px(28, dpi_));
+    }
+
+    void move_hwnd(HWND w, int x, int y, int cw, int ch) const noexcept {
+        if (w) MoveWindow(w, x, y, std::max(0, cw), std::max(0, ch), TRUE);
     }
 
     void layout() {
@@ -910,117 +1040,127 @@ private:
         const int w = rc.right - rc.left;
         const int h = rc.bottom - rc.top;
         if (w <= 0 || h <= 0) return;
-
-        const int pad = scale_px(10, dpi_);
-        const int tb_h = scale_px(32, dpi_);
-        const int btn_gap = scale_px(5, dpi_);
+        auto sp = [this](int v) { return scale_px(v, dpi_); };
 
         HDC dc = GetDC(hwnd_);
-        int x = pad;
+
+        // ---- toolbar
+        toolbar_rc_ = RECT{0, 0, w, sp(kToolbarH)};
+        toolbar_seps_.clear();
+        int x = sp(10);
+        int prev_group = 0;
         for (const auto& btn : buttons_) {
-            if (!btn.spec.is_toolbar) continue;
-            const int bw = compute_button_width(dc, btn, true);
-            MoveWindow(btn.hwnd, x, pad, bw, tb_h, TRUE);
-            x += bw + btn_gap;
+            if (btn.spec.group != prev_group) {
+                toolbar_seps_.push_back(x);
+                x += sp(1) + sp(2);
+                prev_group = btn.spec.group;
+            }
+            const int bw = toolbar_button_width(dc, btn);
+            move_hwnd(btn.hwnd, x, sp(4), bw, sp(kToolBtnH));
+            x += bw + sp(2);
         }
+        const int speed_w = std::max(sp(140), w - x - sp(16) - sp(8));
+        move_hwnd(speed_label_, w - sp(16) - speed_w, sp(4), speed_w, sp(kToolBtnH));
 
-        const int search_x = x + scale_px(4, dpi_);
-        const int search_w = std::max(scale_px(140, dpi_), w - search_x - pad);
-        search_box_rc_ = RECT{search_x, pad, search_x + search_w, pad + tb_h};
-        const int icon_sz = scale_px(16, dpi_);
+        // ---- status bar
+        const int sb_h = sp(kStatusBarH);
+        status_rc_ = RECT{0, h - sb_h, w, h};
+        int bx = w - sp(6);
+        for (auto it = status_buttons_.rbegin(); it != status_buttons_.rend(); ++it) {
+            const int bw = text_button_width(dc, *it);
+            bx -= bw;
+            move_hwnd(it->hwnd, bx, status_rc_.top + sp(3), bw, sb_h - sp(6));
+            bx -= sp(8);
+        }
+        std::wstring status_now(static_cast<std::size_t>(GetWindowTextLengthW(status_text_)) + 1, L'\0');
+        GetWindowTextW(status_text_, status_now.data(), static_cast<int>(status_now.size()));
+        const int status_w = std::min(
+            measure_text_width(dc, font_small_.get(), status_now.c_str()) + sp(4),
+            std::max(0, bx - sp(12) - sp(40)));
+        move_hwnd(status_text_, sp(12), status_rc_.top + sp(1), status_w, sb_h - sp(2));
+        const int hint_x = sp(12) + status_w + sp(8);
+        move_hwnd(status_hint_, hint_x, status_rc_.top + sp(1), bx - hint_x, sb_h - sp(2));
+
+        // ---- body
+        const int m = sp(kMargin);
+        const int body_top = toolbar_rc_.bottom + m;
+        const int body_bottom = status_rc_.top - m;
+
+        sidebar_card_rc_ = RECT{m, body_top, m + sp(kSidebarW), body_bottom};
+        move_hwnd(sidebar_, sidebar_card_rc_.left + sp(6), sidebar_card_rc_.top + sp(8),
+                  sp(kSidebarW) - sp(12), (body_bottom - body_top) - sp(16));
+
+        const int right_x = sidebar_card_rc_.right + m;
+        const int right_w = std::max(sp(240), w - right_x - m);
+        search_box_rc_ = RECT{right_x, body_top, right_x + right_w, body_top + sp(kSearchH)};
+        const int icon_sz = sp(16);
         search_icon_rc_ = RECT{
-            search_box_rc_.left + scale_px(9, dpi_),
-            search_box_rc_.top + (tb_h - icon_sz) / 2,
-            search_box_rc_.left + scale_px(9, dpi_) + icon_sz,
-            search_box_rc_.top + (tb_h - icon_sz) / 2 + icon_sz,
+            search_box_rc_.left + sp(10),
+            search_box_rc_.top + (sp(kSearchH) - icon_sz) / 2,
+            search_box_rc_.left + sp(10) + icon_sz,
+            search_box_rc_.top + (sp(kSearchH) - icon_sz) / 2 + icon_sz,
         };
-
-        int edit_h = scale_px(18, dpi_);
+        int edit_h = sp(18);
         if (dc) {
             HGDIOBJ old_font = SelectObject(dc, font_.get());
             TEXTMETRICW tm{};
-            if (GetTextMetricsW(dc, &tm)) {
-                edit_h = std::clamp(
-                    static_cast<int>(tm.tmHeight + scale_px(2, dpi_)),
-                    scale_px(16, dpi_), tb_h - scale_px(6, dpi_));
-            }
+            if (GetTextMetricsW(dc, &tm)) edit_h = static_cast<int>(tm.tmHeight) + sp(2);
             SelectObject(dc, old_font);
         }
-        const int edit_x = search_icon_rc_.right + scale_px(6, dpi_);
-        const int edit_w = std::max(
-            40, static_cast<int>(search_box_rc_.right) - edit_x - scale_px(8, dpi_));
-        MoveWindow(
-            search_edit_, edit_x, search_box_rc_.top + (tb_h - edit_h) / 2,
-            edit_w, edit_h, TRUE);
+        const int edit_x = search_icon_rc_.right + sp(8);
+        move_hwnd(search_edit_, edit_x, search_box_rc_.top + (sp(kSearchH) - edit_h) / 2,
+                  search_box_rc_.right - edit_x - sp(10), edit_h);
 
-        SendMessageW(status_bar_, WM_SIZE, 0, 0);
-        RECT sb_rc{};
-        GetWindowRect(status_bar_, &sb_rc);
-        const int sb_h = std::max(scale_px(22, dpi_), static_cast<int>(sb_rc.bottom - sb_rc.top));
-        update_status_bar_parts(w);
+        const int det_h = detail_visible_ ? sp(kDetailsH - (detail_has_verify_ ? 0 : 23)) : 0;
+        const int list_top = search_box_rc_.bottom + m;
+        const int list_bottom = detail_visible_ ? body_bottom - det_h - m : body_bottom;
+        move_hwnd(list_view_, right_x, list_top, right_w, std::max(sp(80), list_bottom - list_top));
+        fit_columns();
 
-        const int detail_h = scale_px(98, dpi_);
-        const int side_w = scale_px(196, dpi_);
-        const int body_y = pad + tb_h + pad;
-        const int body_h = std::max(scale_px(160, dpi_), h - body_y - sb_h - detail_h - pad * 2);
-
-        MoveWindow(sidebar_, pad, body_y, side_w, body_h + pad + detail_h, TRUE);
-
-        const int right_x = pad + side_w + pad;
-        const int right_w = std::max(scale_px(200, dpi_), w - right_x - pad);
-        MoveWindow(list_view_, right_x, body_y, right_w, body_h, TRUE);
-
-        const int dy = body_y + body_h + pad;
-        detail_card_rc_ = RECT{right_x, dy, right_x + right_w, dy + detail_h};
-        const int in_pad = scale_px(12, dpi_);
-
-        std::vector<int> detail_btn_widths;
-        int total_detail_btns_w = 0;
-        for (const auto& btn : buttons_) {
-            if (btn.spec.is_toolbar) continue;
-            const int bw = compute_button_width(dc, btn, false);
-            detail_btn_widths.push_back(bw);
-            total_detail_btns_w += bw;
+        // ---- details card (upstream: padding 12, spacing 6)
+        detail_card_rc_ = detail_visible_ ? RECT{right_x, body_bottom - det_h, right_x + right_w, body_bottom}
+                                          : RECT{};
+        const int in_pad = sp(12);
+        const int cx = detail_card_rc_.left + in_pad;
+        const int cw = right_w - in_pad * 2;
+        int y = detail_card_rc_.top + in_pad;
+        int btn_right = detail_card_rc_.right - in_pad;
+        for (auto it = detail_buttons_.rbegin(); it != detail_buttons_.rend(); ++it) {
+            const int bw = text_button_width(dc, *it);
+            btn_right -= bw;
+            move_hwnd(it->hwnd, btn_right, y, bw, sp(28));
+            btn_right -= sp(8);
         }
+        move_hwnd(detail_name_, cx, y, btn_right - cx - sp(4), sp(28));
+        y += sp(28) + sp(6);
+        const int line_h = sp(17);
+        move_hwnd(detail_url_, cx, y, cw, line_h);
+        y += line_h + sp(6);
+        const int size_w = sp(200);
+        move_hwnd(detail_path_, cx, y, cw - size_w - sp(18), line_h);
+        move_hwnd(detail_size_, cx + cw - size_w, y, size_w, line_h);
+        y += line_h + sp(6);
+        std::wstring meta_now(static_cast<std::size_t>(GetWindowTextLengthW(detail_meta_)) + 1, L'\0');
+        GetWindowTextW(detail_meta_, meta_now.data(), static_cast<int>(meta_now.size()));
+        const int meta_w = std::min(cw, measure_text_width(dc, font_small_.get(), meta_now.c_str()) + sp(4));
+        move_hwnd(detail_meta_, cx, y, meta_w, line_h);
+        move_hwnd(detail_error_, cx + meta_w + sp(18), y, cw - meta_w - sp(18), line_h);
+        y += line_h + sp(6);
+        move_hwnd(detail_verify_, cx, y, cw, line_h);
+        if (detail_has_verify_) y += line_h + sp(6);
+        move_hwnd(detail_seg_label_, cx, y, cw, sp(15));
+        y += sp(15) + sp(5);
+        move_hwnd(seg_bar_hwnd_, cx, y, cw, sp(18));
+
+        for (HWND d : {detail_name_, detail_url_, detail_path_, detail_size_, detail_meta_, detail_error_,
+                       detail_seg_label_, seg_bar_hwnd_}) {
+            ShowWindow(d, detail_visible_ ? SW_SHOWNA : SW_HIDE);
+        }
+        ShowWindow(detail_verify_, detail_visible_ && detail_has_verify_ ? SW_SHOWNA : SW_HIDE);
+        for (const auto& b : detail_buttons_) ShowWindow(b.hwnd, detail_visible_ ? SW_SHOWNA : SW_HIDE);
+
         if (dc) ReleaseDC(hwnd_, dc);
-
-        if (detail_btn_widths.size() > 1) {
-            total_detail_btns_w += static_cast<int>(detail_btn_widths.size() - 1) * scale_px(6, dpi_);
-        }
-
-        const int detail_btn_h = scale_px(26, dpi_);
-        int bx = detail_card_rc_.right - in_pad - total_detail_btns_w;
-        const int by = detail_card_rc_.top + scale_px(9, dpi_);
-        std::size_t db_idx = 0;
-        for (const auto& btn : buttons_) {
-            if (btn.spec.is_toolbar) continue;
-            const int bw = detail_btn_widths[db_idx++];
-            MoveWindow(btn.hwnd, bx, by, bw, detail_btn_h, TRUE);
-            bx += bw + scale_px(6, dpi_);
-        }
-
-        const int info_w = std::max(
-            scale_px(120, dpi_),
-            static_cast<int>(detail_card_rc_.right - detail_card_rc_.left) -
-                in_pad * 2 - total_detail_btns_w - scale_px(12, dpi_));
-        MoveWindow(detail_name_, detail_card_rc_.left + in_pad, dy + scale_px(8, dpi_), info_w, scale_px(20, dpi_), TRUE);
-        MoveWindow(detail_url_, detail_card_rc_.left + in_pad, dy + scale_px(29, dpi_), info_w, scale_px(18, dpi_), TRUE);
-        MoveWindow(detail_meta_, detail_card_rc_.left + in_pad, dy + scale_px(49, dpi_), right_w - in_pad * 2, scale_px(18, dpi_), TRUE);
-        MoveWindow(seg_bar_hwnd_, detail_card_rc_.left + in_pad, dy + scale_px(70, dpi_), right_w - in_pad * 2, scale_px(20, dpi_), TRUE);
-
         InvalidateRect(hwnd_, nullptr, FALSE);
-    }
-
-    void update_status_bar_parts(int client_w) const {
-        if (!status_bar_ || client_w <= 0) return;
-        const int p3_w = scale_px(160, dpi_);
-        const int p2_w = scale_px(170, dpi_);
-        const int p1_w = scale_px(160, dpi_);
-        const int edge3 = std::max(scale_px(120, dpi_), client_w - p3_w);
-        const int edge2 = std::max(scale_px(120, dpi_), edge3 - p2_w);
-        const int edge1 = std::max(scale_px(120, dpi_), edge2 - p1_w);
-        int parts[4] = {edge1, edge2, edge3, -1};
-        SendMessageW(status_bar_, SB_SETPARTS, 4, reinterpret_cast<LPARAM>(parts));
     }
 
     void sort_visible() {
@@ -1222,6 +1362,16 @@ private:
             }
         }
 
+        std::error_code ec;
+        const bool can_preview = has_sel && sel->status == dlcore::Status::Completed &&
+                                 std::filesystem::exists(sel->path, ec);
+
+        auto enable = [](HWND w, bool enabled) {
+            if (static_cast<bool>(IsWindowEnabled(w)) != enabled) {
+                EnableWindow(w, enabled ? TRUE : FALSE);
+                InvalidateRect(w, nullptr, FALSE);
+            }
+        };
         for (const auto& btn : buttons_) {
             bool enabled = true;
             switch (btn.spec.id) {
@@ -1231,59 +1381,90 @@ private:
                 case IDC_BTN_PAUSE_ALL: enabled = any_pausable; break;
                 case IDC_BTN_DELETE: enabled = has_sel; break;
                 case IDC_BTN_CLEAR: enabled = any_completed; break;
-                case IDC_BTN_DETAIL_PROPS:
-                case IDC_BTN_DETAIL_FOLDER:
-                case IDC_BTN_DETAIL_COPY_URL:
-                    enabled = has_sel;
-                    break;
-                default:
-                    enabled = true;
-                    break;
+                default: enabled = true; break;
             }
-            if (static_cast<bool>(IsWindowEnabled(btn.hwnd)) != enabled) {
-                EnableWindow(btn.hwnd, enabled ? TRUE : FALSE);
-                InvalidateRect(btn.hwnd, nullptr, FALSE);
-            }
+            enable(btn.hwnd, enabled);
         }
+        for (const auto& btn : detail_buttons_) {
+            enable(btn.hwnd, btn.spec.id == kIdcBtnDetailPreview ? can_preview : has_sel);
+        }
+    }
+
+    void set_text_if_changed(HWND w, const std::wstring& text) const {
+        if (!w) return;
+        std::wstring cur(static_cast<std::size_t>(GetWindowTextLengthW(w)) + 1, L'\0');
+        GetWindowTextW(w, cur.data(), static_cast<int>(cur.size()));
+        cur.resize(wcslen(cur.c_str()));
+        if (cur != text) SetWindowTextW(w, text.c_str());
     }
 
     void update_detail_panel() {
         const auto* s = selected_snapshot();
+        const bool want_visible = (s != nullptr);
+        if (want_visible != detail_visible_) {
+            detail_visible_ = want_visible;
+            layout();
+        }
         if (!s) {
             detail_has_error_ = false;
-            SetWindowTextW(detail_name_, I18n::tr(StrKey::DetailEmpty).data());
-            SetWindowTextW(detail_url_, L"");
-            SetWindowTextW(detail_meta_, L"");
-            seg_bar_.set_data({}, theme::kAccent, {});
+            seg_bar_.set_data({}, theme::kSegmentFill, {});
             return;
         }
 
-        SetWindowTextW(detail_name_, utf8_to_wide(s->name).c_str());
-        SetWindowTextW(detail_url_, utf8_to_wide(s->url).c_str());
+        set_text_if_changed(detail_name_, utf8_to_wide(s->name));
+        set_text_if_changed(detail_url_, utf8_to_wide(s->url));
+        set_text_if_changed(
+            detail_path_, std::wstring(I18n::tr(StrKey::DetailSavedTo)) + L": " + s->path.wstring());
+
+        std::wstring size_text = utf8_to_wide(dlcore::human_size(s->downloaded));
+        if (s->total) size_text += L" / " + utf8_to_wide(dlcore::human_size(*s->total));
+        if (s->speed > 1.0) {
+            size_text += L"  ↓ " + utf8_to_wide(dlcore::human_size(static_cast<std::uint64_t>(s->speed)) + "/s");
+        }
+        set_text_if_changed(detail_size_, size_text);
 
         std::wostringstream meta;
-        meta << utf8_to_wide(dlcore::human_size(s->downloaded));
-        if (s->total) {
-            meta << L" / " << utf8_to_wide(dlcore::human_size(*s->total));
-        }
-        if (s->speed > 1.0) {
-            meta << L" · " << utf8_to_wide(dlcore::human_size(static_cast<std::uint64_t>(s->speed)) + "/s");
-        }
-        meta << L" · " << I18n::tr(StrKey::DetailConnsLabel) << L": "
-             << s->active_connections << L"/" << s->connections;
-        meta << L" · " << I18n::tr(StrKey::DetailPriorityLabel) << L": "
-             << priority_label(s->priority);
-        meta << L" · " << I18n::tr(StrKey::DetailLimitLabel) << L": ";
+        meta << I18n::tr(StrKey::DetailConnsLabel) << L": " << s->active_connections << L"/"
+             << s->connections;
+        meta << L"      " << I18n::tr(StrKey::DetailResumeLabel) << L": "
+             << I18n::tr(s->resumable ? StrKey::DetailYes : StrKey::DetailNo);
+        meta << L"      " << I18n::tr(StrKey::DetailPriorityLabel) << L": " << priority_label(s->priority);
+        meta << L"      " << I18n::tr(StrKey::DetailLimitLabel) << L": ";
         if (s->speed_limit > 0) {
             meta << utf8_to_wide(dlcore::human_size(s->speed_limit)) << L"/s";
         } else {
             meta << I18n::tr(StrKey::DetailUnlimited);
         }
-        detail_has_error_ = s->error.has_value() && !s->error->empty();
-        if (detail_has_error_) {
-            meta << L" · " << utf8_to_wide(*s->error);
+        const std::wstring meta_text = meta.str();
+        std::wstring old_meta(static_cast<std::size_t>(GetWindowTextLengthW(detail_meta_)) + 1, L'\0');
+        GetWindowTextW(detail_meta_, old_meta.data(), static_cast<int>(old_meta.size()));
+        old_meta.resize(wcslen(old_meta.c_str()));
+        if (old_meta != meta_text) {
+            SetWindowTextW(detail_meta_, meta_text.c_str());
+            layout();
         }
-        SetWindowTextW(detail_meta_, meta.str().c_str());
+        detail_has_error_ = s->error.has_value() && !s->error->empty();
+        set_text_if_changed(detail_error_, detail_has_error_ ? utf8_to_wide(*s->error) : std::wstring());
+
+        if (s->verification.has_value() != detail_has_verify_) {
+            detail_has_verify_ = s->verification.has_value();
+            layout();
+        }
+        std::wstring verify_text = verify_label(s->verification);
+        if (s->verification && s->verification->algo) {
+            verify_text += L"      " + utf8_to_wide(std::string(dlcore::algo_name(*s->verification->algo)));
+        }
+        if (s->verification && !s->verification->source.empty()) {
+            verify_text += L"      " + utf8_to_wide(s->verification->source);
+        }
+        detail_verify_color_ = s->verification ? theme::verify_color(s->verification->state)
+                                               : theme::kTextBody;
+        if (s->verification && s->verification->state != dlcore::VerifyState::Verified &&
+            s->verification->state != dlcore::VerifyState::Failed) {
+            detail_verify_color_ = theme::kTextBody;
+        }
+        set_text_if_changed(detail_verify_, verify_text);
+        InvalidateRect(detail_verify_, nullptr, FALSE);
 
         std::vector<SegmentSlice> slices;
         if (s->status == dlcore::Status::Verifying) {
@@ -1306,39 +1487,29 @@ private:
         } else if (s->status == dlcore::Status::Completed) {
             slices.push_back(SegmentSlice{0.0f, 1.0f, 1.0f});
         }
-
-        const std::wstring overlay = format_progress_label(*s) + L" · " + status_label(s->status);
-        seg_bar_.set_data(std::move(slices), theme::status_color(s->status), overlay);
+        seg_bar_.set_data(std::move(slices), theme::kSegmentFill, {});
     }
 
     void update_status_bar(std::size_t active_count, double total_speed_bps) {
-        if (!status_bar_) return;
-        std::wstring part0;
-        if (const auto* s = selected_snapshot()) {
-            part0 = utf8_to_wide(s->name) + L" · " + status_label(s->status);
-            if (s->verification) {
-                part0 += L" · " + verify_label(s->verification);
-            }
-        } else {
-            part0 = std::wstring(I18n::tr(StrKey::StatusHint));
+        std::wstring line = format_two_counts(
+            I18n::tr(StrKey::StatusCountsFmt), all_snaps_.size(), active_count);
+        line += L"  ·  ";
+        line += I18n::tr(StrKey::StatusTrafficMode);
+        line += traffic_mode_label(manager_.settings().traffic_mode);
+        std::wstring old(static_cast<std::size_t>(GetWindowTextLengthW(status_text_)) + 1, L'\0');
+        GetWindowTextW(status_text_, old.data(), static_cast<int>(old.size()));
+        old.resize(wcslen(old.c_str()));
+        if (old != line) {
+            SetWindowTextW(status_text_, line.c_str());
+            layout();
         }
+        set_text_if_changed(status_hint_, std::wstring(I18n::tr(StrKey::StatusDblClickHint)));
 
-        const std::wstring part1 = format_two_counts(
-            I18n::tr(StrKey::StatusActiveTotal), active_count, all_snaps_.size());
-
-        const std::wstring part2 =
-            std::wstring(I18n::tr(StrKey::StatusTrafficMode)) +
-            std::wstring(traffic_mode_label(manager_.settings().traffic_mode));
-
-        const std::wstring part3 =
-            std::wstring(I18n::tr(StrKey::StatusTotalSpeed)) +
+        const std::wstring speed =
+            L"↓ " +
             utf8_to_wide(dlcore::human_size(static_cast<std::uint64_t>(std::max(0.0, total_speed_bps)))) +
             L"/s";
-
-        SendMessageW(status_bar_, SB_SETTEXTW, 0, reinterpret_cast<LPARAM>(part0.c_str()));
-        SendMessageW(status_bar_, SB_SETTEXTW, 1, reinterpret_cast<LPARAM>(part1.c_str()));
-        SendMessageW(status_bar_, SB_SETTEXTW, 2, reinterpret_cast<LPARAM>(part2.c_str()));
-        SendMessageW(status_bar_, SB_SETTEXTW, 3, reinterpret_cast<LPARAM>(part3.c_str()));
+        set_text_if_changed(speed_label_, speed);
     }
 
     void open_add_dialog(const std::wstring& prefill = {}, HWND owner_override = nullptr) {
@@ -1669,6 +1840,7 @@ private:
                     }
                 }
                 break;
+            case kIdcBtnDetailPreview:
             case IDM_OPEN_FILE:
                 if (const auto* s = selected_snapshot()) {
                     if (!open_file_shell(s->path)) {
@@ -1753,6 +1925,10 @@ private:
                 SetFocus(search_edit_);
                 SendMessageW(search_edit_, EM_SETSEL, 0, -1);
                 break;
+            case kIdcBtnTools:
+                show_tools_menu();
+                break;
+            case kIdcBtnStatusTray:
             case IDM_MINIMIZE_TRAY:
                 ShowWindow(hwnd_, SW_HIDE);
                 break;
@@ -1763,6 +1939,7 @@ private:
                 show_about_dialog(hwnd_, hinst_, icons_);
                 break;
             case IDM_TRAY_EXIT:
+            case kIdcBtnStatusExit:
             case IDM_EXIT:
                 DestroyWindow(hwnd_);
                 break;
@@ -1771,6 +1948,29 @@ private:
         }
     }
 
+    void show_tools_menu() {
+        UniqueMenu menu(CreatePopupMenu());
+        AppendMenuW(menu.get(), MF_STRING, IDM_IMPORT_QUEUE, I18n::tr(StrKey::MenuImportQueue).data());
+        AppendMenuW(menu.get(), MF_STRING, IDM_EXPORT_QUEUE, I18n::tr(StrKey::MenuExportQueue).data());
+        AppendMenuW(menu.get(), MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu.get(), MF_STRING, IDM_REGISTER_BROWSER, I18n::tr(StrKey::MenuRegisterBrowser).data());
+        AppendMenuW(menu.get(), MF_STRING, IDM_UNREGISTER_BROWSER, I18n::tr(StrKey::MenuUnregisterBrowser).data());
+        AppendMenuW(menu.get(), MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu.get(), MF_STRING, IDM_TOGGLE_LANG, I18n::tr(StrKey::MenuToggleLang).data());
+        AppendMenuW(menu.get(), MF_STRING, IDM_ABOUT, I18n::tr(StrKey::MenuAbout).data());
+        HWND btn = GetDlgItem(hwnd_, kIdcBtnTools);
+        RECT brc{};
+        GetWindowRect(btn, &brc);
+        TPMPARAMS tpm{};
+        tpm.cbSize = sizeof(tpm);
+        tpm.rcExclude = brc;
+        TrackPopupMenuEx(menu.get(), TPM_LEFTALIGN | TPM_TOPALIGN | TPM_VERTICAL, brc.left, brc.bottom,
+                         hwnd_, &tpm);
+    }
+
+    // Upstream ToolButton: 28px icon above a 12px label; hover #eaf4fd, pressed #d6e9fb,
+    // disabled at 35% opacity. The icon is a filled disc in the action colour with the
+    // existing SVG glyph rendered white on top (the upstream icon style).
     void draw_icon_button(const DRAWITEMSTRUCT& dis, const ButtonEntry& btn) {
         const RECT rc = dis.rcItem;
         const int w = rc.right - rc.left;
@@ -1781,69 +1981,53 @@ private:
         UniqueBitmap mem_bmp(CreateCompatibleBitmap(dis.hDC, w, h));
         if (!mem_dc || !mem_bmp) return;
         HGDIOBJ old_bmp = SelectObject(mem_dc.get(), mem_bmp.get());
+        HDC dc = mem_dc.get();
 
         const RECT local_rc{0, 0, w, h};
-        const COLORREF outer_bg = btn.spec.is_toolbar ? theme::kBgWindow : theme::kBgSurface;
-        {
-            UniqueBrush outer_br(CreateSolidBrush(outer_bg));
-            FillRect(mem_dc.get(), &local_rc, outer_br.get());
-        }
+        FillRect(dc, &local_rc, bg_surface_brush_.get());
 
         const bool disabled = (dis.itemState & ODS_DISABLED) != 0;
         const bool pressed = (dis.itemState & ODS_SELECTED) != 0;
         const bool hovered = (!disabled && dis.hwndItem == hovered_btn_);
-        const bool focused = (dis.itemState & ODS_FOCUS) != 0;
-
-        COLORREF fill = theme::kBgSurface;
-        COLORREF border = theme::kBorder;
-        if (disabled) {
-            fill = btn.spec.is_toolbar ? theme::kBgWindow : theme::kBgSurface;
-            border = theme::kBorder;
-        } else if (pressed) {
-            fill = theme::kBgPressed;
-            border = theme::kBorderFocus;
-        } else if (hovered) {
-            fill = theme::kBgHover;
-            border = theme::kBorderFocus;
-        } else if (focused) {
-            border = theme::kBorderFocus;
-        }
-
+        const bool focused = (dis.itemState & ODS_FOCUS) != 0 && (dis.itemState & ODS_NOFOCUSRECT) == 0;
         const int rad = scale_px(6, dpi_);
-        theme::draw_rounded_rect(mem_dc.get(), local_rc, rad, fill, border, 1);
+        if (!disabled && (hovered || pressed)) {
+            rounded::fill(dc, local_rc, rad, pressed ? theme::kBgPressed : theme::kBgHover);
+        }
+        if (focused) rounded::frame(dc, local_rc, rad, theme::kAccent, 2.0f);
 
-        const int pad_x = btn.spec.is_toolbar ? scale_px(9, dpi_) : scale_px(7, dpi_);
-        const int icon_sz = btn.spec.is_toolbar ? scale_px(16, dpi_) : scale_px(14, dpi_);
-        const RECT icon_rc{
-            pad_x,
-            (h - icon_sz) / 2,
-            pad_x + icon_sz,
-            (h - icon_sz) / 2 + icon_sz,
-        };
-        const std::optional<COLORREF> tint =
-            disabled ? std::optional<COLORREF>(theme::kTextDisabled) : std::nullopt;
-        const std::uint8_t alpha = disabled ? 150 : 255;
-        icons_.draw(mem_dc.get(), btn.spec.icon, icon_rc, tint, alpha);
+        const int icon_sz = scale_px(kToolIcon, dpi_);
+        const int label_h = scale_px(16, dpi_);
+        const int gap = scale_px(3, dpi_);
+        const int top = (h - (icon_sz + gap + label_h)) / 2;
+        const RECT icon_rc{(w - icon_sz) / 2, top, (w - icon_sz) / 2 + icon_sz, top + icon_sz};
+        const std::uint8_t alpha = disabled ? 89 : 255;  // 35% opacity
+        // Disc = 26/32 of the icon box, as in the upstream 32px SVGs (r=13).
+        const int disc = icon_sz * 26 / 32;
+        const RECT disc_rc{
+            icon_rc.left + (icon_sz - disc) / 2, icon_rc.top + (icon_sz - disc) / 2,
+            icon_rc.left + (icon_sz - disc) / 2 + disc, icon_rc.top + (icon_sz - disc) / 2 + disc};
+        rounded::fill_ellipse(dc, disc_rc, btn.spec.circle, alpha);
+        const int glyph = disc * 17 / 26;
+        const RECT glyph_rc{
+            disc_rc.left + (disc - glyph) / 2, disc_rc.top + (disc - glyph) / 2,
+            disc_rc.left + (disc - glyph) / 2 + glyph, disc_rc.top + (disc - glyph) / 2 + glyph};
+        icons_.draw(dc, btn.spec.icon, glyph_rc, RGB(0xFF, 0xFF, 0xFF), alpha);
 
         const std::wstring_view label = I18n::tr(btn.spec.label);
-        RECT text_rc{
-            icon_rc.right + scale_px(5, dpi_),
-            0,
-            w - scale_px(6, dpi_),
-            h,
-        };
-        HGDIOBJ old_font = font_ ? SelectObject(mem_dc.get(), font_.get()) : nullptr;
-        SetBkMode(mem_dc.get(), TRANSPARENT);
-        SetTextColor(mem_dc.get(), disabled ? theme::kTextDisabled : theme::kTextPrimary);
-        DrawTextW(
-            mem_dc.get(), label.data(), static_cast<int>(label.size()), &text_rc,
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-        if (old_font) SelectObject(mem_dc.get(), old_font);
+        RECT text_rc{scale_px(2, dpi_), icon_rc.bottom + gap, w - scale_px(2, dpi_), icon_rc.bottom + gap + label_h};
+        HGDIOBJ old_font = SelectObject(dc, font_small_.get());
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, disabled ? theme::kTextDisabled : RGB(0x2B, 0x2B, 0x2B));
+        DrawTextW(dc, label.data(), static_cast<int>(label.size()), &text_rc,
+                  DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+        SelectObject(dc, old_font);
 
-        BitBlt(dis.hDC, rc.left, rc.top, w, h, mem_dc.get(), 0, 0, SRCCOPY);
-        SelectObject(mem_dc.get(), old_bmp);
+        BitBlt(dis.hDC, rc.left, rc.top, w, h, dc, 0, 0, SRCCOPY);
+        SelectObject(dc, old_bmp);
     }
 
+    // Upstream SideItem: 32px rounded row, 9px colour dot, label, grey count on the right.
     void draw_sidebar_item(const DRAWITEMSTRUCT& dis) {
         if (dis.itemID == static_cast<UINT>(-1) || dis.itemID >= FILTER_COUNT) return;
         const RECT rc = dis.rcItem;
@@ -1855,83 +2039,113 @@ private:
         UniqueBitmap mem_bmp(CreateCompatibleBitmap(dis.hDC, w, h));
         if (!mem_dc || !mem_bmp) return;
         HGDIOBJ old_bmp = SelectObject(mem_dc.get(), mem_bmp.get());
+        HDC dc = mem_dc.get();
 
         const int idx = static_cast<int>(dis.itemID);
         const bool selected = (dis.itemState & ODS_SELECTED) != 0;
         const bool hovered = (idx == hovered_sidebar_idx_);
-
-        const COLORREF row_bg = selected ? theme::kBgSelected
-                                         : (hovered ? theme::kBgHover : theme::kBgSidebar);
+        const bool focused = (dis.itemState & ODS_FOCUS) != 0 && GetFocus() == sidebar_;
         const RECT local_rc{0, 0, w, h};
-        {
-            UniqueBrush bg_br(CreateSolidBrush(row_bg));
-            FillRect(mem_dc.get(), &local_rc, bg_br.get());
-        }
+        FillRect(dc, &local_rc, bg_sidebar_brush_.get());
+        SetBkMode(dc, TRANSPARENT);
+        auto sp = [this](int v) { return scale_px(v, dpi_); };
 
+        int top = 0;
+        if (idx == FILTER_VIDEO) {
+            top = sp(kSideHeaderH);
+            RECT cap{sp(4), 0, w, top - sp(4)};
+            HGDIOBJ of = SelectObject(dc, font_tiny_.get());
+            SetTextColor(dc, theme::kTextFaint);
+            const std::wstring_view cap_text = I18n::tr(StrKey::SidebarCategories);
+            DrawTextW(dc, cap_text.data(), static_cast<int>(cap_text.size()), &cap,
+                      DT_LEFT | DT_BOTTOM | DT_SINGLELINE | DT_NOPREFIX);
+            SelectObject(dc, of);
+        }
+        const RECT pill{0, top + sp(1), w, top + sp(1) + sp(32)};
         if (selected) {
-            const RECT bar_rc{0, scale_px(5, dpi_), scale_px(3, dpi_), h - scale_px(5, dpi_)};
-            theme::fill_rounded_rect(mem_dc.get(), bar_rc, scale_px(2, dpi_), theme::kAccent);
+            rounded::fill(dc, pill, sp(6), theme::kBgSelected);
+        } else if (hovered) {
+            rounded::fill(dc, pill, sp(6), theme::kBgSideHover);
         }
-
-        if (idx == FILTER_COMPLETED) {
-            UniquePen sep_pen(CreatePen(PS_SOLID, 1, theme::kBorder));
-            HGDIOBJ old_pen = SelectObject(mem_dc.get(), sep_pen.get());
-            MoveToEx(mem_dc.get(), scale_px(10, dpi_), h - 1, nullptr);
-            LineTo(mem_dc.get(), w - scale_px(10, dpi_), h - 1);
-            SelectObject(mem_dc.get(), old_pen);
-        }
+        if (focused) rounded::frame(dc, pill, sp(6), theme::kAccent, 2.0f);
 
         const auto& spec = kSidebarSpecs[static_cast<std::size_t>(idx)];
-        const int icon_sz = scale_px(17, dpi_);
-        const RECT icon_rc{
-            scale_px(12, dpi_),
-            (h - icon_sz) / 2,
-            scale_px(12, dpi_) + icon_sz,
-            (h - icon_sz) / 2 + icon_sz,
-        };
-        icons_.draw(mem_dc.get(), spec.icon, icon_rc);
+        const int dot = sp(9);
+        const int cy = (pill.top + pill.bottom) / 2;
+        const RECT dot_rc{sp(10), cy - dot / 2, sp(10) + dot, cy - dot / 2 + dot};
+        rounded::fill_ellipse(dc, dot_rc, spec.dot);
 
-        const std::wstring pill_text =
-            L"(" + std::to_wstring(filter_counts_[static_cast<std::size_t>(idx)]) + L")";
-        const int pill_text_w = measure_text_width(mem_dc.get(), font_small_.get(), pill_text);
-        const int pill_pad_x = scale_px(7, dpi_);
-        const int pill_w = pill_text_w + pill_pad_x * 2;
-        const int pill_h = scale_px(18, dpi_);
-        const RECT pill_rc{
-            w - scale_px(10, dpi_) - pill_w,
-            (h - pill_h) / 2,
-            w - scale_px(10, dpi_),
-            (h - pill_h) / 2 + pill_h,
-        };
-        const COLORREF pill_bg = selected ? theme::kBgSurface : theme::kBgTrack;
-        theme::fill_rounded_rect(mem_dc.get(), pill_rc, pill_h / 2, pill_bg);
+        const std::wstring count_text = std::to_wstring(filter_counts_[static_cast<std::size_t>(idx)]);
+        HGDIOBJ old_font = SelectObject(dc, font_small_.get());
+        SetTextColor(dc, RGB(0x88, 0x88, 0x88));
+        RECT count_rc{w / 2, pill.top, w - sp(10), pill.bottom};
+        DrawTextW(dc, count_text.c_str(), static_cast<int>(count_text.size()), &count_rc,
+                  DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        const int count_w = measure_text_width(dc, font_small_.get(), count_text);
 
-        HGDIOBJ old_font = SelectObject(mem_dc.get(), font_small_.get());
-        SetBkMode(mem_dc.get(), TRANSPARENT);
-        SetTextColor(mem_dc.get(), selected ? theme::kAccent : theme::kTextSecondary);
-        RECT pill_text_rc = pill_rc;
-        DrawTextW(
-            mem_dc.get(), pill_text.c_str(), static_cast<int>(pill_text.size()), &pill_text_rc,
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-
-        SelectObject(mem_dc.get(), selected ? font_bold_.get() : font_.get());
-        SetTextColor(mem_dc.get(), selected ? theme::kAccent : theme::kTextPrimary);
-        RECT label_rc{
-            icon_rc.right + scale_px(9, dpi_),
-            0,
-            pill_rc.left - scale_px(6, dpi_),
-            h,
-        };
+        SelectObject(dc, selected ? font_bold_.get() : font_.get());
+        SetTextColor(dc, selected ? theme::kAccentStrong : RGB(0x33, 0x33, 0x33));
+        RECT label_rc{dot_rc.right + sp(8), pill.top, w - sp(10) - count_w - sp(6), pill.bottom};
         const std::wstring_view label = I18n::tr(spec.key);
-        DrawTextW(
-            mem_dc.get(), label.data(), static_cast<int>(label.size()), &label_rc,
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-        SelectObject(mem_dc.get(), old_font);
+        DrawTextW(dc, label.data(), static_cast<int>(label.size()), &label_rc,
+                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        SelectObject(dc, old_font);
 
-        BitBlt(dis.hDC, rc.left, rc.top, w, h, mem_dc.get(), 0, 0, SRCCOPY);
-        SelectObject(mem_dc.get(), old_bmp);
+        BitBlt(dis.hDC, rc.left, rc.top, w, h, dc, 0, 0, SRCCOPY);
+        SelectObject(dc, old_bmp);
     }
 
+    // Row background (alternating, hover, selected) drawn once per item; rounded highlight.
+    void draw_listview_row_bg(NMLVCUSTOMDRAW* lvcd) {
+        const int row = static_cast<int>(lvcd->nmcd.dwItemSpec);
+        RECT rc{};
+        if (!ListView_GetItemRect(list_view_, row, &rc, LVIR_BOUNDS)) return;
+        RECT client{};
+        GetClientRect(list_view_, &client);
+        rc.left = client.left;
+        rc.right = std::max(rc.right, client.right);
+        HDC hdc = lvcd->nmcd.hdc;
+        const bool selected =
+            (ListView_GetItemState(list_view_, row, LVIS_SELECTED) & LVIS_SELECTED) != 0;
+        const bool hovered = (!selected && row == hovered_list_row_);
+        {
+            UniqueBrush br(CreateSolidBrush((row % 2 == 1) ? theme::kBgRowAlt : theme::kBgSurface));
+            FillRect(hdc, &rc, br.get());
+        }
+        if (selected || hovered) {
+            RECT hi = rc;
+            InflateRect(&hi, -scale_px(4, dpi_), -scale_px(2, dpi_));
+            rounded::fill(hdc, hi, scale_px(6, dpi_), selected ? theme::kBgSelected : theme::kBgRowHover);
+        }
+    }
+
+    void draw_list_empty_state(HDC hdc) {
+        RECT rc{};
+        GetClientRect(list_view_, &rc);
+        if (HWND hdr = ListView_GetHeader(list_view_)) {
+            RECT hr{};
+            GetWindowRect(hdr, &hr);
+            rc.top += hr.bottom - hr.top;
+        }
+        const bool first = all_snaps_.empty();
+        const std::wstring_view title = I18n::tr(first ? StrKey::EmptyTitleFirst : StrKey::EmptyTitleFiltered);
+        const std::wstring_view body = I18n::tr(first ? StrKey::EmptyBodyFirst : StrKey::EmptyBodyFiltered);
+        const int mid = (rc.top + rc.bottom) / 2;
+        SetBkMode(hdc, TRANSPARENT);
+        HGDIOBJ old = SelectObject(hdc, font_speed_.get());
+        SetTextColor(hdc, theme::kTextPrimary);
+        RECT t{rc.left + scale_px(24, dpi_), mid - scale_px(30, dpi_), rc.right - scale_px(24, dpi_), mid};
+        DrawTextW(hdc, title.data(), static_cast<int>(title.size()), &t,
+                  DT_CENTER | DT_BOTTOM | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+        SelectObject(hdc, font_.get());
+        SetTextColor(hdc, theme::kTextSecondary);
+        RECT b{t.left, mid + scale_px(8, dpi_), t.right, mid + scale_px(60, dpi_)};
+        DrawTextW(hdc, body.data(), static_cast<int>(body.size()), &b,
+                  DT_CENTER | DT_TOP | DT_WORDBREAK | DT_NOPREFIX);
+        SelectObject(hdc, old);
+    }
+
+    // Cell content only; the row background is painted at CDDS_ITEMPREPAINT.
     LRESULT draw_listview_subitem(NMLVCUSTOMDRAW* lvcd) {
         const int row = static_cast<int>(lvcd->nmcd.dwItemSpec);
         if (row < 0 || static_cast<std::size_t>(row) >= visible_.size()) {
@@ -1950,193 +2164,67 @@ private:
 
         HDC hdc = lvcd->nmcd.hdc;
         const int saved = SaveDC(hdc);
-
-        const bool selected =
-            (ListView_GetItemState(list_view_, row, LVIS_SELECTED) & LVIS_SELECTED) != 0;
-        const bool hovered = (!selected && row == hovered_list_row_);
-        const COLORREF row_bg = selected
-                                    ? theme::kBgSelected
-                                    : (hovered ? theme::kBgHover
-                                               : ((row % 2 == 1) ? RGB(0xFA, 0xFB, 0xFD)
-                                                                 : theme::kBgSurface));
-        {
-            UniqueBrush bg_br(CreateSolidBrush(row_bg));
-            FillRect(hdc, &rc, bg_br.get());
-        }
-        {
-            UniquePen line_pen(CreatePen(PS_SOLID, 1, RGB(0xEE, 0xF2, 0xF6)));
-            HGDIOBJ old_pen = SelectObject(hdc, line_pen.get());
-            MoveToEx(hdc, rc.left, rc.bottom - 1, nullptr);
-            LineTo(hdc, rc.right, rc.bottom - 1);
-            SelectObject(hdc, old_pen);
-        }
-
+        IntersectClipRect(hdc, rc.left, rc.top, rc.right, rc.bottom);
         SetBkMode(hdc, TRANSPARENT);
         const int row_h = rc.bottom - rc.top;
-        const int cell_pad = scale_px(8, dpi_);
+        const int pad = scale_px(kCellPad, dpi_);
+        RECT trc{rc.left + pad, rc.top, rc.right - pad / 2, rc.bottom};
+        auto draw_text = [&](const std::wstring& text, COLORREF color, HFONT font, UINT align) {
+            SelectObject(hdc, font);
+            SetTextColor(hdc, color);
+            DrawTextW(hdc, text.c_str(), static_cast<int>(text.size()), &trc,
+                      align | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        };
 
         switch (lvcd->iSubItem) {
             case COL_NAME: {
-                const int icon_sz = scale_px(17, dpi_);
-                const RECT icon_rc{
-                    rc.left + cell_pad,
-                    rc.top + (row_h - icon_sz) / 2,
-                    rc.left + cell_pad + icon_sz,
-                    rc.top + (row_h - icon_sz) / 2 + icon_sz,
-                };
-                icons_.draw(hdc, theme::category_icon(s.category), icon_rc);
-
-                RECT trc{icon_rc.right + scale_px(7, dpi_), rc.top, rc.right - cell_pad, rc.bottom};
-                SelectObject(hdc, font_.get());
-                SetTextColor(hdc, theme::kTextPrimary);
-                const std::wstring wname = utf8_to_wide(s.name);
-                DrawTextW(
-                    hdc, wname.c_str(), static_cast<int>(wname.size()), &trc,
-                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                const int bar_w = scale_px(6, dpi_);
+                const int bar_h = scale_px(22, dpi_);
+                const RECT bar{rc.left + pad, rc.top + (row_h - bar_h) / 2,
+                               rc.left + pad + bar_w, rc.top + (row_h - bar_h) / 2 + bar_h};
+                rounded::fill(hdc, bar, scale_px(3, dpi_), theme::category_color(s.category));
+                trc.left = bar.right + scale_px(8, dpi_);
+                draw_text(utf8_to_wide(s.name), RGB(0x1D, 0x1D, 0x1D), font_.get(), DT_LEFT);
                 break;
             }
-            case COL_SIZE: {
-                RECT trc{rc.left + cell_pad, rc.top, rc.right - cell_pad, rc.bottom};
-                SelectObject(hdc, font_.get());
-                SetTextColor(hdc, theme::kTextSecondary);
-                const std::wstring text =
-                    s.total ? utf8_to_wide(dlcore::human_size(*s.total)) : L"—";
-                DrawTextW(
-                    hdc, text.c_str(), static_cast<int>(text.size()), &trc,
-                    DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            case COL_SIZE:
+                draw_text(s.total ? utf8_to_wide(dlcore::human_size(*s.total)) : L"—",
+                          theme::kTextCell, font_.get(), DT_LEFT);
                 break;
-            }
             case COL_PROGRESS: {
-                const int px = scale_px(10, dpi_);
-                const int py = scale_px(6, dpi_);
-                RECT bar{rc.left + px, rc.top + py, rc.right - px, rc.bottom - py};
-                if (bar.right > bar.left + 8 && bar.bottom > bar.top + 4) {
-                    const float pct = progress_fraction(s);
-                    const int rad = std::clamp(
-                        scale_px(4, dpi_), 2, static_cast<int>(bar.bottom - bar.top) / 2);
-                    theme::fill_rounded_rect(hdc, bar, rad, theme::kBgTrack);
-
-                    const int bar_w = bar.right - bar.left;
-                    const int fill_w = static_cast<int>(std::lround(static_cast<double>(bar_w) * pct));
-                    if (fill_w > 0) {
-                        const int clip_saved = SaveDC(hdc);
-                        UniqueRegion rgn(CreateRoundRectRgn(
-                            bar.left, bar.top, bar.right + 1, bar.bottom + 1, rad * 2, rad * 2));
-                        ExtSelectClipRgn(hdc, rgn.get(), RGN_AND);
-                        RECT fill_rc{bar.left, bar.top, bar.left + fill_w, bar.bottom};
-                        UniqueBrush fill_br(CreateSolidBrush(theme::status_color(s.status)));
-                        FillRect(hdc, &fill_rc, fill_br.get());
-                        RestoreDC(hdc, clip_saved);
-                    }
-
-                    {
-                        UniquePen border_pen(CreatePen(PS_SOLID, 1, theme::kBorder));
-                        HGDIOBJ old_pen = SelectObject(hdc, border_pen.get());
-                        HGDIOBJ old_br = SelectObject(hdc, GetStockObject(NULL_BRUSH));
-                        RoundRect(hdc, bar.left, bar.top, bar.right, bar.bottom, rad * 2, rad * 2);
-                        SelectObject(hdc, old_br);
-                        SelectObject(hdc, old_pen);
-                    }
-
-                    const std::wstring pct_text = format_progress_label(s);
-                    SelectObject(hdc, font_small_.get());
-
-                    if (fill_w > 0) {
-                        const int t1 = SaveDC(hdc);
-                        IntersectClipRect(hdc, bar.left, bar.top, bar.left + fill_w, bar.bottom);
-                        SetTextColor(hdc, RGB(0xFF, 0xFF, 0xFF));
-                        DrawTextW(
-                            hdc, pct_text.c_str(), static_cast<int>(pct_text.size()), &bar,
-                            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-                        RestoreDC(hdc, t1);
-                    }
-                    if (fill_w < bar_w) {
-                        const int t2 = SaveDC(hdc);
-                        IntersectClipRect(hdc, bar.left + fill_w, bar.top, bar.right, bar.bottom);
-                        SetTextColor(hdc, theme::kTextPrimary);
-                        DrawTextW(
-                            hdc, pct_text.c_str(), static_cast<int>(pct_text.size()), &bar,
-                            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-                        RestoreDC(hdc, t2);
-                    }
+                const int text_w = scale_px(44, dpi_);
+                const int bar_h = scale_px(14, dpi_);
+                const RECT bar{rc.left + pad, rc.top + (row_h - bar_h) / 2,
+                               rc.right - pad / 2 - text_w - scale_px(6, dpi_),
+                               rc.top + (row_h - bar_h) / 2 + bar_h};
+                rounded::progress(hdc, bar, progress_fraction(s), theme::kBgTrack,
+                                  theme::progress_color(s.status));
+                trc.left = bar.right;
+                draw_text(format_progress_label(s), theme::kTextCell, font_small_.get(), DT_RIGHT);
+                break;
+            }
+            case COL_SPEED:
+                if (s.speed > 1.0) {
+                    draw_text(utf8_to_wide(dlcore::human_size(static_cast<std::uint64_t>(s.speed)) + "/s"),
+                              theme::kAccent, font_.get(), DT_LEFT);
+                } else {
+                    draw_text(L"—", theme::kTextFaint, font_.get(), DT_LEFT);
                 }
                 break;
-            }
-            case COL_SPEED: {
-                RECT trc{rc.left + cell_pad, rc.top, rc.right - cell_pad, rc.bottom};
-                SelectObject(hdc, font_.get());
-                SetTextColor(hdc, s.speed > 1.0 ? theme::kAccent : theme::kTextSecondary);
-                const std::wstring text =
-                    s.speed > 1.0
-                        ? utf8_to_wide(dlcore::human_size(static_cast<std::uint64_t>(s.speed)) + "/s")
-                        : L"—";
-                DrawTextW(
-                    hdc, text.c_str(), static_cast<int>(text.size()), &trc,
-                    DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            case COL_ETA:
+                draw_text(s.eta ? utf8_to_wide(dlcore::human_eta(*s.eta)) : L"—",
+                          theme::kTextCell, font_.get(), DT_LEFT);
                 break;
-            }
-            case COL_ETA: {
-                RECT trc{rc.left + cell_pad, rc.top, rc.right - cell_pad, rc.bottom};
-                SelectObject(hdc, font_.get());
-                SetTextColor(hdc, theme::kTextSecondary);
-                const std::wstring text =
-                    s.eta ? utf8_to_wide(dlcore::human_eta(*s.eta)) : L"—";
-                DrawTextW(
-                    hdc, text.c_str(), static_cast<int>(text.size()), &trc,
-                    DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            case COL_STATUS:
+                draw_text(status_label(s.status), theme::status_text_color(s.status), font_.get(), DT_LEFT);
                 break;
-            }
-            case COL_STATUS: {
-                const int icon_sz = scale_px(15, dpi_);
-                const RECT icon_rc{
-                    rc.left + cell_pad,
-                    rc.top + (row_h - icon_sz) / 2,
-                    rc.left + cell_pad + icon_sz,
-                    rc.top + (row_h - icon_sz) / 2 + icon_sz,
-                };
-                icons_.draw(hdc, theme::status_icon(s.status), icon_rc);
-
-                RECT trc{icon_rc.right + scale_px(6, dpi_), rc.top, rc.right - cell_pad, rc.bottom};
-                SelectObject(hdc, font_.get());
-                SetTextColor(hdc, theme::status_color(s.status));
-                const std::wstring text = status_label(s.status);
-                DrawTextW(
-                    hdc, text.c_str(), static_cast<int>(text.size()), &trc,
-                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-                break;
-            }
             case COL_INTEGRITY: {
-                int text_left = rc.left + cell_pad;
-                COLORREF color = theme::kTextSecondary;
+                COLORREF color = theme::kTextMuted;
                 if (s.verification) {
-                    color = theme::verify_color(s.verification->state);
-                    std::optional<IconId> vicon;
-                    if (s.verification->state == dlcore::VerifyState::Verified) {
-                        vicon = IconId::ShieldCheck;
-                    } else if (s.verification->state == dlcore::VerifyState::Failed) {
-                        vicon = IconId::ShieldFail;
-                    } else if (s.verification->state == dlcore::VerifyState::Verifying) {
-                        vicon = IconId::StatusVerifying;
-                    }
-                    if (vicon) {
-                        const int icon_sz = scale_px(15, dpi_);
-                        const RECT icon_rc{
-                            rc.left + cell_pad,
-                            rc.top + (row_h - icon_sz) / 2,
-                            rc.left + cell_pad + icon_sz,
-                            rc.top + (row_h - icon_sz) / 2 + icon_sz,
-                        };
-                        icons_.draw(hdc, *vicon, icon_rc);
-                        text_left = icon_rc.right + scale_px(6, dpi_);
-                    }
+                    if (s.verification->state == dlcore::VerifyState::Verified) color = theme::kSuccess;
+                    if (s.verification->state == dlcore::VerifyState::Failed) color = theme::kDanger;
                 }
-                RECT trc{text_left, rc.top, rc.right - cell_pad, rc.bottom};
-                SelectObject(hdc, font_.get());
-                SetTextColor(hdc, color);
-                const std::wstring text = verify_label(s.verification);
-                DrawTextW(
-                    hdc, text.c_str(), static_cast<int>(text.size()), &trc,
-                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                draw_text(verify_label(s.verification), color, font_small_.get(), DT_LEFT);
                 break;
             }
         }
@@ -2177,8 +2265,14 @@ private:
             auto* lvcd = reinterpret_cast<NMLVCUSTOMDRAW*>(hdr);
             switch (lvcd->nmcd.dwDrawStage) {
                 case CDDS_PREPAINT:
-                    return CDRF_NOTIFYITEMDRAW;
+                    return CDRF_NOTIFYITEMDRAW | CDRF_NOTIFYPOSTPAINT;
+                case CDDS_POSTPAINT:
+                    if (visible_.empty()) draw_list_empty_state(lvcd->nmcd.hdc);
+                    return CDRF_DODEFAULT;
                 case CDDS_ITEMPREPAINT:
+                    draw_listview_row_bg(lvcd);
+                    // We paint selection/focus ourselves; stop the theme drawing its own.
+                    lvcd->nmcd.uItemState &= ~static_cast<UINT>(CDIS_SELECTED | CDIS_FOCUS | CDIS_HOT);
                     return CDRF_NOTIFYSUBITEMDRAW;
                 case CDDS_ITEMPREPAINT | CDDS_SUBITEM:
                     return draw_listview_subitem(lvcd);
@@ -2301,20 +2395,39 @@ private:
         TrackPopupMenu(menu.get(), TPM_BOTTOMALIGN | TPM_LEFTALIGN, pt.x, pt.y, 0, hwnd_, nullptr);
     }
 
-    void paint_window(HDC hdc, const RECT& paint_rc) {
-        if (bg_window_brush_) {
-            FillRect(hdc, &paint_rc, bg_window_brush_.get());
+    void paint_window(HDC hdc, const RECT& client) {
+        FillRect(hdc, &client, bg_window_brush_.get());
+        auto sp = [this](int v) { return scale_px(v, dpi_); };
+
+        // Toolbar: white strip, 1px separators between groups, 1px bottom border.
+        FillRect(hdc, &toolbar_rc_, bg_surface_brush_.get());
+        {
+            UniqueBrush sep(CreateSolidBrush(theme::kSeparator));
+            RECT bottom{toolbar_rc_.left, toolbar_rc_.bottom - 1, toolbar_rc_.right, toolbar_rc_.bottom};
+            FillRect(hdc, &bottom, sep.get());
+            for (const int x : toolbar_seps_) {
+                RECT line{x, sp(4), x + std::max(1, sp(1)), toolbar_rc_.bottom - sp(4)};
+                FillRect(hdc, &line, sep.get());
+            }
         }
-        if (search_box_rc_.right > search_box_rc_.left && search_box_rc_.bottom > search_box_rc_.top) {
-            theme::draw_rounded_rect(
-                hdc, search_box_rc_, scale_px(6, dpi_), theme::kBgSurface,
-                search_focused_ ? theme::kBorderFocus : theme::kBorder, 1);
-            icons_.draw(hdc, IconId::Search, search_icon_rc_, theme::kTextSecondary);
+
+        rounded::fill_frame(hdc, sidebar_card_rc_, sp(theme::kRadiusCard), theme::kBgSidebar, theme::kSeparator);
+
+        rounded::fill_frame(
+            hdc, search_box_rc_, sp(theme::kRadiusField), theme::kBgSurface,
+            search_focused_ ? theme::kBorderFocus : theme::kBorder, search_focused_ ? 1.5f : 1.0f);
+        icons_.draw(hdc, IconId::Search, search_icon_rc_, theme::kTextFaint);
+
+        if (detail_visible_) {
+            rounded::fill_frame(hdc, detail_card_rc_, sp(theme::kRadiusCard), theme::kBgDetails,
+                                theme::kSeparator);
         }
-        if (detail_card_rc_.right > detail_card_rc_.left &&
-            detail_card_rc_.bottom > detail_card_rc_.top) {
-            theme::draw_rounded_rect(
-                hdc, detail_card_rc_, scale_px(8, dpi_), theme::kBgSurface, theme::kBorder, 1);
+
+        FillRect(hdc, &status_rc_, bg_status_brush_.get());
+        {
+            UniqueBrush sep(CreateSolidBrush(theme::kSeparator));
+            RECT top{status_rc_.left, status_rc_.top, status_rc_.right, status_rc_.top + 1};
+            FillRect(hdc, &top, sep.get());
         }
     }
 
@@ -2377,6 +2490,13 @@ private:
             return DefSubclassProc(hwnd, msg, wp, lp);
         }
         if (self) {
+            if (msg == WM_ERASEBKGND) {
+                // Plain white below the rows (the themed default draws column lines there).
+                RECT rc{};
+                GetClientRect(hwnd, &rc);
+                FillRect(reinterpret_cast<HDC>(wp), &rc, self->bg_surface_brush_.get());
+                return 1;
+            }
             if (msg == WM_MOUSEMOVE) {
                 LVHITTESTINFO ht{};
                 ht.pt.x = static_cast<int>(static_cast<short>(LOWORD(lp)));
@@ -2404,7 +2524,8 @@ private:
         if (msg == WM_NCCREATE) {
             auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
-            return TRUE;
+            // DefWindowProc stores the window text; returning TRUE here left the title empty.
+            return DefWindowProcW(hwnd, msg, wp, lp);
         }
         auto* self = reinterpret_cast<MainWindow*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
         if (!self) return DefWindowProcW(hwnd, msg, wp, lp);
@@ -2421,15 +2542,30 @@ private:
             case WM_PAINT: {
                 PAINTSTRUCT ps{};
                 HDC dc = BeginPaint(hwnd, &ps);
-                self->paint_window(dc, ps.rcPaint);
+                RECT client{};
+                GetClientRect(hwnd, &client);
+                const int cw = client.right - client.left;
+                const int ch = client.bottom - client.top;
+                UniqueDc mem(CreateCompatibleDC(dc));
+                UniqueBitmap bmp(CreateCompatibleBitmap(dc, std::max(1, cw), std::max(1, ch)));
+                if (mem && bmp) {
+                    HGDIOBJ old = SelectObject(mem.get(), bmp.get());
+                    self->paint_window(mem.get(), client);
+                    BitBlt(dc, ps.rcPaint.left, ps.rcPaint.top, ps.rcPaint.right - ps.rcPaint.left,
+                           ps.rcPaint.bottom - ps.rcPaint.top, mem.get(), ps.rcPaint.left,
+                           ps.rcPaint.top, SRCCOPY);
+                    SelectObject(mem.get(), old);
+                } else {
+                    self->paint_window(dc, client);
+                }
                 EndPaint(hwnd, &ps);
                 return 0;
             }
 
             case WM_GETMINMAXINFO: {
                 auto* mmi = reinterpret_cast<MINMAXINFO*>(lp);
-                mmi->ptMinTrackSize.x = scale_px(980, self->dpi_);
-                mmi->ptMinTrackSize.y = scale_px(580, self->dpi_);
+                mmi->ptMinTrackSize.x = scale_px(900, self->dpi_);
+                mmi->ptMinTrackSize.y = scale_px(560, self->dpi_);
                 return 0;
             }
 
@@ -2444,7 +2580,7 @@ private:
             case WM_MEASUREITEM: {
                 auto* mis = reinterpret_cast<MEASUREITEMSTRUCT*>(lp);
                 if (mis && mis->CtlID == IDC_SIDEBAR_LIST) {
-                    mis->itemHeight = static_cast<UINT>(scale_px(32, self->dpi_));
+                    mis->itemHeight = static_cast<UINT>(self->sidebar_item_height(static_cast<int>(mis->itemID)));
                     return TRUE;
                 }
                 break;
@@ -2469,22 +2605,32 @@ private:
             case WM_CTLCOLORSTATIC: {
                 HDC hdc = reinterpret_cast<HDC>(wp);
                 HWND ctl = reinterpret_cast<HWND>(lp);
-                if (ctl == self->detail_name_ || ctl == self->detail_url_ || ctl == self->detail_meta_) {
-                    SetBkMode(hdc, OPAQUE);
+                SetBkMode(hdc, OPAQUE);
+                if (ctl == self->speed_label_) {
                     SetBkColor(hdc, theme::kBgSurface);
-                    if (ctl == self->detail_name_) {
-                        SetTextColor(hdc, theme::kTextPrimary);
-                    } else if (ctl == self->detail_meta_ && self->detail_has_error_) {
-                        SetTextColor(hdc, theme::kDanger);
-                    } else {
-                        SetTextColor(hdc, theme::kTextSecondary);
-                    }
+                    SetTextColor(hdc, theme::kAccent);
                     return reinterpret_cast<LRESULT>(self->bg_surface_brush_.get());
                 }
-                SetBkMode(hdc, OPAQUE);
-                SetBkColor(hdc, theme::kBgWindow);
-                SetTextColor(hdc, theme::kTextPrimary);
-                return reinterpret_cast<LRESULT>(self->bg_window_brush_.get());
+                if (ctl == self->status_text_ || ctl == self->status_hint_) {
+                    SetBkColor(hdc, theme::kBgStatusBar);
+                    SetTextColor(hdc, ctl == self->status_text_ ? theme::kTextCell : theme::kTextSecondary);
+                    return reinterpret_cast<LRESULT>(self->bg_status_brush_.get());
+                }
+                SetBkColor(hdc, theme::kBgDetails);
+                COLORREF color = theme::kTextBody;
+                if (ctl == self->detail_name_) {
+                    color = theme::kTextPrimary;
+                } else if (ctl == self->detail_url_) {
+                    color = theme::kTextUrl;
+                } else if (ctl == self->detail_error_) {
+                    color = theme::kDanger;
+                } else if (ctl == self->detail_verify_) {
+                    color = self->detail_verify_color_;
+                } else if (ctl == self->detail_seg_label_) {
+                    color = theme::kTextFaint;
+                }
+                SetTextColor(hdc, color);
+                return reinterpret_cast<LRESULT>(self->bg_details_brush_.get());
             }
 
             case WM_CTLCOLOREDIT: {
@@ -2648,17 +2794,32 @@ private:
     HWND detail_name_{nullptr};
     HWND detail_url_{nullptr};
     HWND detail_meta_{nullptr};
+    HWND detail_path_{nullptr};
+    HWND detail_size_{nullptr};
+    HWND detail_error_{nullptr};
+    HWND detail_verify_{nullptr};
+    HWND detail_seg_label_{nullptr};
     HWND seg_bar_hwnd_{nullptr};
-    HWND status_bar_{nullptr};
+    HWND speed_label_{nullptr};
+    HWND status_text_{nullptr};
+    HWND status_hint_{nullptr};
     HWND hovered_btn_{nullptr};
 
     std::vector<ButtonEntry> buttons_;
+    std::vector<TextButtonEntry> detail_buttons_;
+    std::vector<TextButtonEntry> status_buttons_;
+    std::vector<int> toolbar_seps_;
     SegmentBarControl seg_bar_;
 
     UniqueMenu menu_bar_;
     UniqueFont font_;
     UniqueFont font_bold_;
     UniqueFont font_small_;
+    UniqueFont font_tiny_;
+    UniqueFont font_title_;
+    UniqueFont font_speed_;
+    UniqueBrush bg_details_brush_;
+    UniqueBrush bg_status_brush_;
     UniqueBrush bg_window_brush_;
     UniqueBrush bg_surface_brush_;
     UniqueBrush bg_sidebar_brush_;
@@ -2669,6 +2830,12 @@ private:
     RECT search_box_rc_{};
     RECT search_icon_rc_{};
     RECT detail_card_rc_{};
+    RECT toolbar_rc_{};
+    RECT status_rc_{};
+    RECT sidebar_card_rc_{};
+    COLORREF detail_verify_color_{theme::kTextBody};
+    bool detail_visible_{false};
+    bool detail_has_verify_{false};
 
     UINT dpi_{96};
     bool tray_added_{false};
