@@ -7,6 +7,7 @@
 #include "dlcore/util.hpp"
 #include "i18n.hpp"
 #include "resource_ids.hpp"
+#include "rounded.hpp"
 #include "theme.hpp"
 #include "win32_raii.hpp"
 
@@ -290,10 +291,11 @@ struct SettingsDialogState {
 
         RECT page_rc{m, m, cw - m, m + tab_h};
         TabCtrl_AdjustRect(tab, FALSE, &page_rc);
-        page_rc.left += scale_px(2, dpi);
-        page_rc.top += scale_px(2, dpi);
-        page_rc.right -= scale_px(2, dpi);
-        page_rc.bottom -= scale_px(2, dpi);
+        // Keep pages inside the rounded card the tab control paints under its strip.
+        page_rc.left += scale_px(4, dpi);
+        page_rc.top += scale_px(10, dpi);
+        page_rc.right -= scale_px(4, dpi);
+        page_rc.bottom -= scale_px(4, dpi);
 
         const int pw = std::max(100, static_cast<int>(page_rc.right - page_rc.left));
         const int ph = std::max(100, static_cast<int>(page_rc.bottom - page_rc.top));
@@ -337,10 +339,10 @@ struct SettingsDialogState {
         y0 += scale_px(36, dpi);
 
         const int third_w = (inner_w - gap * 2) / 3;
-        MoveWindow(lbl_concurrent, pm, y0, third_w, scale_px(34, dpi), TRUE);
-        MoveWindow(lbl_conns, pm + third_w + gap, y0, third_w, scale_px(34, dpi), TRUE);
-        MoveWindow(lbl_retries, pm + (third_w + gap) * 2, y0, third_w, scale_px(34, dpi), TRUE);
-        y0 += scale_px(36, dpi);
+        MoveWindow(lbl_concurrent, pm, y0, third_w, scale_px(20, dpi), TRUE);
+        MoveWindow(lbl_conns, pm + third_w + gap, y0, third_w, scale_px(20, dpi), TRUE);
+        MoveWindow(lbl_retries, pm + (third_w + gap) * 2, y0, third_w, scale_px(20, dpi), TRUE);
+        y0 += scale_px(24, dpi);
         MoveWindow(edit_concurrent, pm, y0, third_w, scale_px(26, dpi), TRUE);
         MoveWindow(edit_conns, pm + third_w + gap, y0, third_w, scale_px(26, dpi), TRUE);
         MoveWindow(edit_retries, pm + (third_w + gap) * 2, y0, third_w, scale_px(26, dpi), TRUE);
@@ -795,6 +797,8 @@ struct SettingsDialogState {
             reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDCANCEL)), hinst, nullptr);
 
         apply_fonts();
+        rounded::style_children(hwnd, theme::kBgWindow);
+        for (HWND p : pages) rounded::style_children(p, theme::kBgSurface);
         layout();
         refresh_browser_status();
         refresh_modules();
@@ -1162,6 +1166,8 @@ struct SettingsDialogState {
                     suggested->right - suggested->left, suggested->bottom - suggested->top,
                     SWP_NOZORDER | SWP_NOACTIVATE);
                 self->apply_fonts();
+                rounded::style_children(self->hwnd, theme::kBgWindow);
+                for (HWND p : self->pages) rounded::style_children(p, theme::kBgSurface);
                 self->layout();
                 InvalidateRect(hwnd, nullptr, TRUE);
                 return 0;

@@ -3,32 +3,60 @@
 #include "dlcore/category.hpp"
 #include "dlcore/task.hpp"
 #include "resource_ids.hpp"
+#include "rounded.hpp"
 #include "win32_raii.hpp"
 
 #include <dwmapi.h>
 
 namespace dl::ui::theme {
 
-inline constexpr COLORREF kBgWindow = RGB(0xF5, 0xF7, 0xFA);
+// Palette mirrors the upstream Slint UI (gui/ui/widgets.slint + app.slint).
+inline constexpr COLORREF kBgWindow = RGB(0xF6, 0xF8, 0xFB);
 inline constexpr COLORREF kBgSurface = RGB(0xFF, 0xFF, 0xFF);
 inline constexpr COLORREF kBgSidebar = RGB(0xF0, 0xF3, 0xF7);
-inline constexpr COLORREF kBgSelected = RGB(0xE3, 0xF0, 0xFC);
-inline constexpr COLORREF kBgHover = RGB(0xEA, 0xEF, 0xF5);
-inline constexpr COLORREF kBgPressed = RGB(0xDA, 0xE5, 0xF2);
-inline constexpr COLORREF kBgTrack = RGB(0xE2, 0xE8, 0xF0);
-inline constexpr COLORREF kBorder = RGB(0xDC, 0xE2, 0xEA);
+inline constexpr COLORREF kBgSelected = RGB(0xDC, 0xEB, 0xFB);
+inline constexpr COLORREF kBgHover = RGB(0xEA, 0xF4, 0xFD);
+inline constexpr COLORREF kBgPressed = RGB(0xD6, 0xE9, 0xFB);
+inline constexpr COLORREF kBgTrack = RGB(0xE6, 0xE9, 0xEE);
+inline constexpr COLORREF kBgRowAlt = RGB(0xFB, 0xFC, 0xFE);
+inline constexpr COLORREF kBgRowHover = RGB(0xF3, 0xF8, 0xFD);
+inline constexpr COLORREF kBgSideHover = RGB(0xED, 0xF3, 0xFA);
+inline constexpr COLORREF kBgDetails = RGB(0xFB, 0xFC, 0xFD);
+inline constexpr COLORREF kBgStatusBar = RGB(0xEE, 0xF1, 0xF5);
+inline constexpr COLORREF kBgDisabledField = RGB(0xF3, 0xF5, 0xF8);
+inline constexpr COLORREF kBorder = RGB(0xDC, 0xE3, 0xEB);
+inline constexpr COLORREF kBorderHover = RGB(0xB9, 0xC7, 0xD6);
+inline constexpr COLORREF kSeparator = RGB(0xE3, 0xE6, 0xEA);
 inline constexpr COLORREF kBorderFocus = RGB(0x15, 0x65, 0xC0);
 
-inline constexpr COLORREF kTextPrimary = RGB(0x1A, 0x20, 0x2C);
-inline constexpr COLORREF kTextSecondary = RGB(0x5A, 0x65, 0x77);
-inline constexpr COLORREF kTextDisabled = RGB(0x9C, 0xA6, 0xB5);
+inline constexpr COLORREF kTextPrimary = RGB(0x20, 0x2D, 0x3B);
+inline constexpr COLORREF kTextSecondary = RGB(0x55, 0x65, 0x75);
+inline constexpr COLORREF kTextMuted = RGB(0x6B, 0x77, 0x85);
+inline constexpr COLORREF kTextFaint = RGB(0x8A, 0x96, 0xA3);
+inline constexpr COLORREF kTextBody = RGB(0x44, 0x44, 0x44);
+inline constexpr COLORREF kTextCell = RGB(0x55, 0x55, 0x55);
+inline constexpr COLORREF kTextUrl = RGB(0x60, 0x70, 0x80);
+inline constexpr COLORREF kTextDisabled = RGB(0x9A, 0x9A, 0x9A);
 
 inline constexpr COLORREF kAccent = RGB(0x15, 0x65, 0xC0);
+inline constexpr COLORREF kAccentStrong = RGB(0x0B, 0x5C, 0xAD);
 inline constexpr COLORREF kAccentCyan = RGB(0x0E, 0xA5, 0xE9);
 inline constexpr COLORREF kAccentHover = RGB(0x19, 0x76, 0xD2);
-inline constexpr COLORREF kSuccess = RGB(0x1E, 0x8E, 0x3E);
+inline constexpr COLORREF kAccentPressed = RGB(0x0D, 0x4E, 0x9A);
+inline constexpr COLORREF kSuccess = RGB(0x2E, 0x7D, 0x32);
 inline constexpr COLORREF kWarning = RGB(0xE6, 0x7E, 0x22);
 inline constexpr COLORREF kDanger = RGB(0xD3, 0x2F, 0x2F);
+
+// Progress bar fills (upstream widgets.slint Bar) and the segment map.
+inline constexpr COLORREF kBarDone = RGB(0x2E, 0xAA, 0x5C);
+inline constexpr COLORREF kBarError = RGB(0xE5, 0x48, 0x4D);
+inline constexpr COLORREF kBarPaused = RGB(0xF0, 0xA8, 0x30);
+inline constexpr COLORREF kBarActive = RGB(0x1E, 0x88, 0xE5);
+inline constexpr COLORREF kSegmentFill = RGB(0x42, 0xA5, 0xF5);
+
+// Radii at 96 DPI; scale with scale_px().
+inline constexpr int kRadiusCard = 8;
+inline constexpr int kRadiusField = 6;
 
 [[nodiscard]] constexpr COLORREF status_color(dlcore::Status s) noexcept {
     switch (s) {
@@ -78,6 +106,38 @@ inline constexpr COLORREF kDanger = RGB(0xD3, 0x2F, 0x2F);
     return IconId::CatOther;
 }
 
+// Category dot / name-bar colours (upstream app.slint), indexed like dlcore::Category.
+[[nodiscard]] constexpr COLORREF category_color(dlcore::Category c) noexcept {
+    switch (c) {
+        case dlcore::Category::Video: return RGB(0x8E, 0x44, 0xAD);
+        case dlcore::Category::Audio: return RGB(0xE6, 0x7E, 0x22);
+        case dlcore::Category::Archive: return RGB(0xC0, 0x39, 0x2B);
+        case dlcore::Category::Document: return RGB(0x29, 0x80, 0xB9);
+        case dlcore::Category::Program: return RGB(0x16, 0xA0, 0x85);
+        case dlcore::Category::Image: return RGB(0xD3, 0x54, 0x00);
+        case dlcore::Category::Other: return RGB(0x7F, 0x8C, 0x8D);
+    }
+    return RGB(0x7F, 0x8C, 0x8D);
+}
+
+[[nodiscard]] constexpr COLORREF progress_color(dlcore::Status s) noexcept {
+    switch (s) {
+        case dlcore::Status::Completed: return kBarDone;
+        case dlcore::Status::Error: return kBarError;
+        case dlcore::Status::Paused: return kBarPaused;
+        default: return kBarActive;
+    }
+}
+
+[[nodiscard]] constexpr COLORREF status_text_color(dlcore::Status s) noexcept {
+    switch (s) {
+        case dlcore::Status::Completed: return kSuccess;
+        case dlcore::Status::Error: return kDanger;
+        default: return kTextBody;
+    }
+}
+
+// Anti-aliased (GDI+) rounded rectangle; see rounded.hpp.
 inline void draw_rounded_rect(
     HDC hdc,
     RECT rc,
@@ -86,21 +146,11 @@ inline void draw_rounded_rect(
     COLORREF border,
     int border_width = 1) noexcept {
     if (!hdc || rc.right <= rc.left || rc.bottom <= rc.top) return;
-
-    const int ellipse = std::max(0, radius * 2);
-    UniqueBrush brush(CreateSolidBrush(fill));
-    UniquePen pen(
-        border_width > 0 ? CreatePen(PS_SOLID, border_width, border)
-                         : static_cast<HPEN>(nullptr));
-
-    HGDIOBJ old_brush = SelectObject(hdc, brush.get());
-    HGDIOBJ old_pen = SelectObject(
-        hdc, pen ? static_cast<HGDIOBJ>(pen.get()) : GetStockObject(NULL_PEN));
-
-    RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, ellipse, ellipse);
-
-    SelectObject(hdc, old_pen);
-    SelectObject(hdc, old_brush);
+    if (border_width > 0) {
+        rounded::fill_frame(hdc, rc, radius, fill, border, static_cast<float>(border_width));
+    } else {
+        rounded::fill(hdc, rc, radius, fill);
+    }
 }
 
 inline void fill_rounded_rect(HDC hdc, RECT rc, int radius, COLORREF fill) noexcept {

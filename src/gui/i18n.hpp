@@ -322,6 +322,26 @@ enum class StrKey : std::size_t {
     Close,
     Browse,
 
+    // Main window (Rust-style layout)
+    TbTools,
+    TipTools,
+    SidebarCategories,
+    StatusCountsFmt,
+    StatusDblClickHint,
+    StatusBtnCompact,
+    StatusBtnTray,
+    StatusBtnExit,
+    DetailPreviewBtn,
+    DetailSavedTo,
+    DetailResumeLabel,
+    DetailSegments,
+    DetailYes,
+    DetailNo,
+    EmptyTitleFirst,
+    EmptyTitleFiltered,
+    EmptyBodyFirst,
+    EmptyBodyFiltered,
+
     Count
 };
 
@@ -364,7 +384,7 @@ private:
                                 static_cast<std::size_t>(StrKey::Count)>
         kTable = {{
             // AppTitle
-            {L"Downloader C++", L"Downloader C++"},
+            {L"Downloader", L"Downloader"},
 
             // Top Menu Bar
             {L"檔案(&F)", L"&File"},
@@ -410,10 +430,10 @@ private:
             {L"新增", L"Add"},
             {L"開始", L"Start"},
             {L"暫停", L"Pause"},
-            {L"全部開始", L"Start All"},
-            {L"全部暫停", L"Pause All"},
+            {L"全部開始", L"Start all"},
+            {L"全部暫停", L"Pause all"},
             {L"刪除", L"Delete"},
-            {L"清除完成", L"Clear Done"},
+            {L"清除已完成", L"Clear completed"},
             {L"設定", L"Settings"},
             {L"精簡模式", L"Compact"},
             {L"EN", L"繁中"},
@@ -429,7 +449,7 @@ private:
             {L"切換精簡浮動視窗", L"Toggle Compact Window"},
             {L"切換介面語言 (繁體中文 / English)", L"Switch Interface Language"},
 
-            {L"搜尋下載（名稱或網址）...", L"Search downloads (name or URL)..."},
+            {L"搜尋下載（名稱或網址）", L"Search downloads (name or URL)"},
 
             // Sidebar filters / categories
             {L"全部下載", L"All Downloads"},
@@ -548,7 +568,7 @@ private:
             {L"依檔案類型自動建立分類子資料夾", L"Organize downloads into category subfolders"},
             {L"檔名衝突原則：", L"Conflict policy:"},
             {L"同時下載任務數 (1-16)：", L"Max concurrent tasks (1-16):"},
-            {L"預設每任務連線數 (1-32)：", L"Default connections per task (1-32):"},
+            {L"預設每任務連線數 (1-32)：", L"Connections per task (1-32):"},
             {L"失敗自動重試次數：", L"Automatic retries:"},
             {L"下載完成後自動驗證校驗碼", L"Auto-verify checksums on completion"},
             {L"開機時自動啟動", L"Launch at Windows login"},
@@ -700,6 +720,29 @@ private:
             {L"取消", L"Cancel"},
             {L"關閉", L"Close"},
             {L"瀏覽...", L"Browse..."},
+
+            // Main window (Rust-style layout)
+            {L"工具", L"Tools"},
+            {L"工具選單：匯入/匯出佇列、瀏覽器整合、語言與關於",
+             L"Tools: import/export queue, browser integration, language and about"},
+            {L"分類", L"Categories"},
+            {L"共 %zu 個下載，%zu 個進行中", L"%zu downloads, %zu active"},
+            {L"雙擊已完成的下載以定位檔案。", L"Double-click a completed download to locate its file."},
+            {L"精簡視窗", L"Compact window"},
+            {L"縮小至系統匣", L"Minimize to tray"},
+            {L"退出", L"Exit"},
+            {L"預覽", L"Preview"},
+            {L"儲存至", L"Saved to"},
+            {L"續傳支援", L"Resume support"},
+            {L"分段", L"Segments"},
+            {L"是", L"Yes"},
+            {L"否", L"No"},
+            {L"從這裡開始下載", L"Your downloads start here"},
+            {L"此檢視中沒有下載", L"No downloads in this view"},
+            {L"新增連結，或連接瀏覽器把下載送到這裡。",
+             L"Add a link, or connect your browser to send downloads here."},
+            {L"換個搜尋詞或分類，或回到全部下載。",
+             L"Try another search or category, or return to all downloads."},
         }};
 };
 

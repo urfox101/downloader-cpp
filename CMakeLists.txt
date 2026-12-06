@@ -84,6 +84,7 @@ if(WIN32)
         src/gui/task_dialog.cpp
         src/gui/compact_window.cpp
         src/gui/about_dialog.cpp
+        src/gui/rounded.cpp
         src/gui/app.rc
     )
     # MinGW's resource compiler does not track files embedded by app.rc.

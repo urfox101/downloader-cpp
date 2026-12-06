@@ -3,6 +3,7 @@
 #include "dlcore/util.hpp"
 #include "i18n.hpp"
 #include "resource_ids.hpp"
+#include "rounded.hpp"
 #include "theme.hpp"
 
 #include <commctrl.h>
@@ -202,7 +203,7 @@ void CompactWindow::refresh_language() {
 void CompactWindow::rebuild_resources(UINT new_dpi) {
     dpi_ = new_dpi;
     font_title_ = create_ui_font(dpi_, 9, FW_SEMIBOLD);
-    font_speed_ = create_ui_font(dpi_, 14, FW_BOLD);
+    font_speed_ = create_ui_font(dpi_, 16, FW_SEMIBOLD);
     font_body_ = create_ui_font(dpi_, 9, FW_NORMAL);
     font_small_ = create_ui_font(dpi_, 8, FW_SEMIBOLD);
     icon_small_ = icons_.render_icon(IconId::App, scale_px(16, dpi_));
@@ -333,12 +334,11 @@ void CompactWindow::paint(HDC target_dc) const noexcept {
     const std::string speed_utf8 =
         dlcore::human_size(static_cast<std::uint64_t>(std::max(0.0, stats_.total_speed_bps))) +
         "/s";
-    const std::wstring speed_w = utf8_to_wide(speed_utf8);
+    const std::wstring speed_w = L"↓ " + utf8_to_wide(speed_utf8);
     RECT speed_rc{content_x + icon_px + scale_px(10, dpi_), top_y - scale_px(2, dpi_), content_r,
                  top_y + scale_px(26, dpi_)};
     HGDIOBJ old_font = SelectObject(mem_dc.get(), font_speed_.get());
-    SetTextColor(
-        mem_dc.get(), stats_.total_speed_bps > 1.0 ? theme::kAccent : theme::kTextPrimary);
+    SetTextColor(mem_dc.get(), theme::kAccent);
     DrawTextW(
         mem_dc.get(), speed_w.c_str(), static_cast<int>(speed_w.size()), &speed_rc,
         DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
@@ -376,39 +376,17 @@ void CompactWindow::paint(HDC target_dc) const noexcept {
         mem_dc.get(), counts_w.c_str(), static_cast<int>(counts_w.size()), &counts_rc,
         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 
-    // Aggregate rounded progress bar
-    const int bar_y = counts_y + scale_px(24, dpi_);
-    const int bar_h = scale_px(20, dpi_);
-    const RECT bar_rc{content_x, bar_y, content_r, bar_y + bar_h};
-    const int rad = std::max(3, scale_px(5, dpi_));
-
-    theme::fill_rounded_rect(mem_dc.get(), bar_rc, rad, theme::kBgTrack);
+    // Aggregate progress: upstream Bar (14px pill) with the percentage beside it.
+    const int bar_y = counts_y + scale_px(26, dpi_);
+    const int bar_h = scale_px(14, dpi_);
+    const int pct_w_px = scale_px(48, dpi_);
+    const RECT bar_rc{content_x, bar_y, content_r - pct_w_px - scale_px(6, dpi_), bar_y + bar_h};
     const float clamped_prog = std::clamp(stats_.aggregate_progress, 0.0f, 1.0f);
-    if (clamped_prog > 0.0f) {
-        const int bar_w = bar_rc.right - bar_rc.left;
-        const int fill_w = std::max(rad * 2, static_cast<int>(std::lround(bar_w * clamped_prog)));
-        const RECT fill_rc{
-            bar_rc.left, bar_rc.top, std::min(bar_rc.right, bar_rc.left + fill_w), bar_rc.bottom};
-        UniqueRegion clip_rgn(CreateRoundRectRgn(
-            bar_rc.left, bar_rc.top, bar_rc.right + 1, bar_rc.bottom + 1, rad * 2, rad * 2));
-        SelectClipRgn(mem_dc.get(), clip_rgn.get());
-        const COLORREF fill_col =
-            (clamped_prog >= 0.999f && stats_.active_count == 0 && stats_.total_count > 0)
-                ? theme::kSuccess
-                : theme::kAccent;
-        theme::fill_rounded_rect(mem_dc.get(), fill_rc, rad, fill_col);
-        SelectClipRgn(mem_dc.get(), nullptr);
-    }
-
-    {
-        UniquePen border_pen(CreatePen(PS_SOLID, 1, theme::kBorder));
-        HGDIOBJ old_p = SelectObject(mem_dc.get(), border_pen.get());
-        HGDIOBJ old_b = SelectObject(mem_dc.get(), GetStockObject(NULL_BRUSH));
-        RoundRect(
-            mem_dc.get(), bar_rc.left, bar_rc.top, bar_rc.right, bar_rc.bottom, rad * 2, rad * 2);
-        SelectObject(mem_dc.get(), old_b);
-        SelectObject(mem_dc.get(), old_p);
-    }
+    const COLORREF fill_col =
+        (clamped_prog >= 0.999f && stats_.active_count == 0 && stats_.total_count > 0)
+            ? theme::kBarDone
+            : theme::kBarActive;
+    rounded::progress(mem_dc.get(), bar_rc, clamped_prog, theme::kBgTrack, fill_col);
 
     std::wostringstream pct_oss;
     const double pct = static_cast<double>(clamped_prog) * 100.0;
@@ -416,16 +394,11 @@ void CompactWindow::paint(HDC target_dc) const noexcept {
             << L"%";
     const std::wstring pct_w = pct_oss.str();
     SelectObject(mem_dc.get(), font_small_.get());
-    RECT halo_rc = bar_rc;
-    OffsetRect(&halo_rc, 0, 1);
-    SetTextColor(mem_dc.get(), RGB(0xFF, 0xFF, 0xFF));
+    SetTextColor(mem_dc.get(), theme::kTextCell);
+    RECT pct_rc{bar_rc.right, bar_y - scale_px(4, dpi_), content_r, bar_y + bar_h + scale_px(4, dpi_)};
     DrawTextW(
-        mem_dc.get(), pct_w.c_str(), static_cast<int>(pct_w.size()), &halo_rc,
-        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-    SetTextColor(mem_dc.get(), theme::kTextPrimary);
-    DrawTextW(
-        mem_dc.get(), pct_w.c_str(), static_cast<int>(pct_w.size()), const_cast<RECT*>(&bar_rc),
-        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        mem_dc.get(), pct_w.c_str(), static_cast<int>(pct_w.size()), &pct_rc,
+        DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
     SelectObject(mem_dc.get(), old_font);
     BitBlt(target_dc, 0, 0, w, h, mem_dc.get(), 0, 0, SRCCOPY);
@@ -452,37 +425,35 @@ void CompactWindow::draw_icon_button(const DRAWITEMSTRUCT& dis) const noexcept {
     const bool focused = (dis.itemState & ODS_FOCUS) != 0;
     const bool hovered = (dis.hwndItem == hovered_btn_);
 
-    COLORREF bg_col = theme::kBgWindow;
-    COLORREF border_col = theme::kBorder;
-    if (pressed) {
-        bg_col = theme::kBgPressed;
-        border_col = theme::kAccent;
-    } else if (hovered) {
-        bg_col = theme::kBgHover;
-        border_col = theme::kBorderFocus;
-    } else if (focused) {
-        border_col = theme::kBorderFocus;
+    // Same flat ToolButton look as the main toolbar: rounded hover/pressed fill and a
+    // filled disc in the action colour with the white glyph on top.
+    const bool focus_visible = focused && (dis.itemState & ODS_NOFOCUSRECT) == 0;
+    const int rad = scale_px(theme::kRadiusField, dpi_);
+    if (pressed || hovered) {
+        rounded::fill(mem_dc.get(), local, rad, pressed ? theme::kBgPressed : theme::kBgHover);
+    } else {
+        rounded::fill_frame(mem_dc.get(), local, rad, theme::kBgSurface, theme::kBorder);
     }
-
-    theme::draw_rounded_rect(mem_dc.get(), local, scale_px(6, dpi_), bg_col, border_col, 1);
+    if (focus_visible) rounded::frame(mem_dc.get(), local, rad, theme::kAccent, 2.0f);
 
     IconId icon_id = IconId::App;
+    COLORREF disc_col = RGB(0x60, 0x7D, 0x8B);
     switch (dis.CtlID) {
-        case kBtnAdd: icon_id = IconId::Add; break;
-        case kBtnStartAll: icon_id = IconId::StartAll; break;
-        case kBtnPauseAll: icon_id = IconId::PauseAll; break;
-        case kBtnRestore: icon_id = IconId::Compact; break;
+        case kBtnAdd: icon_id = IconId::Add; disc_col = RGB(0x21, 0xA3, 0x66); break;
+        case kBtnStartAll: icon_id = IconId::StartAll; disc_col = RGB(0x15, 0x65, 0xC0); break;
+        case kBtnPauseAll: icon_id = IconId::PauseAll; disc_col = RGB(0xD3, 0x54, 0x00); break;
+        case kBtnRestore: icon_id = IconId::Compact; disc_col = RGB(0x60, 0x7D, 0x8B); break;
         default: break;
     }
 
-    const int icon_px = std::max(14, std::min(w, h) - scale_px(10, dpi_));
+    const int disc = std::max(14, std::min(w, h) - scale_px(6, dpi_));
+    const RECT disc_rc{(w - disc) / 2, (h - disc) / 2, (w - disc) / 2 + disc, (h - disc) / 2 + disc};
+    rounded::fill_ellipse(mem_dc.get(), disc_rc, disc_col);
+    const int glyph = disc * 17 / 26;
     const RECT icon_rc{
-        (w - icon_px) / 2,
-        (h - icon_px) / 2,
-        (w - icon_px) / 2 + icon_px,
-        (h - icon_px) / 2 + icon_px,
-    };
-    icons_.draw(mem_dc.get(), icon_id, icon_rc);
+        disc_rc.left + (disc - glyph) / 2, disc_rc.top + (disc - glyph) / 2,
+        disc_rc.left + (disc - glyph) / 2 + glyph, disc_rc.top + (disc - glyph) / 2 + glyph};
+    icons_.draw(mem_dc.get(), icon_id, icon_rc, RGB(0xFF, 0xFF, 0xFF));
 
     BitBlt(dis.hDC, dis.rcItem.left, dis.rcItem.top, w, h, mem_dc.get(), 0, 0, SRCCOPY);
     SelectObject(mem_dc.get(), old_bmp);
