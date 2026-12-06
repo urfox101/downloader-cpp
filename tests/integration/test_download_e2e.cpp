@@ -1,6 +1,7 @@
 #include "dlcore/checksum.hpp"
 #include "dlcore/engine.hpp"
 #include "dlcore/ipc.hpp"
+#include "dlcore/json.hpp"
 #include "dlcore/manager.hpp"
 #include "dlcore/util.hpp"
 #include "dlcore/protocols/sites.hpp"
@@ -9,15 +10,20 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <signal.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <atomic>
+#include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -204,6 +210,116 @@ private:
     int listen_fd_{-1};
     std::uint16_t port_{0};
     std::jthread thread_;
+};
+
+struct CmdResult {
+    int exit_code{-1};
+    std::string out;
+};
+
+// Runs a shell command, capturing stdout (stderr discarded) and the exit status.
+CmdResult run_capture(const std::string& cmd) {
+    CmdResult r;
+    FILE* f = ::popen((cmd + " 2>/dev/null").c_str(), "r");
+    if (f == nullptr) return r;
+    char buf[4096];
+    std::size_t n = 0;
+    while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0) r.out.append(buf, n);
+    const int st = ::pclose(f);
+    r.exit_code = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+    return r;
+}
+
+// The "data" member of a dlxctl --json envelope when "ok" is true.
+std::optional<dlcore::json::Value> ok_data(const CmdResult& r) {
+    auto parsed = dlcore::json::parse(r.out);
+    if (!parsed || !parsed.value->is_object()) return std::nullopt;
+    const auto* ok = parsed.value->get("ok");
+    const auto* data = parsed.value->get("data");
+    if (ok == nullptr || ok->as_bool() != true || data == nullptr) return std::nullopt;
+    return *data;
+}
+
+std::string error_code_of(const CmdResult& r) {
+    auto parsed = dlcore::json::parse(r.out);
+    if (!parsed) return {};
+    const auto* err = parsed.value->get("error");
+    const auto* code = err != nullptr ? err->get("code") : nullptr;
+    return code != nullptr && code->as_string() ? std::string(*code->as_string()) : std::string();
+}
+
+// `dlxctl --json serve` as a child process; reads the {"listening":ADDR} line.
+class ServeProcess {
+public:
+    ServeProcess(const std::string& dlxctl, const std::string& token,
+                 const std::filesystem::path& data_dir) {
+        int fds[2]{-1, -1};
+        if (::pipe(fds) != 0) return;
+        pid_ = ::fork();
+        if (pid_ == 0) {
+            ::dup2(fds[1], STDOUT_FILENO);
+            ::close(fds[0]);
+            ::close(fds[1]);
+            const std::string dir = data_dir.string();
+            ::execl(dlxctl.c_str(), dlxctl.c_str(), "--json", "--token", token.c_str(),
+                    "--data-dir", dir.c_str(), "serve", "--bind", "127.0.0.1:0",
+                    static_cast<char*>(nullptr));
+            ::_exit(127);
+        }
+        ::close(fds[1]);
+        if (pid_ < 0) {
+            ::close(fds[0]);
+            return;
+        }
+        std::string line;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+        while (line.find('\n') == std::string::npos &&
+               std::chrono::steady_clock::now() < deadline) {
+            pollfd pfd{fds[0], POLLIN, 0};
+            if (::poll(&pfd, 1, 200) <= 0) continue;
+            char buf[512];
+            const ssize_t n = ::read(fds[0], buf, sizeof(buf));
+            if (n <= 0) break;
+            line.append(buf, static_cast<std::size_t>(n));
+        }
+        ::close(fds[0]);
+        CmdResult r;
+        r.exit_code = 0;
+        r.out = line;
+        if (const auto data = ok_data(r)) {
+            if (const auto* l = data->get("listening"); l != nullptr && l->as_string()) {
+                address_ = std::string(*l->as_string());
+            }
+        }
+    }
+
+    ~ServeProcess() { (void)stop(); }
+    ServeProcess(const ServeProcess&) = delete;
+    ServeProcess& operator=(const ServeProcess&) = delete;
+
+    [[nodiscard]] const std::string& address() const noexcept { return address_; }
+
+    // Ctrl+C (SIGINT) and wait; returns the exit status, or -1 when it had to be killed.
+    int stop() {
+        if (pid_ <= 0) return -1;
+        ::kill(pid_, SIGINT);
+        int status = 0;
+        for (int i = 0; i < 100; ++i) {
+            if (::waitpid(pid_, &status, WNOHANG) == pid_) {
+                pid_ = -1;
+                return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        ::kill(pid_, SIGKILL);
+        ::waitpid(pid_, &status, 0);
+        pid_ = -1;
+        return -1;
+    }
+
+private:
+    pid_t pid_{-1};
+    std::string address_;
 };
 
 }  // namespace
@@ -427,6 +543,97 @@ int main(int argc, char* argv[]) {
         EXPECT(dl.is_ok());
         EXPECT(dl.value() == bt_payload.size());
         EXPECT(std::filesystem::file_size(bt_out / "seeded.bin") == bt_payload.size());
+    }
+
+    // Test 8: dlxctl serve + remote control commands over the authenticated HTTP API
+    if (argc >= 3) {
+        const std::string dlxctl = argv[2];
+        const std::string token = dlcore::generate_random_hex(16);
+        const auto serve_dir = tmp_dir / "serve_state";
+        const auto out_dir = tmp_dir / "remote_out";
+        std::filesystem::create_directories(serve_dir);
+        ServeProcess serve(dlxctl, token, serve_dir);
+        EXPECT(!serve.address().empty());
+        if (!serve.address().empty()) {
+            const std::string ctl = dlxctl + " --endpoint http://" + serve.address() +
+                                    " --json --token " + token + " ";
+            const std::string src = "http://127.0.0.1:" + std::to_string(port) + "/payload.bin";
+
+            auto r = run_capture(ctl + "list");
+            EXPECT(r.exit_code == 0);
+            auto data = ok_data(r);
+            EXPECT(data && data->as_array() && data->as_array()->empty());
+
+            r = run_capture(ctl + "add " + src + " --paused --priority -2 -d " + out_dir.string());
+            EXPECT(r.exit_code == 0);
+            data = ok_data(r);
+            const auto* id_v = data ? data->get("id") : nullptr;
+            const std::uint64_t id = (id_v != nullptr) ? id_v->as_u64().value_or(0) : 0;
+            EXPECT(id != 0);
+            const std::string ids = std::to_string(id);
+
+            r = run_capture(ctl + "status " + ids);
+            EXPECT(r.exit_code == 0);
+            data = ok_data(r);
+            const auto* st = data ? data->get("status") : nullptr;
+            EXPECT(st != nullptr && st->as_string() && *st->as_string() == "paused");
+
+            // Duplicate with --unique -> exit 6.
+            r = run_capture(ctl + "add " + src + " --paused --unique");
+            EXPECT(r.exit_code == 6);
+            EXPECT(error_code_of(r) == "duplicate");
+
+            EXPECT(run_capture(ctl + "pause " + ids).exit_code == 0);
+
+            // Start it and wait for completion.
+            EXPECT(run_capture(ctl + "start " + ids).exit_code == 0);
+            r = run_capture(ctl + "wait " + ids + " --timeout 30");
+            EXPECT(r.exit_code == 0);
+            std::error_code fec;
+            EXPECT(std::filesystem::file_size(out_dir / "payload.bin", fec) == payload.size());
+
+            EXPECT(run_capture(ctl + "remove " + ids).exit_code == 0);
+            r = run_capture(ctl + "status " + ids);
+            EXPECT(r.exit_code != 0);
+
+            // Wrong token -> auth, exit 4. Missing token -> exit 4. Bad endpoint -> exit 2.
+            r = run_capture(dlxctl + " --endpoint http://" + serve.address() +
+                            " --json --token wrong-token-0123456789 list");
+            EXPECT(r.exit_code == 4);
+            EXPECT(error_code_of(r) == "auth");
+            r = run_capture("DOWNLOADER_REMOTE_TOKEN= " + dlxctl + " --endpoint http://" +
+                            serve.address() + " --json list");
+            EXPECT(r.exit_code == 4);
+            EXPECT(run_capture(dlxctl + " --endpoint ftp://127.0.0.1 --json --token x list")
+                       .exit_code == 2);
+            // Token from the environment.
+            EXPECT(run_capture("DOWNLOADER_REMOTE_TOKEN=" + token + " " + dlxctl +
+                               " --endpoint http://" + serve.address() + " --json list")
+                       .exit_code == 0);
+            // --video with --audio is a usage error (exit 2).
+            EXPECT(run_capture(ctl + "add " + src + " --video --audio").exit_code == 2);
+
+            // doctor sees the running manager and accepts the token.
+            r = run_capture(dlxctl + " --endpoint http://" + serve.address() + " --token " +
+                            token + " --data-dir " + serve_dir.string() + " --json doctor");
+            EXPECT(r.out.find("token accepted") != std::string::npos);
+
+            const std::string endpoint = serve.address();
+            EXPECT(serve.stop() == 0);  // graceful Ctrl+C
+            // Server gone -> network, exit 3.
+            r = run_capture(dlxctl + " --endpoint http://" + endpoint + " --json --token " +
+                            token + " list");
+            EXPECT(r.exit_code == 3);
+        }
+
+        // Discovery: help/schema envelopes and unknown commands.
+        auto r = run_capture(dlxctl + " help --json");
+        EXPECT(r.exit_code == 0 && ok_data(r).has_value());
+        r = run_capture(dlxctl + " schema");
+        EXPECT(r.exit_code == 0 && ok_data(r).has_value());
+        EXPECT(run_capture(dlxctl + " help add --json").exit_code == 0);
+        EXPECT(run_capture(dlxctl + " help no-such-command --json").exit_code == 2);
+        EXPECT(run_capture(dlxctl + " no-such-command").exit_code == 2);
     }
 
     srv.stop();

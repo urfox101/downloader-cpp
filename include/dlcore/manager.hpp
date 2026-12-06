@@ -1,6 +1,7 @@
 #pragma once
 
 #include "dlcore/engine.hpp"
+#include "dlcore/modules.hpp"
 #include "dlcore/settings.hpp"
 #include "dlcore/task.hpp"
 
@@ -85,7 +86,20 @@ public:
     void set_on_change(std::function<void()> cb);
 
     [[nodiscard]] Settings settings() const;
+    // Module approvals are never taken from `s` (only `s.modules.enabled` is): they change
+    // only through approve_module / revoke_module. A revocation or disable made in
+    // settings.json by another tool (dlxctl) since the last save always wins.
     [[nodiscard]] std::optional<std::string> set_settings(Settings s);
+
+    // External modules in <state dir>/modules (rescanned on every call), built-ins first.
+    // Usable for GET /modules, "dlxctl modules list" and the GUI Modules tab.
+    [[nodiscard]] std::vector<modules::ModuleInfo> modules();
+    [[nodiscard]] std::filesystem::path modules_dir() const;
+    // Trust the module's current module.json (optionally only if it has `expected_sha256`).
+    [[nodiscard]] Result<modules::ManifestSummary> approve_module(
+        std::string_view id, std::optional<std::string_view> expected_sha256 = std::nullopt);
+    [[nodiscard]] Result<void> revoke_module(std::string_view id);
+    [[nodiscard]] Result<void> set_modules_enabled(bool enabled);
 
     [[nodiscard]] Result<std::uint64_t> try_add(NewDownload d);
     void start(std::uint64_t id);
@@ -125,6 +139,10 @@ private:
     void tick(double dt);
     void dispatch();
     void notify_change();
+    [[nodiscard]] ModuleSettings synced_modules(std::optional<bool> enabled) const;
+    [[nodiscard]] std::optional<std::string> apply_settings(Settings s);
+    void reload_modules();
+    [[nodiscard]] std::shared_ptr<const modules::Registry> module_registry() const;
 
     std::filesystem::path state_dir_;
     std::shared_ptr<IHttpClient> http_;
@@ -139,6 +157,9 @@ private:
     std::atomic<bool> shut_down_{false};
     std::string last_saved_bytes_;
     std::function<void()> on_change_;
+    mutable std::mutex modules_mu_;
+    std::shared_ptr<const modules::Registry> modules_;
+    modules::HookDispatcher hooks_;
     std::jthread ticker_;
 };
 

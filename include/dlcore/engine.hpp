@@ -2,6 +2,7 @@
 
 #include "dlcore/http_client.hpp"
 #include "dlcore/limiter.hpp"
+#include "dlcore/modules.hpp"
 #include "dlcore/segments.hpp"
 #include "dlcore/task.hpp"
 
@@ -27,6 +28,8 @@ struct EngineCtx {
     bool auto_verify{true};
     std::string proxy;
     std::stop_token stop;
+    // Approved resolver modules, asked after the built-in site resolvers (null: none).
+    std::shared_ptr<const modules::Registry> modules;
 };
 
 [[nodiscard]] Result<ProbeResult> probe_url(

@@ -7,6 +7,7 @@
 #include <array>
 #include <cstdint>
 #include <filesystem>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -41,6 +42,18 @@ struct RemoteSettings {
     [[nodiscard]] std::optional<std::string> validate() const;
 };
 
+// External module choices (docs/modules.md). Approvals change only through
+// modules::approve / modules::revoke (app button or dlxctl), never through the
+// remote API, a settings form or an import file.
+struct ModuleSettings {
+    bool enabled{false};
+    // Module id -> lowercase hex SHA-256 of the approved module.json.
+    std::map<std::string, std::string, std::less<>> approved;
+
+    [[nodiscard]] std::optional<std::string> validate() const;
+    bool operator==(const ModuleSettings&) const = default;
+};
+
 struct Schedule {
     bool enabled{false};
     std::string start{"02:00"};
@@ -73,6 +86,7 @@ struct Settings {
     std::vector<FolderRule> folder_rules;
     RemoteSettings remote;
     ConflictPolicy conflict{ConflictPolicy::Rename};
+    ModuleSettings modules;
 
     [[nodiscard]] static Settings defaults();
     [[nodiscard]] std::optional<std::string> validate() const;

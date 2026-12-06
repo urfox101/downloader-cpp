@@ -337,6 +337,12 @@ Outcome download_task(Task& task, std::mutex& task_mu, const EngineCtx& ctx) {
         std::lock_guard lock(task_mu);
         task.status = Status::Downloading;
         task.error.reset();
+        // A resolution never outlives the run that made it: a module revoked, disabled or
+        // answering "skip" since must not keep steering the download.
+        task.resolved_url.reset();
+        task.module_headers.clear();
+        task.module_mirrors.clear();
+        task.module.reset();
         raw_url = task.url;
         raw_cookie = task.cookie;
         raw_kind = task.kind;
@@ -354,7 +360,10 @@ Outcome download_task(Task& task, std::mutex& task_mu, const EngineCtx& ctx) {
         std::lock_guard lock(task_mu);
         task.resolved_url = fb.value().url;
         if (fb.value().sd_url) task.module_mirrors.push_back(*fb.value().sd_url);
-        if (!task.suggested_name && fb.value().title) task.suggested_name = *fb.value().title + ".mp4";
+        if (!task.suggested_name && fb.value().title) {
+            task.suggested_name = *fb.value().title + ".mp4";
+            task.category = category_from_name(*task.suggested_name);
+        }
         if (!task.user_agent) task.user_agent = fb.value().user_agent;
     } else if (protocols::sites::youtube_video_id(raw_url)) {
         auto yt = protocols::sites::resolve_youtube(
@@ -371,6 +380,7 @@ Outcome download_task(Task& task, std::mutex& task_mu, const EngineCtx& ctx) {
         else if (yt.value().video) task.resolved_url = yt.value().video->url;
         if (!task.suggested_name && yt.value().title) {
             task.suggested_name = *yt.value().title + (raw_kind == DownloadKind::Audio ? ".m4a" : ".mp4");
+            task.category = category_from_name(*task.suggested_name);
         }
         if (!task.user_agent) task.user_agent = yt.value().user_agent;
     } else if (protocols::sites::x_status_id(raw_url)) {
@@ -385,6 +395,16 @@ Outcome download_task(Task& task, std::mutex& task_mu, const EngineCtx& ctx) {
         task.resolved_url = xv.value().url;
         if (!task.suggested_name && xv.value().title) {
             task.suggested_name = *xv.value().title + (xv.value().is_hls ? ".m3u8" : ".mp4");
+            task.category = Category::Video;  // an HLS playlist is still the post's video
+        }
+    } else if (ctx.modules) {
+        // Built-in site resolvers above take precedence over resolver modules.
+        if (auto prepared = ctx.modules->prepare(task, task_mu, ctx.stop); !prepared) {
+            std::lock_guard lock(task_mu);
+            task.status = Status::Error;
+            task.error = prepared.error();
+            task.append_log(prepared.error());
+            return Outcome::Failed;
         }
     }
 

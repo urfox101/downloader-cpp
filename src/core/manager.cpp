@@ -175,6 +175,7 @@ Manager::Manager(std::filesystem::path state_dir, std::shared_ptr<IHttpClient> h
       global_limiter_(std::make_shared<RateLimiter>(settings_.effective_global_limit())) {
     std::error_code ec;
     std::filesystem::create_directories(state_dir_, ec);
+    modules_ = modules::Registry::load(settings_.modules, modules::modules_dir_for(state_dir_));
     load_tasks();
     ticker_ = std::jthread([this](std::stop_token st) { tick_loop(st); });
 }
@@ -233,6 +234,11 @@ Settings Manager::settings() const {
 }
 
 std::optional<std::string> Manager::set_settings(Settings s) {
+    s.modules = synced_modules(s.modules.enabled);
+    return apply_settings(std::move(s));
+}
+
+std::optional<std::string> Manager::apply_settings(Settings s) {
     if (auto err = s.validate()) return err;
     {
         std::lock_guard lock(settings_mu_);
@@ -240,9 +246,74 @@ std::optional<std::string> Manager::set_settings(Settings s) {
         global_limiter_->set_rate(settings_.effective_global_limit());
         (void)settings_.save(state_dir_ / "settings.json");
     }
+    reload_modules();
     dispatch();
     notify_change();
     return std::nullopt;
+}
+
+ModuleSettings Manager::synced_modules(std::optional<bool> enabled) const {
+    ModuleSettings m = settings().modules;
+    const bool wish = enabled.value_or(m.enabled);
+    const auto path = state_dir_ / "settings.json";
+    std::error_code ec;
+    if (!std::filesystem::exists(path, ec)) {
+        m.enabled = wish;
+        return m;
+    }
+    const ModuleSettings disk = Settings::load(path).modules;
+    std::erase_if(m.approved, [&](const auto& kv) {
+        const auto it = disk.approved.find(kv.first);
+        return it == disk.approved.end() || it->second != kv.second;
+    });
+    // The app writes settings.json itself, so a difference means an outside change.
+    m.enabled = (disk.enabled != m.enabled && !disk.enabled) ? false : wish;
+    return m;
+}
+
+void Manager::reload_modules() {
+    auto registry = modules::Registry::load(settings().modules, modules::modules_dir_for(state_dir_));
+    std::lock_guard lock(modules_mu_);
+    modules_ = std::move(registry);
+}
+
+std::shared_ptr<const modules::Registry> Manager::module_registry() const {
+    std::lock_guard lock(modules_mu_);
+    return modules_;
+}
+
+std::vector<modules::ModuleInfo> Manager::modules() {
+    reload_modules();
+    return module_registry()->list();
+}
+
+std::filesystem::path Manager::modules_dir() const {
+    return modules::modules_dir_for(state_dir_);
+}
+
+Result<modules::ManifestSummary> Manager::approve_module(
+    std::string_view id, std::optional<std::string_view> expected_sha256) {
+    Settings s = settings();
+    s.modules = synced_modules(std::nullopt);
+    auto summary = modules::approve(s.modules, modules_dir(), id, expected_sha256);
+    if (!summary) return summary;
+    if (auto err = apply_settings(std::move(s))) return Result<modules::ManifestSummary>::err(*err);
+    return summary;
+}
+
+Result<void> Manager::revoke_module(std::string_view id) {
+    Settings s = settings();
+    s.modules = synced_modules(std::nullopt);
+    if (auto r = modules::revoke(s.modules, id); !r) return Result<void>::err(r.error());
+    if (auto err = apply_settings(std::move(s))) return Result<void>::err(*err);
+    return Result<void>::ok();
+}
+
+Result<void> Manager::set_modules_enabled(bool enabled) {
+    Settings s = settings();
+    s.modules = synced_modules(enabled);
+    if (auto err = apply_settings(std::move(s))) return Result<void>::err(*err);
+    return Result<void>::ok();
 }
 
 Result<std::uint64_t> Manager::try_add(NewDownload d) {
@@ -675,9 +746,22 @@ void Manager::dispatch() {
         ctx.auto_verify = cfg.auto_verify;
         ctx.proxy = cfg.proxy;
         ctx.stop = e->cancel.get_token();
+        ctx.modules = module_registry();
 
         e->worker = std::jthread([this, task_ptr, mu_ptr, fin_ptr, ctx]() {
-            (void)download_task(*task_ptr, *mu_ptr, ctx);
+            const Outcome outcome = download_task(*task_ptr, *mu_ptr, ctx);
+            std::optional<modules::HookEvent> event;
+            {
+                std::lock_guard tl(*mu_ptr);
+                if (outcome == Outcome::Completed) {
+                    event = modules::HookEvent::completed(*task_ptr);
+                } else if (outcome == Outcome::Failed) {
+                    event = modules::HookEvent::failed(
+                        *task_ptr, task_ptr->error.value_or("download failed"));
+                }
+            }
+            // Hooks run in the background and cannot change or delay the download.
+            if (event && ctx.modules) (void)hooks_.notify(*ctx.modules, *event);
             fin_ptr->store(true, std::memory_order_release);
             notify_change();
         });
@@ -744,6 +828,7 @@ void Manager::shutdown() {
         std::lock_guard lock(entries_mu_);
         entries_.swap(to_join);
     }
+    hooks_.shutdown();
     save_now();
 }
 

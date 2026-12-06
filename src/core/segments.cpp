@@ -117,12 +117,21 @@ std::vector<Source> build_sources(const Task& task) {
         primary.cookie = task.cookie;
         primary.authorization = task.authorization;
     }
-    primary.headers = task.headers;
-    if (task.resolved_url) {
-        for (const auto& h : task.module_headers) {
-            primary.headers.push_back(h);
-        }
-    }
+    // Module headers only travel with the URL the module chose (and its origin), and
+    // replace user headers of the same name there.
+    const HeaderList no_module_headers;
+    const HeaderList& module_headers = task.resolved_url ? task.module_headers : no_module_headers;
+    auto with_module_headers = [&](HeaderList base) {
+        if (module_headers.empty()) return base;
+        std::erase_if(base, [&](const auto& h) {
+            return std::any_of(module_headers.begin(), module_headers.end(), [&](const auto& m) {
+                return to_lower_ascii(m.first) == to_lower_ascii(h.first);
+            });
+        });
+        base.insert(base.end(), module_headers.begin(), module_headers.end());
+        return base;
+    };
+    primary.headers = with_module_headers(task.headers);
     sources.push_back(std::move(primary));
 
     std::unordered_set<std::string> seen;
@@ -148,13 +157,17 @@ std::vector<Source> build_sources(const Task& task) {
                 s.referer = task.referer;
                 s.headers = task.headers;
             }
+            if (task.resolved_url && eff_parsed && same_origin(*eff_parsed, *mp)) {
+                s.headers = with_module_headers(s.headers);
+            }
             s.mirror = sources.size();  // 1-based mirror index
             sources.push_back(std::move(s));
         }
     };
 
     append_mirrors(task.mirrors);
-    append_mirrors(task.module_mirrors);
+    // Resolver (and site resolver) mirrors come after the user's own, only with a resolved URL.
+    if (task.resolved_url) append_mirrors(task.module_mirrors);
     return sources;
 }
 
