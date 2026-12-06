@@ -1,6 +1,6 @@
 {
   "name": "Downloader C++ icon pack",
-  "version": "0.11.0",
+  "version": "0.11.1",
   "icon_count": 35,
   "style": "24 px geometric symbols with rounded strokes, restrained fills, and distinct status silhouettes.",
   "svg_subset_contract": {
