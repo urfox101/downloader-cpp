@@ -1,6 +1,8 @@
 #include "settings_dialog.hpp"
 
 #include "dlcore/ipc.hpp"
+#include "dlcore/manager.hpp"
+#include "dlcore/modules.hpp"
 #include "dlcore/settings.hpp"
 #include "dlcore/util.hpp"
 #include "i18n.hpp"
@@ -9,6 +11,7 @@
 #include "win32_raii.hpp"
 
 #include <commctrl.h>
+#include <shellapi.h>
 
 #include <algorithm>
 #include <array>
@@ -33,6 +36,9 @@ constexpr int kIdScheduleChk = 3403;
 constexpr int kIdRemoteChk = 3404;
 constexpr int kIdRegisterBrowser = 3405;
 constexpr int kIdUnregisterBrowser = 3406;
+constexpr int kIdModulesApprove = 3407;
+constexpr int kIdModulesRevoke = 3408;
+constexpr int kIdModulesFolder = 3409;
 
 struct RegKeyGuard final {
     HKEY key{nullptr};
@@ -124,7 +130,7 @@ struct SettingsDialogState {
 
     HWND hwnd{nullptr};
     HWND tab{nullptr};
-    std::array<HWND, 3> pages{};
+    std::array<HWND, 4> pages{};
     HWND btn_save{nullptr};
     HWND btn_cancel{nullptr};
 
@@ -181,6 +187,15 @@ struct SettingsDialogState {
     std::array<bool, 3> browser_registered{};
     HWND btn_register{nullptr};
     HWND btn_unregister{nullptr};
+
+    // Tab 3: Modules (approve / revoke apply at once, like upstream; the switch on Save)
+    HWND chk_modules{nullptr};
+    HWND list_modules{nullptr};
+    HWND btn_mod_approve{nullptr};
+    HWND btn_mod_revoke{nullptr};
+    HWND btn_mod_folder{nullptr};
+    HWND lbl_mod_hint{nullptr};
+    std::vector<dlcore::modules::ModuleInfo> module_rows;
 
     int active_tab{0};
     UINT dpi{96};
@@ -244,6 +259,11 @@ struct SettingsDialogState {
             lbl_browser_status[1], lbl_browser_status[2], btn_register, btn_unregister,
         };
         for (HWND w : tab2_ctrls) set_f(w, font_ui.get());
+
+        const std::array<HWND, 6> tab3_ctrls{
+            chk_modules, list_modules, btn_mod_approve, btn_mod_revoke, btn_mod_folder, lbl_mod_hint,
+        };
+        for (HWND w : tab3_ctrls) set_f(w, font_ui.get());
     }
 
     [[nodiscard]] int browser_group_y() const noexcept {
@@ -403,6 +423,114 @@ struct SettingsDialogState {
         MoveWindow(
             btn_unregister, pm + scale_px(22, dpi) + reg_w, reg_y, unreg_w, scale_px(30, dpi),
             TRUE);
+
+        // Layout Tab 3
+        int y3 = scale_px(16, dpi);
+        MoveWindow(chk_modules, pm, y3, inner_w, scale_px(24, dpi), TRUE);
+        y3 += scale_px(30, dpi);
+        const int hint_h = scale_px(40, dpi);
+        const int row_h = scale_px(30, dpi);
+        const int list_h = std::max(scale_px(80, dpi), ph - y3 - hint_h - row_h - scale_px(36, dpi));
+        MoveWindow(list_modules, pm, y3, inner_w, list_h, TRUE);
+        y3 += list_h + scale_px(10, dpi);
+        const int b1 = scale_px(110, dpi);
+        const int b3 = scale_px(170, dpi);
+        MoveWindow(btn_mod_approve, pm, y3, b1, row_h, TRUE);
+        MoveWindow(btn_mod_revoke, pm + b1 + scale_px(8, dpi), y3, b1, row_h, TRUE);
+        MoveWindow(btn_mod_folder, pm + inner_w - b3, y3, b3, row_h, TRUE);
+        y3 += row_h + scale_px(10, dpi);
+        MoveWindow(lbl_mod_hint, pm, y3, inner_w, hint_h, TRUE);
+        if (list_modules) {
+            const int w = inner_w - scale_px(24, dpi);
+            ListView_SetColumnWidth(list_modules, 0, w * 26 / 100);
+            ListView_SetColumnWidth(list_modules, 1, w * 12 / 100);
+            ListView_SetColumnWidth(list_modules, 2, w * 30 / 100);
+            ListView_SetColumnWidth(list_modules, 3, w * 32 / 100);
+        }
+    }
+
+    void refresh_modules() {
+        if (!list_modules) return;
+        module_rows = manager.modules();
+        ListView_DeleteAllItems(list_modules);
+        for (std::size_t i = 0; i < module_rows.size(); ++i) {
+            const auto& m = module_rows[i];
+            std::wstring id = utf8_to_wide(m.id);
+            std::wstring ver = utf8_to_wide(m.version);
+            std::wstring status;
+            if (m.builtin) status = I18n::tr(StrKey::ModulesBuiltin);
+            else if (m.problem) status = std::wstring(I18n::tr(StrKey::ModulesProblem)) + utf8_to_wide(*m.problem);
+            else status = I18n::tr(m.approved ? StrKey::ModulesApproved : StrKey::ModulesNotApproved);
+            std::wstring sha = utf8_to_wide(m.sha256);
+            LVITEMW item{};
+            item.mask = LVIF_TEXT;
+            item.iItem = static_cast<int>(i);
+            item.pszText = id.data();
+            const int row = static_cast<int>(SendMessageW(list_modules, LVM_INSERTITEMW, 0, reinterpret_cast<LPARAM>(&item)));
+            if (row < 0) continue;
+            ListView_SetItemText(list_modules, row, 1, ver.data());
+            ListView_SetItemText(list_modules, row, 2, status.data());
+            ListView_SetItemText(list_modules, row, 3, sha.data());
+        }
+    }
+
+    // External module of the selected row, or nullptr (built-ins cannot be approved).
+    [[nodiscard]] const dlcore::modules::ModuleInfo* selected_module() const {
+        if (!list_modules) return nullptr;
+        const int sel = ListView_GetNextItem(list_modules, -1, LVNI_SELECTED);
+        if (sel < 0 || static_cast<std::size_t>(sel) >= module_rows.size()) return nullptr;
+        const auto& m = module_rows[static_cast<std::size_t>(sel)];
+        return m.builtin ? nullptr : &m;
+    }
+
+    void show_module_error(const std::string& err) const {
+        MessageBoxW(hwnd, utf8_to_wide(err).c_str(), I18n::tr(StrKey::ErrTitle).data(),
+                    MB_OK | MB_ICONWARNING);
+    }
+
+    void approve_selected_module() {
+        const auto* m = selected_module();
+        if (!m) {
+            show_module_error(wide_to_utf8(std::wstring(I18n::tr(StrKey::ModulesSelectFirst))));
+            return;
+        }
+        const std::string id = m->id;
+        // Show exactly what will run and pin the approval to the bytes the user saw.
+        auto summary = dlcore::modules::inspect_manifest(manager.modules_dir(), id);
+        if (!summary) {
+            show_module_error(summary.error());
+            return;
+        }
+        const auto& sm = summary.value();
+        std::wstring cmdline;
+        for (const auto& part : sm.command) cmdline += (cmdline.empty() ? L"" : L" ") + utf8_to_wide(part);
+        const std::wstring msg = std::wstring(I18n::tr(StrKey::ModulesApproveConfirm)) +
+                                 utf8_to_wide(sm.name) + L" " + utf8_to_wide(sm.version) + L"\n" +
+                                 sm.program.wstring() + L"\n" + cmdline + L"\n\nSHA-256 " +
+                                 utf8_to_wide(sm.sha256);
+        if (MessageBoxW(hwnd, msg.c_str(), I18n::tr(StrKey::SettingsTabModules).data(),
+                        MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) {
+            return;
+        }
+        if (auto r = manager.approve_module(id, std::string_view(sm.sha256)); !r) show_module_error(r.error());
+        refresh_modules();
+    }
+
+    void revoke_selected_module() {
+        const auto* m = selected_module();
+        if (!m) {
+            show_module_error(wide_to_utf8(std::wstring(I18n::tr(StrKey::ModulesSelectFirst))));
+            return;
+        }
+        if (auto r = manager.revoke_module(m->id); !r) show_module_error(r.error());
+        refresh_modules();
+    }
+
+    void open_modules_folder() const {
+        const auto dir = manager.modules_dir();
+        std::error_code ec;
+        std::filesystem::create_directories(dir, ec);
+        ShellExecuteW(hwnd, L"open", dir.wstring().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
     }
 
     void refresh_browser_status() {
@@ -469,12 +597,13 @@ struct SettingsDialogState {
             0, WC_TABCONTROLW, L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | TCS_TABS, 0, 0, 500, 400,
             hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdTabCtrl)), hinst, nullptr);
 
-        const std::array<StrKey, 3> tab_titles{
+        const std::array<StrKey, 4> tab_titles{
             StrKey::SettingsTabGeneral,
             StrKey::SettingsTabBandwidth,
             StrKey::SettingsTabAutomation,
+            StrKey::SettingsTabModules,
         };
-        for (int i = 0; i < 3; ++i) {
+        for (int i = 0; i < static_cast<int>(tab_titles.size()); ++i) {
             TCITEMW item{};
             item.mask = TCIF_TEXT;
             item.pszText = const_cast<LPWSTR>(I18n::tr(tab_titles[static_cast<std::size_t>(i)]).data());
@@ -633,6 +762,33 @@ struct SettingsDialogState {
             0, L"BUTTON", I18n::tr(StrKey::SettingsSave).data(),
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON, 0, 0, 110, 30, hwnd,
             reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDOK)), hinst, nullptr);
+        // Tab 3
+        HWND p3 = pages[3];
+        chk_modules = make_chk(p3, StrKey::ModulesEnable, orig.modules.enabled);
+        list_modules = CreateWindowExW(
+            WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
+            0, 0, 300, 200, p3, nullptr, hinst, nullptr);
+        ListView_SetExtendedListViewStyle(list_modules, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
+        const std::array<StrKey, 4> mod_cols{
+            StrKey::ModulesColId, StrKey::ModulesColVersion, StrKey::ModulesColStatus, StrKey::ModulesColSha};
+        for (int c = 0; c < static_cast<int>(mod_cols.size()); ++c) {
+            LVCOLUMNW col{};
+            col.mask = LVCF_TEXT | LVCF_WIDTH;
+            col.cx = 100;
+            col.pszText = const_cast<LPWSTR>(I18n::tr(mod_cols[static_cast<std::size_t>(c)]).data());
+            SendMessageW(list_modules, LVM_INSERTCOLUMNW, static_cast<WPARAM>(c), reinterpret_cast<LPARAM>(&col));
+        }
+        auto make_btn = [&](HWND parent_page, StrKey key, int id) -> HWND {
+            return CreateWindowExW(
+                0, L"BUTTON", I18n::tr(key).data(), WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                0, 0, 100, 30, parent_page, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), hinst, nullptr);
+        };
+        btn_mod_approve = make_btn(p3, StrKey::ModulesApprove, kIdModulesApprove);
+        btn_mod_revoke = make_btn(p3, StrKey::ModulesRevoke, kIdModulesRevoke);
+        btn_mod_folder = make_btn(p3, StrKey::ModulesOpenFolder, kIdModulesFolder);
+        lbl_mod_hint = make_lbl(p3, StrKey::ModulesHint);
+
         btn_cancel = CreateWindowExW(
             0, L"BUTTON", I18n::tr(StrKey::SettingsCancel).data(),
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 0, 0, 96, 30, hwnd,
@@ -641,6 +797,7 @@ struct SettingsDialogState {
         apply_fonts();
         layout();
         refresh_browser_status();
+        refresh_modules();
         update_dynamic_enable_states();
         switch_tab(0);
     }
@@ -758,6 +915,9 @@ struct SettingsDialogState {
         next.remote.enabled = (SendMessageW(chk_remote, BM_GETCHECK, 0, 0) == BST_CHECKED);
         next.remote.bind = dlcore::trim_ascii(wide_to_utf8(get_window_text(edit_remote_bind)));
         next.remote.token = dlcore::trim_ascii(wide_to_utf8(get_window_text(edit_remote_token)));
+
+        // Tab 3: only the switch; approvals are applied by Approve / Revoke directly.
+        next.modules.enabled = (SendMessageW(chk_modules, BM_GETCHECK, 0, 0) == BST_CHECKED);
 
         if (next.remote.enabled) {
             if (next.remote.bind.empty() || next.remote.bind.find(':') == std::string::npos) {
@@ -969,6 +1129,18 @@ struct SettingsDialogState {
                             hwnd, msg_txt.c_str(), I18n::tr(StrKey::ErrTitle).data(),
                             MB_OK | MB_ICONERROR);
                     }
+                    return 0;
+                }
+                if (cmd == kIdModulesApprove) {
+                    self->approve_selected_module();
+                    return 0;
+                }
+                if (cmd == kIdModulesRevoke) {
+                    self->revoke_selected_module();
+                    return 0;
+                }
+                if (cmd == kIdModulesFolder) {
+                    self->open_modules_folder();
                     return 0;
                 }
                 if (cmd == IDOK) {

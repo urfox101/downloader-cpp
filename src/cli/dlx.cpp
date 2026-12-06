@@ -3,6 +3,7 @@
 #include "dlcore/ipc.hpp"
 #include "dlcore/json.hpp"
 #include "dlcore/manager.hpp"
+#include "dlcore/modules.hpp"
 #include "dlcore/protocols/protocols.hpp"
 #include "dlcore/protocols/sites.hpp"
 #include "dlcore/protocols/torrent.hpp"
@@ -65,6 +66,8 @@ void print_help() {
               << "  --proxy URL                HTTP/HTTPS proxy URL\n"
               << "  --retries N                Retries per connection (default: 5)\n"
               << "  --video / --audio          Media mode (mutually exclusive)\n"
+              << "  --modules-dir DIR          Run approved external modules; DIR must be the state\n"
+              << "                             folder's modules dir (see dlxctl modules)\n"
               << "  -q, --quiet                Suppress progress output\n"
               << "  --json                     Emit NDJSON events on stdout\n"
               << "  --tools                    List built-in engines\n"
@@ -89,6 +92,17 @@ void print_schema() {
     codes["7"] = "module";
     codes["130"] = "interrupted";
     s["exit_codes"] = std::move(codes);
+    s["options"] = Array{"--dir", "--out", "--connections", "--limit", "--verify", "--header",
+                         "--user-agent", "--referer", "--on-conflict", "--mirror", "--proxy",
+                         "--retries", "--video", "--audio", "--modules-dir", "--quiet", "--json",
+                         "--tools", "--schema", "--help"};
+    Object mods;
+    mods["option"] = "--modules-dir";
+    const auto dir_u8 = dlcore::modules::modules_dir().u8string();
+    mods["dir"] = std::string(dir_u8.begin(), dir_u8.end());
+    mods["hook_events"] = Array{"completed", "failed"};
+    mods["error_code"] = "module";
+    s["modules"] = std::move(mods);
     std::cout << dump_pretty(Value(std::move(s))) << '\n';
 }
 
@@ -120,6 +134,7 @@ int main(int argc, char* argv[]) {
     bool show_tools = false;
     bool show_schema = false;
     std::vector<std::string> urls;
+    std::optional<std::filesystem::path> modules_dir_arg;
 
     auto usage_error = [&](const std::string& msg) -> int {
         if (json_mode) {
@@ -225,6 +240,10 @@ int main(int argc, char* argv[]) {
             auto v = next_arg();
             if (!v) return usage_error("missing value for --proxy");
             proxy = *v;
+        } else if (arg == "--modules-dir") {
+            auto v = next_arg();
+            if (!v) return usage_error("missing value for --modules-dir");
+            modules_dir_arg = std::filesystem::path(*v);
         } else if (arg == "--retries") {
             auto v = next_arg();
             if (!v) return usage_error("missing value for --retries");
@@ -286,6 +305,36 @@ int main(int argc, char* argv[]) {
         return usage_error(hv.error());
     }
 
+    // Approvals bind a module id and manifest hash to the state directory's modules
+    // folder, so another folder is refused, and the global enable switch is honoured.
+    std::shared_ptr<const dlcore::modules::Registry> registry;
+    if (modules_dir_arg) {
+        const auto home = dlcore::modules::modules_dir();
+        std::error_code ec1;
+        std::error_code ec2;
+        const auto a = std::filesystem::canonical(*modules_dir_arg, ec1);
+        const auto b = std::filesystem::canonical(home, ec2);
+        if (ec1 || ec2 || a != b) {
+            return usage_error("--modules-dir must be the modules folder " + home.string() +
+                               ": approvals are only valid there");
+        }
+        const auto settings = dlcore::Settings::load(dlcore::default_state_dir() / "settings.json");
+        if (!settings.modules.enabled && !quiet) {
+            std::cerr << "modules are disabled; run \"dlxctl modules enable\" to use them\n";
+        }
+        registry = dlcore::modules::Registry::load(settings.modules, home);
+    }
+    // Hook deliveries run beside the next download and are awaited before exit.
+    std::vector<std::jthread> hook_runs;
+    auto spawn_hook = [&](std::optional<dlcore::modules::HookEvent> event, const std::string& original_url) {
+        if (!registry || !event || registry->hook_targets(event->event).empty()) return;
+        event->url = original_url;
+        event->id = 0;
+        hook_runs.emplace_back([registry, ev = std::move(*event)] {
+            registry->notify_wait(ev, g_stop.get_token());
+        });
+    };
+
     std::shared_ptr<dlcore::IHttpClient> http(dlcore::make_native_http_client());
     auto global_lim = std::make_shared<dlcore::RateLimiter>(speed_limit);
 
@@ -329,6 +378,7 @@ int main(int argc, char* argv[]) {
             }
         }
         std::string effective_url = url;
+        bool site_resolved = false;
         if (audio && !dlcore::protocols::sites::youtube_video_id(url)) {
             ++failed;
             max_exit = std::max(max_exit, 2);
@@ -358,8 +408,10 @@ int main(int argc, char* argv[]) {
                 } else {
                     std::cerr << "Failed: " << yt.error() << '\n';
                 }
+                spawn_hook(dlcore::modules::HookEvent::failed(task, yt.error()), url);
                 continue;
             }
+            site_resolved = true;
             if (yt.value().progressive) effective_url = yt.value().progressive->url;
             else if (yt.value().audio) effective_url = yt.value().audio->url;
             else if (yt.value().video) effective_url = yt.value().video->url;
@@ -380,8 +432,10 @@ int main(int argc, char* argv[]) {
                 } else {
                     std::cerr << "Failed: " << xv.error() << '\n';
                 }
+                spawn_hook(dlcore::modules::HookEvent::failed(task, xv.error()), url);
                 continue;
             }
+            site_resolved = true;
             effective_url = xv.value().url;
             if (!out_name && xv.value().title) {
                 task.suggested_name = *xv.value().title + (xv.value().is_hls ? ".m3u8" : ".mp4");
@@ -399,8 +453,10 @@ int main(int argc, char* argv[]) {
                 } else {
                     std::cerr << "Failed: " << fb.error() << '\n';
                 }
+                spawn_hook(dlcore::modules::HookEvent::failed(task, fb.error()), url);
                 continue;
             }
+            site_resolved = true;
             effective_url = fb.value().url;
             if (fb.value().sd_url) task.mirrors.push_back(*fb.value().sd_url);
             if (!out_name && fb.value().title) {
@@ -436,6 +492,8 @@ int main(int argc, char* argv[]) {
         ctx.auto_verify = auto_verify;
         ctx.proxy = proxy;
         ctx.stop = g_stop.get_token();
+        // Built-in site resolvers take precedence over resolver modules.
+        if (!site_resolved) ctx.modules = registry;
 
         const auto t0 = std::chrono::steady_clock::now();
         std::atomic<bool> done_flag{false};
@@ -514,6 +572,7 @@ int main(int argc, char* argv[]) {
                           << dlcore::human_size(task.total.value_or(task.downloaded()))
                           << " in " << std::fixed << std::setprecision(2) << elapsed << "s)\n";
             }
+            spawn_hook(dlcore::modules::HookEvent::completed(task), url);
         } else if (outcome == dlcore::Outcome::Paused || g_interrupted.load()) {
             // Save resume state
             std::ofstream out(st_path, std::ios::binary | std::ios::trunc);
@@ -545,8 +604,15 @@ int main(int argc, char* argv[]) {
             } else {
                 std::cerr << "Failed (" << code << "): " << msg << '\n';
             }
+            spawn_hook(dlcore::modules::HookEvent::failed(task, msg), url);
         }
     }
+
+    // Each hook is bounded by its timeout (plus the kill grace); Ctrl+C kills them at once.
+    for (auto& run : hook_runs) {
+        if (run.joinable()) run.join();
+    }
+    if (g_interrupted.load(std::memory_order_acquire)) max_exit = std::max(max_exit, 130);
 
     if (json_mode) {
         dlcore::json::Object sum;

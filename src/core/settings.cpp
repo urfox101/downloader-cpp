@@ -25,6 +25,36 @@ std::optional<std::string> RemoteSettings::validate() const {
     return std::nullopt;
 }
 
+namespace {
+
+bool valid_module_id(std::string_view id) noexcept {
+    if (id.empty() || id.size() > 40) return false;
+    return std::all_of(id.begin(), id.end(), [](char c) {
+        return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-';
+    });
+}
+
+bool valid_sha256_hex(std::string_view hash) noexcept {
+    if (hash.size() != 64) return false;
+    return std::all_of(hash.begin(), hash.end(), [](char c) {
+        return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+    });
+}
+
+}  // namespace
+
+std::optional<std::string> ModuleSettings::validate() const {
+    for (const auto& [id, hash] : approved) {
+        if (!valid_module_id(id)) {
+            return "invalid module id \"" + id + "\": use 1-40 characters a-z, 0-9 or -";
+        }
+        if (!valid_sha256_hex(hash)) {
+            return "invalid approval for module " + id + ": expected 64 lowercase hex characters";
+        }
+    }
+    return std::nullopt;
+}
+
 std::optional<std::uint32_t> Schedule::parse_hm(std::string_view hhmm) noexcept {
     if (hhmm.size() != 5 || hhmm[2] != ':') return std::nullopt;
     std::uint32_t h = 0;
@@ -82,6 +112,7 @@ std::optional<std::string> Settings::validate() const {
         return "invalid schedule time format (expected HH:MM)";
     }
     if (auto r = remote.validate()) return r;
+    if (auto m = modules.validate()) return m;
     return std::nullopt;
 }
 
@@ -143,6 +174,13 @@ json::Value Settings::to_json() const {
     rem["token"] = remote.token;
     obj["remote"] = std::move(rem);
 
+    json::Object mods;
+    mods["enabled"] = modules.enabled;
+    json::Object approved;
+    for (const auto& [id, hash] : modules.approved) approved[id] = hash;
+    mods["approved"] = std::move(approved);
+    obj["modules"] = std::move(mods);
+
     return json::Value(std::move(obj));
 }
 
@@ -182,6 +220,19 @@ Settings Settings::from_json(const json::Value& v) {
         if (const auto* e = rem->get("enabled"); e && e->as_bool()) s.remote.enabled = *e->as_bool();
         if (const auto* b = rem->get("bind"); b && b->as_string()) s.remote.bind = std::string(*b->as_string());
         if (const auto* t = rem->get("token"); t && t->as_string()) s.remote.token = std::string(*t->as_string());
+    }
+    // Absent in settings.json written before modules existed: modules stay off.
+    if (const auto* mods = v.get("modules"); mods && mods->is_object()) {
+        if (const auto* e = mods->get("enabled"); e && e->as_bool()) s.modules.enabled = *e->as_bool();
+        if (const auto* ap = mods->get("approved"); ap && ap->as_object()) {
+            for (const auto& [id, hash] : *ap->as_object()) {
+                const auto h = hash.as_string();
+                // A malformed entry is dropped, which only ever revokes.
+                if (h && valid_module_id(id) && valid_sha256_hex(*h)) {
+                    s.modules.approved.emplace(id, std::string(*h));
+                }
+            }
+        }
     }
     return s;
 }

@@ -20,6 +20,9 @@ add_library(dlcore STATIC
     src/core/settings.cpp
     src/core/manager.cpp
     src/core/ipc.cpp
+    src/core/remote.cpp
+    src/core/modules.cpp
+    src/core/modules_process.cpp
     src/protocols/protocols.cpp
     src/protocols/sites.cpp
     src/protocols/torrent.cpp
@@ -42,7 +45,7 @@ target_link_libraries(dlcore PUBLIC Threads::Threads)
 if(WIN32)
     target_compile_definitions(dlcore PUBLIC
         UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00 WINVER=0x0A00)
-    target_link_libraries(dlcore PUBLIC winhttp ws2_32 advapi32 shell32)
+    target_link_libraries(dlcore PUBLIC winhttp ws2_32 advapi32 shell32 bcrypt)
 else()
     find_package(OpenSSL REQUIRED)
     target_link_libraries(dlcore PUBLIC OpenSSL::SSL OpenSSL::Crypto)
@@ -128,6 +131,30 @@ if(DOWNLOADER_BUILD_TESTS AND NOT CMAKE_CROSSCOMPILING)
     endif()
     add_test(NAME unit_core COMMAND test_core)
 
+    add_executable(test_remote tests/unit/test_remote.cpp)
+    target_link_libraries(test_remote PRIVATE dlcore)
+    if(NOT MSVC)
+        target_compile_options(test_remote PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+    add_test(NAME unit_remote COMMAND test_remote)
+    set_tests_properties(unit_remote PROPERTIES TIMEOUT 60)
+
+    # Development-only example module (never packaged); also the fake module in unit_modules.
+    add_executable(dlx-module-example modules/examples/example-resolver/dlx_module_example.cpp)
+    target_link_libraries(dlx-module-example PRIVATE dlcore)
+    if(NOT MSVC)
+        target_compile_options(dlx-module-example PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+
+    add_executable(test_modules tests/unit/test_modules.cpp)
+    target_link_libraries(test_modules PRIVATE dlcore)
+    if(NOT MSVC)
+        target_compile_options(test_modules PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+    add_dependencies(test_modules dlx-module-example)
+    add_test(NAME unit_modules COMMAND test_modules $<TARGET_FILE:dlx-module-example> $<TARGET_FILE:dlx>)
+    set_tests_properties(unit_modules PROPERTIES TIMEOUT 120)
+
     add_executable(test_svg_parser
         tests/unit/test_svg_parser.cpp
         src/gui/svg_parser.cpp
@@ -148,7 +175,7 @@ if(DOWNLOADER_BUILD_TESTS AND NOT CMAKE_CROSSCOMPILING)
         find_package(Python3 3.9 REQUIRED COMPONENTS Interpreter)
         add_test(NAME integration_download_e2e
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/test_download_win.py"
-                $<TARGET_FILE:dlx>)
+                $<TARGET_FILE:dlx> $<TARGET_FILE:dlxctl>)
     else()
         add_executable(test_download_e2e tests/integration/test_download_e2e.cpp)
         target_link_libraries(test_download_e2e PRIVATE dlcore)

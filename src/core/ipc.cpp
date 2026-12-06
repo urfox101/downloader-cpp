@@ -317,7 +317,7 @@ Result<json::Value> send_ipc_request(
     if (const auto nl = resp.find('\n'); nl != std::string::npos) resp.resize(nl);
     const auto parsed = json::parse(resp);
     if (!parsed) return Result<json::Value>::err("invalid IPC response");
-    return Result<json::Value>::ok(std::move(*parsed.value));
+    return Result<json::Value>::ok(*parsed.value);
 }
 
 namespace browser {

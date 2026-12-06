@@ -22,6 +22,7 @@
 #include "compact_window.hpp"
 #include "dlcore/ipc.hpp"
 #include "dlcore/manager.hpp"
+#include "dlcore/remote.hpp"
 #include "dlcore/util.hpp"
 #include "i18n.hpp"
 #include "resource_ids.hpp"
@@ -43,6 +44,7 @@
 #include <fstream>
 #include <iomanip>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <sstream>
@@ -294,6 +296,7 @@ public:
     ~MainWindow() noexcept {
         compact_window_.destroy();
         remove_tray();
+        remote_.reset();
         ipc_.stop();
         manager_.shutdown();
     }
@@ -364,6 +367,7 @@ public:
         add_tray();
         sync_clipboard_listener(true);
         (void)ipc_.start();
+        sync_remote_server(false);
         manager_.set_on_change([this]() { request_refresh(); });
         SetTimer(hwnd_, TIMER_UI_TICK, 500, nullptr);
 
@@ -1535,6 +1539,35 @@ private:
         }
     }
 
+    // Starts, restarts or stops the Remote Control HTTP API to match settings.
+    // `interactive` reports a start failure to the user (after a settings save).
+    void sync_remote_server(bool interactive) {
+        const dlcore::RemoteSettings wanted = manager_.settings().remote;
+        if (!wanted.enabled) {
+            remote_.reset();
+            remote_active_.reset();
+            return;
+        }
+        if (remote_ && remote_active_ && remote_active_->bind == wanted.bind &&
+            remote_active_->token == wanted.token) {
+            return;
+        }
+        remote_.reset();
+        remote_active_.reset();
+        auto started = dlcore::RemoteServer::start(manager_, wanted);
+        if (!started) {
+            if (interactive) {
+                const std::wstring msg = std::wstring(I18n::tr(StrKey::RemoteStartFailed)) +
+                                         utf8_to_wide(started.error());
+                MessageBoxW(hwnd_, msg.c_str(), I18n::tr(StrKey::ErrTitle).data(),
+                            MB_OK | MB_ICONWARNING);
+            }
+            return;
+        }
+        remote_ = std::move(started.value());
+        remote_active_ = wanted;
+    }
+
     void set_traffic_mode(dlcore::TrafficMode mode) {
         auto s = manager_.settings();
         s.traffic_mode = mode;
@@ -1624,6 +1657,7 @@ private:
             case IDM_SETTINGS:
                 if (show_settings_dialog(hwnd_, hinst_, icons_, manager_, state_dir_)) {
                     sync_clipboard_listener(true);
+                    sync_remote_server(true);
                     update_language_texts();
                 }
                 break;
@@ -2597,6 +2631,8 @@ private:
     std::filesystem::path state_dir_;
     dlcore::Manager manager_;
     dlcore::IpcServer ipc_;
+    std::unique_ptr<dlcore::RemoteServer> remote_;
+    std::optional<dlcore::RemoteSettings> remote_active_;
     std::mutex ipc_mu_;
     std::deque<dlcore::IpcCommand> ipc_queue_;
     std::atomic<bool> refresh_pending_{false};
