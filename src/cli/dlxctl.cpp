@@ -378,7 +378,9 @@ void print_command_help(std::ostream& os, const CommandSpec& c) {
 }
 
 void print_main_help(std::ostream& os) {
-    os << "Downloader remote control, crawl and local settings tools\n\n"
+    // First line is "dlxctl <version> - ..." (installer smoke test and earlier releases).
+    os << "dlxctl " << dlcore::kAppVersion
+       << " - Downloader remote control, crawl and local settings tools\n\n"
        << "Usage: dlxctl [OPTIONS] <COMMAND>\n\nCommands:\n";
     std::vector<std::pair<std::string, std::string>> rows;
     for (const auto& c : commands()) rows.emplace_back(std::string(c.name), std::string(c.about));
