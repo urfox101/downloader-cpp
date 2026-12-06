@@ -1,4 +1,14 @@
+#ifdef _WIN32
+#include <winsock2.h>
+#else
+#include <netinet/in.h>
+#include <sys/select.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
+
 #include "dlcore/category.hpp"
+#include "dlcore/engine.hpp"
 #include "dlcore/checksum.hpp"
 #include "dlcore/http_client.hpp"
 #include "dlcore/ipc.hpp"
@@ -12,12 +22,18 @@
 #include "dlcore/task.hpp"
 #include "dlcore/util.hpp"
 
+#include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
+#include <mutex>
 #include <span>
+#include <stdexcept>
+#include <thread>
 #include <string>
 #include <vector>
 
@@ -243,6 +259,401 @@ void test_protocols_parsers() {
 }
 
 
+// A loopback-only HTTP fixture. The response order is scripted and the native HTTP
+// client handles the actual wire protocol on both Windows and Linux.
+#ifdef _WIN32
+using TestSocketHandle = SOCKET;
+constexpr auto kInvalidTestSocket = INVALID_SOCKET;
+using TestSocklen = int;
+
+class TestSocketRuntime {
+public:
+    TestSocketRuntime() {
+        WSADATA data{};
+        if (WSAStartup(MAKEWORD(2, 2), &data) != 0) throw std::runtime_error("WSAStartup");
+    }
+    ~TestSocketRuntime() { WSACleanup(); }
+};
+#else
+using TestSocketHandle = int;
+constexpr TestSocketHandle kInvalidTestSocket = -1;
+using TestSocklen = socklen_t;
+struct TestSocketRuntime {};
+#endif
+
+struct TestSocket {
+    explicit TestSocket(TestSocketHandle handle) : handle(handle) {}
+    ~TestSocket() {
+        if (handle == kInvalidTestSocket) return;
+#ifdef _WIN32
+        closesocket(handle);
+#else
+        ::close(handle);
+#endif
+    }
+    TestSocket(const TestSocket&) = delete;
+    TestSocket& operator=(const TestSocket&) = delete;
+
+    TestSocketHandle handle;
+};
+
+class GitHubHttpFixture {
+public:
+    explicit GitHubHttpFixture(std::vector<std::string> responses)
+        : listener_(::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)),
+          responses_(std::move(responses)) {
+        sockaddr_in address{};
+        address.sin_family = AF_INET;
+        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        TestSocklen size = sizeof(address);
+        if (listener_.handle == kInvalidTestSocket ||
+            ::bind(listener_.handle, reinterpret_cast<const sockaddr*>(&address), size) != 0 ||
+            ::listen(listener_.handle, 4) != 0 ||
+            ::getsockname(listener_.handle, reinterpret_cast<sockaddr*>(&address), &size) != 0) {
+            throw std::runtime_error("GitHub HTTP fixture could not bind loopback");
+        }
+        base_ = "http://127.0.0.1:" + std::to_string(ntohs(address.sin_port));
+        worker_ = std::jthread([this](std::stop_token stop) { serve(stop); });
+    }
+
+    [[nodiscard]] const std::string& base() const { return base_; }
+
+    [[nodiscard]] std::vector<std::string> requests() {
+        std::lock_guard lock(requests_mu_);
+        return requests_;
+    }
+
+private:
+    void serve(std::stop_token stop) {
+        std::size_t sent = 0;
+        while (!stop.stop_requested()) {
+            fd_set readable;
+            FD_ZERO(&readable);
+            FD_SET(listener_.handle, &readable);
+            timeval wait{0, 100000};
+#ifdef _WIN32
+            constexpr int nfds = 0;  // ignored by Winsock
+#else
+            const int nfds = listener_.handle + 1;
+#endif
+            if (::select(nfds, &readable, nullptr, nullptr, &wait) <= 0) continue;
+            const TestSocket peer(::accept(listener_.handle, nullptr, nullptr));
+            if (peer.handle == kInvalidTestSocket) continue;
+#ifdef _WIN32
+            const DWORD timeout_ms = 1500;
+            setsockopt(peer.handle, SOL_SOCKET, SO_RCVTIMEO,
+                       reinterpret_cast<const char*>(&timeout_ms), sizeof(timeout_ms));
+#else
+            const timeval timeout{1, 500000};
+            setsockopt(peer.handle, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+#endif
+
+            std::string request;
+            std::array<char, 1024> buffer{};
+            while (request.size() < 8192 && request.find("\r\n\r\n") == std::string::npos) {
+                const auto count = ::recv(peer.handle, buffer.data(), static_cast<int>(buffer.size()), 0);
+                if (count <= 0) break;
+                request.append(buffer.data(), static_cast<std::size_t>(count));
+            }
+            if (request.empty()) continue;
+            {
+                std::lock_guard lock(requests_mu_);
+                requests_.push_back(std::move(request));
+            }
+            std::string_view response =
+                sent < responses_.size() ? std::string_view(responses_[sent++])
+                                         : "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            while (!response.empty()) {
+#ifdef MSG_NOSIGNAL
+                constexpr int flags = MSG_NOSIGNAL;
+#else
+                constexpr int flags = 0;
+#endif
+                const auto count = ::send(peer.handle, response.data(), static_cast<int>(response.size()), flags);
+                if (count <= 0) break;
+                response.remove_prefix(static_cast<std::size_t>(count));
+            }
+        }
+    }
+
+    [[no_unique_address]] TestSocketRuntime runtime_;
+    TestSocket listener_;
+    std::vector<std::string> responses_;
+    std::string base_;
+    std::mutex requests_mu_;
+    std::vector<std::string> requests_;
+    std::jthread worker_;  // stops before the sockets and request storage are destroyed
+};
+
+std::string github_json_response(std::string_view status, std::string_view body) {
+    return "HTTP/1.1 " + std::string(status) + "\r\nContent-Type: application/json\r\nContent-Length: " +
+           std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + std::string(body);
+}
+
+void test_github_repo_urls() {
+    using dlcore::protocols::sites::github_repo_ref;
+    struct Case {
+        std::string_view url;
+        std::string_view owner;
+        std::string_view repo;
+        std::string_view ref{};
+        std::string_view tree_suffix{};
+        std::string_view ref_namespace{};
+    };
+    constexpr Case cases[] = {
+        {"https://github.com/Octo/Repo_1.0-A", "Octo", "Repo_1.0-A"},
+        {"https://GITHUB.COM/octo/repo.git/?from=clone#readme", "octo", "repo"},
+        {"https://github.com:443/octo/repo/", "octo", "repo"},
+        {"https://github.com/pull/example", "pull", "example"},
+        {"https://github.com/octo/repo/tree/next", "octo", "repo", "next"},
+        {"https://github.com/octo/repo/tree/next/src/tools/", "octo", "repo", "next", "src/tools"},
+        {"https://github.com/octo/repo/tree/feature%2fcli/docs?tab=readme", "octo", "repo", "feature/cli"},
+        {"https://github.com/octo/repo/tree/refs/heads/main", "octo", "repo", "main", {}, "refs/heads/"},
+        {"https://github.com/octo/repo/tree/refs/tags/pack%2Fv2", "octo", "repo", "pack/v2", {}, "refs/tags/"},
+        {"https://github.com/octo/repo/releases/tag/pack/v2.0/", "octo", "repo", "pack/v2.0", {}, "refs/tags/"},
+        {"https://github.com/octo/repo/releases/tag/v1%2Brc", "octo", "repo", "v1+rc", {}, "refs/tags/"},
+    };
+    for (const auto& test : cases) {
+        const auto parsed = github_repo_ref(test.url);
+        EXPECT(parsed.has_value());
+        if (!parsed) continue;
+        EXPECT(parsed->owner == test.owner && parsed->repo == test.repo);
+        if (test.ref.empty()) EXPECT(!parsed->ref);
+        else EXPECT(parsed->ref && *parsed->ref == test.ref);
+        EXPECT(parsed->tree_suffix == test.tree_suffix);
+        EXPECT(parsed->ref_namespace == test.ref_namespace);
+    }
+
+    for (const std::string_view url : {
+             "https://github.com", "https://github.com/octo", "https://github.com/orgs/octo",
+             "https://github.com/topics/cpp", "https://github.com/issues/assigned",
+             "https://github.com/codespaces/new",
+             "https://github.com/octo/repo/issues/12", "https://github.com/octo/repo/pull/42",
+             "https://github.com/octo/repo/commits/main", "https://github.com/octo/repo/releases/latest",
+             "https://github.com/octo/repo/archive/refs/heads/main.zip",
+             "https://github.com/octo/repo/blob/main/src/main.cpp",
+             "https://github.com/octo/repo/raw/main/logo.png",
+             "https://github.com/octo/repo/releases/download/v1/artifact.zip",
+             "https://codeload.github.com/octo/repo/zip/main",
+             "https://gist.github.com/octo/abcdef", "http://github.com/octo/repo",
+             "https://api.github.com/repos/octo/repo", "https://github.com.example/octo/repo",
+             "https://who@github.com/octo/repo", "https://@github.com/octo/repo",
+             "https://[github.com]/octo/repo", "https://github.com:8443/octo/repo",
+             "https://github.com/./repo", "https://github.com/../repo",
+             "https://github.com/octo/.", "https://github.com/octo/...git",
+             "https://github.com/octo/.git", "https://github.com/octo/r%2Fescape",
+             "https://github.com/octo/my repo", "https://github.com/octo/repo//",
+             "https://github.com/octo/repo/tree/", "https://github.com/octo/repo/releases/tag",
+             "https://github.com/octo/repo/tree/release%2F..%2Fmain",
+             "https://github.com/octo/repo/tree/bad%0Aref", "https://github.com/octo/repo/tree/bad%XY",
+         }) {
+        if (github_repo_ref(url)) std::cerr << "Unexpected GitHub repository URL: " << url << '\n';
+        EXPECT(!github_repo_ref(url));
+    }
+}
+
+void test_github_repo_resolution() {
+    using dlcore::protocols::sites::resolve_github_repo;
+    GitHubHttpFixture fixture({
+        github_json_response("200 OK", R"({"default_branch":"patch/v2"})"),
+        github_json_response("403 Forbidden", R"({"message":"API rate limit exceeded"})"),
+        github_json_response("200 OK", R"({"default_branch":"../outside"})"),
+        github_json_response("200 OK", R"([{"ref":"refs/heads/feature/new"},
+                                            {"ref":"refs/heads/feature/n"}])"),
+        github_json_response("200 OK", R"([{"ref":"refs/tags/feature/new/docs"},
+                                            {"ref":"refs/tags/feature/new/docs2"}])"),
+        github_json_response("200 OK", "[]"),
+        github_json_response("200 OK", "[]"),
+        github_json_response("403 Forbidden", R"({"message":"API rate limit exceeded"})"),
+    });
+    const auto http = dlcore::make_native_http_client();
+    auto check = [&](std::string_view link, std::string_view effective, std::string_view name) {
+        const auto resolved = resolve_github_repo(*http, link, fixture.base() + "/");
+        EXPECT(resolved.is_ok());
+        if (resolved) {
+            EXPECT(resolved.value().url == effective);
+            EXPECT(resolved.value().filename == name);
+        }
+    };
+    check("https://github.com/octo/repo.git", "https://codeload.github.com/octo/repo/zip/refs/heads/patch%2Fv2",
+          "repo-patch-v2.zip");
+    check("https://github.com/octo/limited", "https://github.com/octo/limited/archive/HEAD.zip", "limited.zip");
+    check("https://github.com/octo/bad", "https://github.com/octo/bad/archive/HEAD.zip", "bad.zip");
+    check("https://github.com/octo/repo/tree/feature/new/docs/source",
+          "https://codeload.github.com/octo/repo/zip/refs/tags/feature%2Fnew%2Fdocs", "repo-feature-new-docs.zip");
+    check("https://github.com/octo/repo/tree/main/docs",
+          "https://codeload.github.com/octo/repo/zip/main", "repo-main.zip");
+    check("https://github.com/octo/repo/tree/slash%2Fbranch/sub/path",
+          "https://codeload.github.com/octo/repo/zip/slash%2Fbranch", "repo-slash-branch.zip");
+    check("https://github.com/octo/repo/releases/tag/v1%2Brc",
+          "https://codeload.github.com/octo/repo/zip/refs/tags/v1%2Brc", "repo-v1+rc.zip");
+
+    check("https://github.com/octo/repo/tree/refs/heads/main",
+          "https://codeload.github.com/octo/repo/zip/refs/heads/main", "repo-main.zip");
+    check("https://github.com/octo/repo/tree/refs/tags/pack%2Fv2/docs",
+          "https://codeload.github.com/octo/repo/zip/refs/tags/pack%2Fv2", "repo-pack-v2.zip");
+    const auto unresolved = resolve_github_repo(
+        *http, "https://github.com/octo/repo/tree/feature/next/docs", fixture.base());
+    EXPECT(!unresolved && unresolved.error().find("%2F") != std::string::npos);
+
+    std::stop_source cancel;
+    cancel.request_stop();
+    EXPECT(!resolve_github_repo(*http, "https://github.com/octo/repo", fixture.base(), cancel.get_token()));
+
+    class ProxyCheck final : public dlcore::IHttpClient {
+    public:
+        dlcore::Result<dlcore::HttpResponse> send(
+            const dlcore::HttpRequest& request, std::stop_token) override {
+            EXPECT(request.proxy == "127.0.0.1:8888");
+            return dlcore::Result<dlcore::HttpResponse>::err("fixture unavailable");
+        }
+    } proxy_check;
+    const auto proxied = resolve_github_repo(proxy_check, "https://github.com/octo/repo",
+                                            fixture.base(), {}, "127.0.0.1:8888");
+    EXPECT(proxied && proxied.value().url == "https://github.com/octo/repo/archive/HEAD.zip");
+
+    const auto received = fixture.requests();
+    const std::string_view expected[] = {
+        "/repos/octo/repo", "/repos/octo/limited", "/repos/octo/bad",
+        "/repos/octo/repo/git/matching-refs/heads/feature%2F",
+        "/repos/octo/repo/git/matching-refs/tags/feature%2F",
+        "/repos/octo/repo/git/matching-refs/heads/main%2F",
+        "/repos/octo/repo/git/matching-refs/tags/main%2F",
+        "/repos/octo/repo/git/matching-refs/heads/feature%2F",
+    };
+    EXPECT(received.size() == std::size(expected));
+    if (received.size() != std::size(expected)) return;
+    for (std::size_t i = 0; i < received.size(); ++i) {
+        const std::string lower = dlcore::to_lower_ascii(received[i]);
+        EXPECT(lower.starts_with("get " + dlcore::to_lower_ascii(expected[i]) + " http/"));
+        EXPECT(lower.find("\r\nuser-agent: downloader-cpp\r\n") != std::string::npos);
+        EXPECT(lower.find("\r\nauthorization:") == std::string::npos);
+        EXPECT(lower.find("\r\ncookie:") == std::string::npos);
+    }
+}
+
+class InterruptedArchiveStream final : public dlcore::IHttpStream {
+public:
+    dlcore::Result<std::size_t> read(std::span<std::uint8_t> buffer, std::stop_token) override {
+        if (wrote_bytes_) return dlcore::Result<std::size_t>::err("fixture read timeout");
+        const auto count = std::min(buffer.size(), std::size_t{64});
+        std::fill_n(buffer.begin(), count, static_cast<std::uint8_t>('x'));
+        wrote_bytes_ = true;
+        return dlcore::Result<std::size_t>::ok(count);
+    }
+
+private:
+    bool wrote_bytes_{false};
+};
+
+// Redirect the real engine's network requests to the loopback fixture. Only the
+// destination changes, so Range and credential forwarding can be checked on the wire.
+class FixtureHttpClient final : public dlcore::IHttpClient {
+public:
+    explicit FixtureHttpClient(std::string base) : base_(std::move(base)) {}
+
+    void interrupt_next_download() { interrupt_ = true; }
+
+    dlcore::Result<dlcore::HttpResponse> send(
+        const dlcore::HttpRequest& request, std::stop_token stop) override {
+        const auto url = dlcore::parse_url(request.url);
+        if (!url || url->host != "codeload.github.com") {
+            return dlcore::Result<dlcore::HttpResponse>::err("unexpected download host");
+        }
+        auto local = request;
+        local.url = base_ + url->path;
+        auto response = http_->send(local, stop);
+        if (response && !request.range && interrupt_) {
+            response.value().body = std::make_unique<InterruptedArchiveStream>();
+            interrupt_ = false;
+        }
+        return response;
+    }
+
+private:
+    bool interrupt_{false};
+    std::string base_;
+    std::unique_ptr<dlcore::IHttpClient> http_ = dlcore::make_native_http_client();
+};
+
+void test_github_archive_download() {
+    using namespace dlcore;
+    namespace fs = std::filesystem;
+    // ZIP end of central directory for an empty archive (22 bytes).
+    const std::string zip = std::string("PK\x05\x06", 4) + std::string(18, '\0');
+    const std::string response =
+        "HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\nTransfer-Encoding: chunked\r\n"
+        "Connection: close\r\n\r\n16\r\n" + zip + "\r\n0\r\n\r\n";
+    GitHubHttpFixture fixture({response, response, response, response, response});
+    auto http = std::make_shared<FixtureHttpClient>(fixture.base());
+
+    Task task;
+    task.url = "https://github.com/octo/repo.git/tree/feature%2Fcli";
+    task.dir = fs::temp_directory_path() / ("dlcpp_github_" + generate_random_hex(8));
+    const bool created = fs::create_directory(task.dir);
+    EXPECT(created);
+    if (!created) return;
+    task.cookie = "test_private_cookie=dummy";
+    task.authorization = "Bearer fixture-only";
+    task.referer = "https://github.com/octo/repo?test=2";
+    task.headers.emplace_back("X-Fixture-Private", "fixture-only");
+    task.connections = 8;
+    std::mutex task_mu;
+    EngineCtx ctx;
+    ctx.http = http;
+    ctx.retries = 0;
+    ctx.auto_verify = false;
+
+    EXPECT(download_task(task, task_mu, ctx) == Outcome::Completed);
+    EXPECT(task.file_name == "repo-feature-cli.zip");
+    EXPECT(task.category == Category::Archive);
+    EXPECT(task.total == zip.size());
+    EXPECT(!task.resumable && task.segments.size() == 1);
+    EXPECT(!fs::exists(task.part_path()));
+    {
+        std::ifstream file(task.final_path(), std::ios::binary);
+        const std::string downloaded{std::istreambuf_iterator<char>(file), {}};
+        EXPECT(downloaded == zip);
+    }
+    fs::remove(task.final_path());
+
+    // A persisted part and a subsequent interrupted response both need a clean restart
+    // when the host ignores Range. An explicit output name still describes an archive.
+    task.resumable = true;
+    task.file_name = "custom.bin";
+    task.suggested_name = "custom.bin";
+    task.segments = {Seg{0, 64, 90, false}};
+    task.total = 90;
+    std::ofstream(task.part_path(), std::ios::binary) << std::string(64, 'x');
+    ctx.retries = 1;
+    http->interrupt_next_download();
+    EXPECT(download_task(task, task_mu, ctx) == Outcome::Completed);
+    EXPECT(task.file_name == "custom.bin" && task.category == Category::Archive);
+    EXPECT(task.total == zip.size() && !task.resumable);
+    {
+        std::ifstream file(task.final_path(), std::ios::binary);
+        const std::string downloaded{std::istreambuf_iterator<char>(file), {}};
+        EXPECT(downloaded == zip);
+    }
+    EXPECT(!fs::exists(task.part_path()));
+    fs::remove(task.final_path());
+    std::error_code cleanup;
+    EXPECT(fs::remove(task.dir, cleanup));
+
+    const auto received = fixture.requests();
+    EXPECT(received.size() == 5);
+    for (std::size_t i = 0; i < received.size(); ++i) {
+        const std::string lower = to_lower_ascii(received[i]);
+        EXPECT(lower.starts_with("get /octo/repo/zip/feature%2fcli http/"));
+        EXPECT(lower.find("\r\ncookie:") == std::string::npos);
+        EXPECT(lower.find("\r\nauthorization:") == std::string::npos);
+        EXPECT(lower.find("\r\nreferer:") == std::string::npos);
+        EXPECT(lower.find("\r\nx-fixture-private:") == std::string::npos);
+        if (i == 0 || i == 2) EXPECT(lower.find("\r\nrange: bytes=0-0\r\n") != std::string::npos);
+        else EXPECT(lower.find("\r\nrange:") == std::string::npos);
+    }
+}
+
 void test_sites_and_torrent_parsers() {
     using namespace dlcore::protocols::sites;
     using namespace dlcore::protocols::torrent;
@@ -318,6 +729,9 @@ int main() {
     test_rate_limiter_cancel();
     test_protocols_parsers();
     test_sites_and_torrent_parsers();
+    test_github_repo_urls();
+    test_github_repo_resolution();
+    test_github_archive_download();
 
     if (g_failures > 0) {
         std::cerr << g_failures << " unit test assertions failed.\n";

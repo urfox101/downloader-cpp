@@ -5,6 +5,7 @@
 #include <array>
 #include <cctype>
 #include <charconv>
+#include <chrono>
 #include <cmath>
 #include <limits>
 #include <vector>
@@ -84,6 +85,74 @@ std::vector<std::string_view> split_path(std::string_view path) {
         i = j + 1;
     }
     return segs;
+}
+
+bool valid_github_component(std::string_view name) {
+    return !name.empty() && name != "." && name != ".." &&
+           std::ranges::all_of(name, [](char c) {
+               return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                      (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
+           });
+}
+
+bool is_github_site_route(std::string_view owner) {
+    static constexpr std::string_view kSiteRoutes[] = {
+        "about", "account", "apps", "codespaces", "collections", "contact", "copilot",
+        "customer-stories",
+        "enterprise", "events", "explore", "features", "git-guides", "issues", "join", "login",
+        "marketplace", "new", "notifications", "organizations", "orgs", "pricing",
+        "pulls", "repositories", "search", "security", "settings", "site", "sponsors", "topics",
+        "users",
+    };
+    return std::ranges::find(kSiteRoutes, to_lower_ascii(owner)) != std::end(kSiteRoutes);
+}
+
+bool valid_github_ref(std::string_view ref) {
+    if (ref.empty() || ref == "@" || ref.starts_with('/') || ref.ends_with('/') ||
+        ref.ends_with('.') || ref.find("//") != std::string_view::npos ||
+        ref.find("..") != std::string_view::npos || ref.find("@{") != std::string_view::npos ||
+        ref.find_first_of("~^:?*[\\") != std::string_view::npos ||
+        std::ranges::any_of(ref, [](unsigned char c) { return c <= 0x20 || c == 0x7f; })) {
+        return false;
+    }
+    for (const auto part : split_path(ref)) {
+        if (part.starts_with('.') || part.ends_with(".lock")) return false;
+    }
+    return true;
+}
+
+std::optional<std::string> decode_github_ref(std::string_view encoded) {
+    for (std::size_t i = encoded.find('%'); i != std::string_view::npos;
+         i = encoded.find('%', i + 3)) {
+        constexpr std::string_view kHex = "0123456789abcdefABCDEF";
+        if (i + 2 >= encoded.size() || kHex.find(encoded[i + 1]) == std::string_view::npos ||
+            kHex.find(encoded[i + 2]) == std::string_view::npos) {
+            return std::nullopt;
+        }
+    }
+    auto ref = percent_decode(encoded);
+    if (!valid_github_ref(ref)) return std::nullopt;
+    return ref;
+}
+
+std::optional<json::Value> github_api_json(
+    IHttpClient& http, std::string url, std::stop_token stop, std::string_view proxy) {
+    if (stop.stop_requested()) return std::nullopt;
+
+    HttpRequest req;
+    req.url = std::move(url);
+    req.user_agent = "Downloader-Cpp";
+    if (!proxy.empty()) req.proxy = proxy;
+    req.headers.emplace_back("Accept", "application/vnd.github+json");
+    req.connect_timeout = std::chrono::seconds(5);
+    req.read_timeout = std::chrono::seconds(8);
+    auto response = http.send(req, stop);
+    if (!response || !response.value().is_success() || !response.value().body) return std::nullopt;
+
+    constexpr std::size_t kMaxMetadata = 1024 * 1024;
+    auto body = read_body_limited(*response.value().body, kMaxMetadata, stop);
+    if (!body) return std::nullopt;
+    return json::parse(body.value()).value;
 }
 
 bool is_all_digits(std::string_view s) noexcept {
@@ -181,6 +250,130 @@ std::string radix36_double(double value) {
 }
 
 }  // namespace
+
+std::optional<GitHubRepoRef> github_repo_ref(std::string_view url) {
+    const auto parsed = parse_url(url);
+    if (!parsed || parsed->scheme != "https" || parsed->host != "github.com" ||
+        parsed->effective_port() != 443) {
+        return std::nullopt;
+    }
+    // The generic URL parser also accepts empty userinfo and bracketed authorities.
+    const auto after_scheme = url.substr(std::string_view("https://").size());
+    const auto authority = after_scheme.substr(0, after_scheme.find_first_of("/?#"));
+    if (authority.find_first_of("@[]") != std::string_view::npos) return std::nullopt;
+
+    std::string_view path = parsed->path;
+    if (!path.starts_with('/') || path.find("//") != std::string_view::npos) return std::nullopt;
+    path.remove_prefix(1);
+    if (path.ends_with('/')) path.remove_suffix(1);
+    const auto owner_end = path.find('/');
+    if (owner_end == std::string_view::npos) return std::nullopt;
+    const auto owner = path.substr(0, owner_end);
+    path.remove_prefix(owner_end + 1);
+    const auto repo_end = path.find('/');
+    auto repo = path.substr(0, repo_end);
+    if (repo.ends_with(".git")) repo.remove_suffix(4);
+    if (!valid_github_component(owner) || !valid_github_component(repo) ||
+        is_github_site_route(owner)) {
+        return std::nullopt;
+    }
+
+    GitHubRepoRef result{std::string(owner), std::string(repo), {}, {}, {}};
+    if (repo_end == std::string_view::npos) return result;
+    const auto route = path.substr(repo_end + 1);
+
+    if (route.starts_with("tree/")) {
+        auto tree = route.substr(std::string_view("tree/").size());
+        for (const std::string_view ns : {"refs/heads/", "refs/tags/"}) {
+            if (tree.starts_with(ns)) {
+                result.ref_namespace = ns;
+                tree.remove_prefix(ns.size());
+                break;
+            }
+        }
+        const auto slash = tree.find('/');
+        result.ref = decode_github_ref(tree.substr(0, slash));
+        if (result.ref && result.ref->find('/') == std::string::npos && slash != std::string_view::npos) {
+            result.tree_suffix = tree.substr(slash + 1);
+        }
+    } else if (route.starts_with("releases/tag/")) {
+        result.ref = decode_github_ref(route.substr(std::string_view("releases/tag/").size()));
+        result.ref_namespace = "refs/tags/";
+    }
+    if (!result.ref) return std::nullopt;
+    return result;
+}
+
+Result<GitHubRepoResolved> resolve_github_repo(
+    IHttpClient& http, std::string_view url, std::string_view api_base,
+    std::stop_token stop, std::string_view proxy) {
+    using Resolution = Result<GitHubRepoResolved>;
+    if (stop.stop_requested()) return Resolution::err("cancelled");
+
+    const auto repo = github_repo_ref(url);
+    if (!repo) return Resolution::err("invalid GitHub repository URL");
+    const std::string repo_path = repo->owner + "/" + repo->repo;
+    auto ref = repo->ref;
+    std::string_view qualifier = repo->ref_namespace;
+    if (!ref || !repo->tree_suffix.empty()) {
+        std::string api_url(api_base);
+        if (!api_url.ends_with('/')) api_url += '/';
+        api_url += "repos/" + repo_path;
+
+        if (!ref) {
+            const auto metadata = github_api_json(http, api_url, stop, proxy);
+            const auto* branch = metadata ? metadata->get("default_branch") : nullptr;
+            const auto name = branch ? branch->as_string() : std::nullopt;
+            if (name && valid_github_ref(*name)) {
+                ref = std::string(*name);
+                qualifier = "refs/heads/";
+            }
+        } else {
+            // Only literal slashes are ambiguous. Look up longer refs with the same prefix
+            // and require a path boundary so e.g. "topic/x" cannot match "topic/xyz".
+            const std::string path = *ref + "/" + percent_decode(repo->tree_suffix);
+            const std::string prefix = percent_encode_filename(*ref + "/");
+            for (const std::string_view ns : {"refs/heads/", "refs/tags/"}) {
+                if (!repo->ref_namespace.empty() && ns != repo->ref_namespace) continue;
+                const auto matches = github_api_json(
+                    http, api_url + "/git/matching-refs/" + std::string(ns.substr(5)) + prefix,
+                    stop, proxy);
+                if (stop.stop_requested()) return Resolution::err("cancelled");
+                const auto* refs = matches ? matches->as_array() : nullptr;
+                if (!refs) {
+                    return Resolution::err(
+                        "GitHub ref lookup failed. Use a tree URL with just the branch or tag, "
+                        "encoding any slashes in the ref as %2F.");
+                }
+                for (const auto& entry : *refs) {
+                    const auto* field = entry.get("ref");
+                    const auto full = field ? field->as_string() : std::nullopt;
+                    if (!full || !full->starts_with(ns)) continue;
+                    const auto candidate = full->substr(ns.size());
+                    if (candidate.size() > ref->size() && path.starts_with(candidate) &&
+                        (path.size() == candidate.size() || path[candidate.size()] == '/') &&
+                        valid_github_ref(candidate)) {
+                        ref = std::string(candidate);
+                        qualifier = ns;
+                    }
+                }
+            }
+        }
+    }
+
+    if (stop.stop_requested()) return Resolution::err("cancelled");
+    if (!ref) {
+        return Resolution::ok(
+            {"https://github.com/" + repo_path + "/archive/HEAD.zip", repo->repo + ".zip"});
+    }
+
+    std::string name = *ref;
+    std::replace(name.begin(), name.end(), '/', '-');
+    return Resolution::ok(
+        {"https://codeload.github.com/" + repo_path + "/zip/" + std::string(qualifier) +
+             percent_encode_filename(*ref),
+         repo->repo + "-" + name + ".zip"});
+}
 
 std::optional<std::string> youtube_video_id(std::string_view url) {
     const auto parsed = parse_url(url);
