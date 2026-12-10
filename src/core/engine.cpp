@@ -361,16 +361,25 @@ Outcome download_task(Task& task, std::mutex& task_mu, const EngineCtx& ctx) {
         raw_kind = task.kind;
     }
 
+    // A request cut short by pause() fails with an error, which must not replace the
+    // Paused status that pause() has set.
+    auto fail_or_pause = [&](const std::string& error) {
+        std::lock_guard lock(task_mu);
+        if (ctx.stop.stop_requested()) {
+            task.status = Status::Paused;
+            return Outcome::Paused;
+        }
+        task.status = Status::Error;
+        task.error = error;
+        return Outcome::Failed;
+    };
+
     bool github_archive = false;
     // Built-in site auto-resolution for GUI, Manager, and CLI tasks.
     if (protocols::sites::facebook_reel_id(raw_url)) {
-        auto fb = protocols::sites::resolve_facebook_reel(*ctx.http, raw_url, raw_cookie, {}, ctx.stop);
-        if (!fb) {
-            std::lock_guard lock(task_mu);
-            task.status = Status::Error;
-            task.error = fb.error();
-            return Outcome::Failed;
-        }
+        auto fb = protocols::sites::resolve_facebook_reel(
+            *ctx.http, raw_url, raw_cookie, {}, ctx.stop, ctx.proxy);
+        if (!fb) return fail_or_pause(fb.error());
         std::lock_guard lock(task_mu);
         task.resolved_url = fb.value().url;
         if (fb.value().sd_url) task.module_mirrors.push_back(*fb.value().sd_url);
@@ -381,13 +390,9 @@ Outcome download_task(Task& task, std::mutex& task_mu, const EngineCtx& ctx) {
         if (!task.user_agent) task.user_agent = fb.value().user_agent;
     } else if (protocols::sites::youtube_video_id(raw_url)) {
         auto yt = protocols::sites::resolve_youtube(
-            *ctx.http, raw_url, raw_kind == DownloadKind::Audio, "https://www.youtube.com/", ctx.stop);
-        if (!yt) {
-            std::lock_guard lock(task_mu);
-            task.status = Status::Error;
-            task.error = yt.error();
-            return Outcome::Failed;
-        }
+            *ctx.http, raw_url, raw_kind == DownloadKind::Audio, "https://www.youtube.com/", ctx.stop,
+            ctx.proxy);
+        if (!yt) return fail_or_pause(yt.error());
         std::lock_guard lock(task_mu);
         if (yt.value().progressive) task.resolved_url = yt.value().progressive->url;
         else if (yt.value().audio) task.resolved_url = yt.value().audio->url;
@@ -398,13 +403,9 @@ Outcome download_task(Task& task, std::mutex& task_mu, const EngineCtx& ctx) {
         }
         if (!task.user_agent) task.user_agent = yt.value().user_agent;
     } else if (protocols::sites::x_status_id(raw_url)) {
-        auto xv = protocols::sites::resolve_x(*ctx.http, raw_url, "https://cdn.syndication.twimg.com/", ctx.stop);
-        if (!xv) {
-            std::lock_guard lock(task_mu);
-            task.status = Status::Error;
-            task.error = xv.error();
-            return Outcome::Failed;
-        }
+        auto xv = protocols::sites::resolve_x(
+            *ctx.http, raw_url, "https://cdn.syndication.twimg.com/", ctx.stop, ctx.proxy);
+        if (!xv) return fail_or_pause(xv.error());
         std::lock_guard lock(task_mu);
         task.resolved_url = xv.value().url;
         if (!task.suggested_name && xv.value().title) {
@@ -433,6 +434,7 @@ Outcome download_task(Task& task, std::mutex& task_mu, const EngineCtx& ctx) {
     } else if (ctx.modules) {
         // Built-in site resolvers above take precedence over resolver modules.
         if (auto prepared = ctx.modules->prepare(task, task_mu, ctx.stop); !prepared) {
+            if (ctx.stop.stop_requested()) return fail_or_pause(prepared.error());
             std::lock_guard lock(task_mu);
             task.status = Status::Error;
             task.error = prepared.error();
@@ -485,10 +487,7 @@ Outcome download_task(Task& task, std::mutex& task_mu, const EngineCtx& ctx) {
         if (!probe_res) {
             if (!is_mirror) primary_error = probe_res.error();
             if (!mirror_worthy(probe_res.error())) {
-                std::lock_guard lock(task_mu);
-                task.status = Status::Error;
-                task.error = primary_error.empty() ? probe_res.error() : primary_error;
-                return Outcome::Failed;
+                return fail_or_pause(primary_error.empty() ? probe_res.error() : primary_error);
             }
             continue;
         }
@@ -702,6 +701,27 @@ Outcome download_task(Task& task, std::mutex& task_mu, const EngineCtx& ctx) {
                         worker_stop.request_stop();
                         break;
                     }
+                    if (use_range) {
+                        // The body is written at cur_pos, so the server must send the range
+                        // that starts there (it may send less than asked; the rest is
+                        // requested again) of a representation of the probed size.
+                        const auto cr_headers = r.all_headers("content-range");
+                        const auto cr = cr_headers.size() == 1 ? parse_content_range(cr_headers[0])
+                                                               : std::optional<ContentRange>{};
+                        std::string bad_range;
+                        if (cr && cr->total && total_size && *cr->total != *total_size) {
+                            bad_range = "the file changed on the server";
+                        } else if (!cr || cr->start != cur_pos || cr->end >= cur_end) {
+                            bad_range = "http error: unexpected Content-Range in a ranged response";
+                        }
+                        if (!bad_range.empty()) {
+                            std::lock_guard el(err_mu);
+                            if (worker_err.empty()) worker_err = bad_range;
+                            failed.store(true, std::memory_order_release);
+                            worker_stop.request_stop();
+                            break;
+                        }
+                    }
 
                     bool progressed = false;
                     bool stream_error = false;
@@ -742,7 +762,19 @@ Outcome download_task(Task& task, std::mutex& task_mu, const EngineCtx& ctx) {
                                 std::lock_guard lock(task_mu);
                                 task.segments[*seg_idx].end = cur_pos;
                                 task.total = cur_pos;
+                                break;
                             }
+                            // The body ended before the bytes this segment still needs.
+                            // After some bytes of a ranged response that is a shorter range
+                            // than requested (allowed): the rest is requested again at once.
+                            // Otherwise it is a failed read, retried with backoff and counted
+                            // against the retry limit: a server answering with an empty
+                            // body used to be re-requested in a tight loop forever, and
+                            // without Range the next response (which starts at byte 0) was
+                            // written at cur_pos. The retry now restarts at byte 0.
+                            if (use_range && progressed) break;
+                            stream_error = true;
+                            stream_err_msg = "network error: connection closed before the expected end of data";
                             break;
                         }
 
@@ -895,10 +927,7 @@ Outcome download_task(Task& task, std::mutex& task_mu, const EngineCtx& ctx) {
         return Outcome::Completed;
     }
 
-    std::lock_guard lock(task_mu);
-    task.status = Status::Error;
-    task.error = primary_error.empty() ? "all download sources failed" : primary_error;
-    return Outcome::Failed;
+    return fail_or_pause(primary_error.empty() ? "all download sources failed" : primary_error);
 }
 
 }  // namespace dlcore
