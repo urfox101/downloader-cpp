@@ -118,7 +118,10 @@ def check_remote_control(dlxctl, origin_port, download_dir):
                 raise RuntimeError(f"wrong token: exit {code} {body!r}")
 
             remote_dir = str(Path(download_dir, "remote"))
-            code, body = ctl("add", f"http://127.0.0.1:{origin_port}/payload.bin", "-d", remote_dir, "--unique")
+            # Added paused: a loopback download can finish before the next command starts,
+            # and a finished download no longer counts as a duplicate.
+            code, body = ctl("add", f"http://127.0.0.1:{origin_port}/payload.bin", "-d", remote_dir,
+                             "--unique", "--paused")
             if code != 0:
                 raise RuntimeError(f"remote add failed: exit {code} {body!r}")
             task_id = str(body["data"]["id"])
@@ -126,6 +129,10 @@ def check_remote_control(dlxctl, origin_port, download_dir):
             code, body = ctl("add", f"http://127.0.0.1:{origin_port}/payload.bin", "--unique")
             if code != 6:
                 raise RuntimeError(f"duplicate add: exit {code} {body!r}")
+
+            code, body = ctl("start", task_id)
+            if code != 0:
+                raise RuntimeError(f"remote start failed: exit {code} {body!r}")
 
             code, body = ctl("wait", task_id, "--timeout", "45")
             if code != 0:
