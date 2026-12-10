@@ -1612,12 +1612,65 @@ void test_limiter_cancel_and_concurrency() {
     }
 }
 
-// COUNTEREXAMPLE (limiter.cpp:45-54): set_rate() calls cv_.notify_all() "to wake sleepers", but the
-// wait predicate in sleep_cancellable only checks stop_requested(), so a woken thread goes straight
-// back to sleep for the remainder of its ORIGINAL wait. Raising or removing a limit while a
-// worker is sleeping off a large debt has no effect until that sleep ends.
+// REGRESSION (was a COUNTEREXAMPLE): set_rate() called cv_.notify_all() "to wake sleepers", but
+// the wait predicate in sleep_cancellable only checked stop_requested(), so a woken thread went
+// straight back to sleep for the remainder of its ORIGINAL wait. Raising or removing a limit
+// while a worker was sleeping off a large debt had no effect until that sleep ended.
 // Minimal input: rate 100 B/s, acquire(10000) (about 100 s), then set_rate(0) after 100 ms.
-void known_limiter_set_rate_does_not_wake() {
+// The sleep now ends on a rate change and the bytes are charged again at the new rate; the
+// same holds for acquire_dual when either limiter changes (the case the engine uses).
+void test_limiter_set_rate_wakes_sleepers() {
+    {
+        // Raising the limit: 10000 B at 100 B/s (100 s) re-charged at 1 MB/s (10 ms).
+        RateLimiter lim(100);
+        std::stop_source safety;
+        std::atomic<bool> done{false};
+        std::thread t([&] {
+            (void)lim.acquire(10000, safety.get_token());
+            done = true;
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        lim.set_rate(1'000'000);
+        const auto t0 = Clock::now();
+        while (!done.load() && Clock::now() - t0 < std::chrono::seconds(2)) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        const bool woke = done.load();
+        safety.request_stop();
+        t.join();
+        PT_CHECK_MSG(woke, "a sleeper was not released by raising the rate within 2 s");
+    }
+    for (const bool change_global : {false, true}) {
+        RateLimiter local(change_global ? 0 : 100), global(change_global ? 100 : 0);
+        std::stop_source safety;
+        std::atomic<int> result{-1};
+        std::thread t([&] { result = RateLimiter::acquire_dual(local, global, 10000, safety.get_token()) ? 1 : 0; });
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        (change_global ? global : local).set_rate(0);
+        const auto t0 = Clock::now();
+        while (result.load() < 0 && Clock::now() - t0 < std::chrono::seconds(2)) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        const int got = result.load();
+        safety.request_stop();
+        t.join();
+        PT_CHECK_MSG(got == 1, "acquire_dual not released by set_rate(0) on the " << (change_global ? "global" : "local") << " limiter");
+    }
+    {
+        // Lowering the limit is re-evaluated too: the sleeper keeps waiting.
+        RateLimiter lim(1'000'000);
+        (void)lim.reserve(200'000);  // a debt of about 0.18 s
+        std::stop_source ss;
+        std::atomic<bool> done{false};
+        std::thread t([&] {
+            (void)lim.acquire(200'000, ss.get_token());
+            done = true;
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        lim.set_rate(1000);  // now 200 s
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        const bool finished_early = done.load();
+        ss.request_stop();
+        t.join();
+        PT_CHECK_MSG(!finished_early, "lowering the rate did not lengthen the wait");
+    }
+    // The original minimal input.
     RateLimiter lim(100);
     std::stop_source safety;
     std::atomic<bool> done{false};
@@ -1635,13 +1688,26 @@ void known_limiter_set_rate_does_not_wake() {
     PT_CHECK_MSG(woke, "a sleeper was not woken by set_rate(0) within 2 s");
 }
 
-// COUNTEREXAMPLE (limiter.cpp:41-42): the wait is converted with duration_cast<nanoseconds>(
+// REGRESSION (was a COUNTEREXAMPLE on x86): the wait was converted with duration_cast<nanoseconds>(
 // duration<double>), which overflows (undefined behaviour; INT64_MIN on x86-64) once
-// bytes/rate exceeds 9.2e9 s. reserve(2^63) at 1 byte/s returns a NEGATIVE wait.
-void known_limiter_overflow() {
+// bytes/rate exceeds 9.2e9 s. reserve(2^63) at 1 byte/s returned a NEGATIVE wait. It now
+// saturates at Duration::max(), and a sleeper on such a wait can still be stopped.
+void test_limiter_overflow() {
     RateLimiter lim(1);
     const auto w = lim.reserve(1ULL << 63);
     PT_CHECK_MSG(w > RateLimiter::Duration::zero(), "reserve(2^63) at 1 B/s returned " << w.count() << " ns");
+    PT_CHECK(w == RateLimiter::Duration::max());
+    {
+        RateLimiter huge(1);
+        std::stop_source ss;
+        std::atomic<int> result{-1};
+        std::thread t([&] { result = huge.acquire(kU64Max, ss.get_token()) ? 1 : 0; });
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        PT_CHECK_MSG(result.load() == -1, "a saturated wait returned at once");
+        ss.request_stop();
+        t.join();
+        PT_CHECK(result.load() == 0);
+    }
     pt::for_all("wait never negative", [](Rng& r) { return std::make_pair(r.in(1, 1000), pt::gen_u64(r)); },
                 [](const std::pair<std::uint64_t, std::uint64_t>& p) -> std::string {
                     RateLimiter l(p.first);
@@ -1936,14 +2002,8 @@ int main(int argc, char** argv) {
     s.test("limiter.token_bucket_bound", test_limiter_bound);
     s.test("limiter.burst_cap_and_set_rate", test_limiter_burst_and_set_rate);
     s.test("limiter.cancel_and_concurrent_set_rate", test_limiter_cancel_and_concurrency);
-#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
-    constexpr bool kFloatOverflowWraps = true;
-#else
-    constexpr bool kFloatOverflowWraps = false;
-#endif
-    s.known_bug_if(kFloatOverflowWraps, "limiter.reserve_overflow", "limiter.cpp:44-46 duration_cast overflow", known_limiter_overflow);
-
-    s.known_bug("limiter.set_rate_wakes_sleepers", "limiter.cpp:45-54 wait predicate ignores rate changes", known_limiter_set_rate_does_not_wake);
+    s.test("limiter.reserve_overflow", test_limiter_overflow);
+    s.test("limiter.set_rate_wakes_sleepers", test_limiter_set_rate_wakes_sleepers);
     s.test("segments.plan_partition", test_plan_segments);
     s.test("segments.claim_state_machine", test_claim_segment_state_machine);
     s.test("segments.coverage_exhaustive", test_verify_segment_coverage_exhaustive);
