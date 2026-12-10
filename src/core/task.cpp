@@ -48,8 +48,13 @@ std::uint64_t Task::downloaded() const noexcept {
 }
 
 std::string Task::display_name() const {
-    if (!file_name.empty()) return file_name;
-    if (suggested_name && !suggested_name->empty()) return *suggested_name;
+    // Every source of a name (server headers, the remote API, the browser extension, an
+    // imported or persisted queue, a resolver module) is untrusted, and final_path(),
+    // part_path() and Manager::remove(id, true) join this to `dir`: the result must be a
+    // single path component. sanitize_filename is idempotent, so names the engine has
+    // already resolved come back unchanged.
+    if (!file_name.empty()) return sanitize_filename(file_name);
+    if (suggested_name && !suggested_name->empty()) return sanitize_filename(*suggested_name);
     return name_from_url(url);
 }
 

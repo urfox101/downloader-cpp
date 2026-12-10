@@ -75,26 +75,30 @@ struct GitHubRepoResolved {
 [[nodiscard]] std::optional<std::string> facebook_reel_id(std::string_view url);
 [[nodiscard]] std::optional<GitHubRepoRef> github_repo_ref(std::string_view url);
 
-// Online resolvers (injectable base URL for deterministic loopback tests)
+// Online resolvers (injectable base URL for deterministic loopback tests). `proxy` is the
+// configured proxy (empty: none); every request a resolver makes goes through it.
 [[nodiscard]] Result<YouTubeResolved> resolve_youtube(
     IHttpClient& http,
     std::string_view url,
     bool audio_only = false,
     std::string_view api_base = "https://www.youtube.com/",
-    std::stop_token stop = {});
+    std::stop_token stop = {},
+    std::string_view proxy = {});
 
 [[nodiscard]] Result<XResolved> resolve_x(
     IHttpClient& http,
     std::string_view url,
     std::string_view syndication_base = "https://cdn.syndication.twimg.com/",
-    std::stop_token stop = {});
+    std::stop_token stop = {},
+    std::string_view proxy = {});
 
 [[nodiscard]] Result<FacebookResolved> resolve_facebook_reel(
     IHttpClient& http,
     std::string_view url,
     std::optional<std::string> cookie = std::nullopt,
     std::string_view fetch_url_override = {},
-    std::stop_token stop = {});
+    std::stop_token stop = {},
+    std::string_view proxy = {});
 
 [[nodiscard]] Result<GitHubRepoResolved> resolve_github_repo(
     IHttpClient& http,

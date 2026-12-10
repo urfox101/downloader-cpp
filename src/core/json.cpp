@@ -1,4 +1,5 @@
 #include "dlcore/json.hpp"
+#include "dlcore/util.hpp"
 
 #include <cctype>
 #include <charconv>
@@ -112,9 +113,19 @@ private:
         while (pos_ < in_.size()) {
             // Take the run of plain characters up to the next quote, backslash or
             // control character in one append instead of one push_back per byte.
+            // A byte >= 0x80 that is not part of well-formed UTF-8 ends the run and is
+            // decoded as U+FFFD, so every string this parser returns is valid UTF-8.
+            // (Not rejected: older versions wrote such bytes unchanged into
+            // downloads.json, and those files must still load.)
             std::size_t run = pos_;
             while (run < in_.size()) {
                 const unsigned char rc = static_cast<unsigned char>(in_[run]);
+                if (rc >= 0x80) {
+                    const std::size_t len = utf8_sequence_length(in_, run);
+                    if (len == 0) break;
+                    run += len;
+                    continue;
+                }
                 if (rc == '"' || rc == '\\' || rc < 0x20) break;
                 ++run;
             }
@@ -126,6 +137,10 @@ private:
             const unsigned char c = static_cast<unsigned char>(in_[pos_++]);
             if (c == '"') {
                 return ParseResult{Value(std::move(out)), {}};
+            }
+            if (c >= 0x80) {
+                out += "\xEF\xBF\xBD";
+                continue;
             }
             if (c < 0x20) {
                 return ParseResult{std::nullopt, "unescaped control character in JSON string"};
@@ -152,14 +167,24 @@ private:
                     if (!u1) return ParseResult{std::nullopt, "invalid \\u escape"};
                     std::uint32_t cp = *u1;
                     if (cp >= 0xD800 && cp <= 0xDBFF) {
+                        // A high surrogate combines with an immediately following low
+                        // surrogate escape. Otherwise it is lone, and the next escape (if
+                        // any) is left for the main loop.
+                        bool paired = false;
                         if (pos_ + 2 <= in_.size() && in_[pos_] == '\\' && in_[pos_ + 1] == 'u') {
+                            const std::size_t save = pos_;
                             pos_ += 2;
                             const auto u2 = parse_hex4();
-                            if (!u2 || *u2 < 0xDC00 || *u2 > 0xDFFF) {
-                                return ParseResult{std::nullopt, "invalid surrogate pair"};
+                            if (u2 && *u2 >= 0xDC00 && *u2 <= 0xDFFF) {
+                                cp = 0x10000U + (((cp - 0xD800U) << 10) | (*u2 - 0xDC00U));
+                                paired = true;
+                            } else {
+                                pos_ = save;
                             }
-                            cp = 0x10000U + (((cp - 0xD800U) << 10) | (*u2 - 0xDC00U));
                         }
+                        if (!paired) cp = 0xFFFD;
+                    } else if (cp >= 0xDC00 && cp <= 0xDFFF) {
+                        cp = 0xFFFD;  // lone low surrogate
                     }
                     append_utf8(out, cp);
                     break;
@@ -171,30 +196,47 @@ private:
         return ParseResult{std::nullopt, "unterminated JSON string"};
     }
 
+    std::size_t skip_digits() noexcept {
+        const std::size_t start = pos_;
+        while (pos_ < in_.size() && in_[pos_] >= '0' && in_[pos_] <= '9') ++pos_;
+        return pos_ - start;
+    }
+
     ParseResult parse_number() {
+        // RFC 8259: -? ( 0 | [1-9][0-9]* ) ( . [0-9]+ )? ( [eE] [+-]? [0-9]+ )?
+        // Whatever follows the number is left to the caller, so "01" or "1.5.2" fail as
+        // trailing characters. Every number dump() ever wrote (std::to_chars integers,
+        // ostream precision-15 doubles such as 0.3, 1e+20, 1.5e-07, -0) fits this grammar.
         const std::size_t start = pos_;
         bool is_float = false;
         bool is_neg = false;
         if (consume('-')) is_neg = true;
-        while (pos_ < in_.size() && std::isdigit(static_cast<unsigned char>(in_[pos_]))) ++pos_;
+        if (pos_ < in_.size() && in_[pos_] == '0') {
+            ++pos_;
+        } else if (skip_digits() == 0) {
+            return ParseResult{std::nullopt, "invalid number"};
+        }
         if (pos_ < in_.size() && in_[pos_] == '.') {
             is_float = true;
             ++pos_;
-            while (pos_ < in_.size() && std::isdigit(static_cast<unsigned char>(in_[pos_]))) ++pos_;
+            if (skip_digits() == 0) return ParseResult{std::nullopt, "invalid number"};
         }
         if (pos_ < in_.size() && (in_[pos_] == 'e' || in_[pos_] == 'E')) {
             is_float = true;
             ++pos_;
             if (pos_ < in_.size() && (in_[pos_] == '+' || in_[pos_] == '-')) ++pos_;
-            while (pos_ < in_.size() && std::isdigit(static_cast<unsigned char>(in_[pos_]))) ++pos_;
+            if (skip_digits() == 0) return ParseResult{std::nullopt, "invalid number"};
         }
         const std::string_view token = in_.substr(start, pos_ - start);
         if (is_float) {
-            try {
-                return ParseResult{Value(std::stod(std::string(token))), {}};
-            } catch (...) {
+            // from_chars accepts exactly this grammar for the token, never throws, and
+            // reports out-of-range values (1e400) instead of returning infinity.
+            double d = 0.0;
+            const auto [ptr, ec] = std::from_chars(token.data(), token.data() + token.size(), d);
+            if (ec != std::errc() || ptr != token.data() + token.size() || !std::isfinite(d)) {
                 return ParseResult{std::nullopt, "invalid float number"};
             }
+            return ParseResult{Value(d), {}};
         }
         if (is_neg) {
             std::int64_t v = 0;
@@ -264,13 +306,29 @@ void escape_string(std::string& out, std::string_view s) {
     out.push_back('"');
     std::size_t i = 0;
     while (i < s.size()) {
-        // Copy the run of characters that need no escaping in one append.
+        // Copy the run of characters that need no escaping in one append. A byte that is
+        // not part of well-formed UTF-8 ends the run and is written as U+FFFD, so the
+        // output is always valid JSON text.
         std::size_t j = i;
-        while (j < s.size() && !needs_escape(static_cast<unsigned char>(s[j]))) ++j;
+        while (j < s.size()) {
+            const unsigned char rc = static_cast<unsigned char>(s[j]);
+            if (rc < 0x80) {
+                if (needs_escape(rc)) break;
+                ++j;
+            } else {
+                const std::size_t len = utf8_sequence_length(s, j);
+                if (len == 0) break;
+                j += len;
+            }
+        }
         out.append(s.data() + i, j - i);
         if (j == s.size()) break;
         const unsigned char c = static_cast<unsigned char>(s[j]);
         i = j + 1;
+        if (c >= 0x80) {
+            out += "\xEF\xBF\xBD";
+            continue;
+        }
         switch (c) {
             case '"': out += "\\\""; break;
             case '\\': out += "\\\\"; break;
@@ -314,9 +372,16 @@ void dump_impl(std::string& out, const Value& v, int indent, int level) {
         if (!std::isfinite(*d)) {
             out += "null";
         } else {
-            std::ostringstream oss;
-            oss << std::setprecision(15) << *d;
-            out += oss.str();
+            // Shortest text that reads back as the same double (15 significant digits
+            // wrote 0.1 + 0.2 as 0.3). Text without '.' or an exponent ("-0", "3",
+            // "-52034494430867963904") would read back as an integer, or not at all when
+            // it exceeds 64 bits, so it gets ".0".
+            char buf[40];
+            const auto [end, ec] = std::to_chars(buf, buf + sizeof(buf), *d);
+            (void)ec;  // 40 bytes hold any shortest double
+            const std::string_view text(buf, static_cast<std::size_t>(end - buf));
+            out += text;
+            if (text.find_first_of(".eE") == std::string_view::npos) out += ".0";
         }
     } else if (const auto* s = std::get_if<std::string>(&v.data)) {
         escape_string(out, *s);

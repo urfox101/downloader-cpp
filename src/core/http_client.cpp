@@ -168,6 +168,8 @@ std::optional<ContentRange> parse_content_range(std::string_view header) {
     if (total_part != "*") {
         std::uint64_t t = 0;
         if (!parse_u64(total_part, t)) return std::nullopt;
+        // RFC 9110 14.4: last-pos < complete-length ("bytes 5-9/7" is invalid).
+        if (cr.end >= t) return std::nullopt;
         cr.total = t;
     }
     return cr;
@@ -211,6 +213,24 @@ Result<std::string> read_body_limited(
 // ================= Platform Native HTTP Client =================
 namespace {
 
+// Header values are written as "Name: value\r\n" lines, so a CR, LF or NUL in one would
+// end the line and inject request headers; such a request is refused outright.
+std::optional<std::string> header_injection_error(const HttpRequest& req) {
+    auto bad = [](std::string_view v) { return v.find_first_of(std::string_view("\r\n\0", 3)) != std::string_view::npos; };
+    for (const auto& [name, value] : {std::pair{"User-Agent", &req.user_agent}, std::pair{"Referer", &req.referer},
+                                      std::pair{"Cookie", &req.cookie}, std::pair{"Authorization", &req.authorization},
+                                      std::pair{"Range", &req.range}, std::pair{"If-Range", &req.if_range},
+                                      std::pair{"Content-Type", &req.content_type}}) {
+        if (value->has_value() && bad(**value)) return std::string("invalid header value: control character in ") + name;
+    }
+    for (const auto& [k, v] : req.headers) {
+        if (bad(k) || bad(v) || k.find(':') != std::string::npos) {
+            return "invalid header value: control character in " + k;
+        }
+    }
+    return std::nullopt;
+}
+
 #ifdef _WIN32
 
 struct WinHttpDeleter {
@@ -250,6 +270,7 @@ private:
 class WinHttpClient final : public IHttpClient {
 public:
     Result<HttpResponse> send(const HttpRequest& req, std::stop_token stop) override {
+        if (auto bad = header_injection_error(req)) return Result<HttpResponse>::err(std::move(*bad));
         auto cur_url = parse_url(req.url);
         if (!cur_url) return Result<HttpResponse>::err("invalid url: " + req.url);
         const ParsedUrl initial_url = *cur_url;
@@ -620,6 +641,7 @@ private:
 class PosixOpenSslHttpClient final : public IHttpClient {
 public:
     Result<HttpResponse> send(const HttpRequest& req, std::stop_token stop) override {
+        if (auto bad = header_injection_error(req)) return Result<HttpResponse>::err(std::move(*bad));
         auto cur_url = parse_url(req.url);
         if (!cur_url) return Result<HttpResponse>::err("invalid url: " + req.url);
         const ParsedUrl initial_url = *cur_url;

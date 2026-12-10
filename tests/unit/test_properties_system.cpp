@@ -121,12 +121,14 @@ void test_task_basics() {
     }, 0.5);
 }
 
-// COUNTEREXAMPLE (task.cpp display_name()/final_path()): while file_name is empty the name comes
-// from suggested_name verbatim, and final_path()/part_path() join it to `dir`. suggested_name is
+// REGRESSION (was a COUNTEREXAMPLE, severity: data loss): while file_name was empty the name came
+// from suggested_name verbatim, and final_path()/part_path() joined it to `dir`. suggested_name is
 // filled from the remote API ("name"), the browser extension ("filename") and queue imports, none of
-// which sanitise it. "../../victim.txt" or an absolute path escapes `dir`; Manager::remove(id, true)
-// deletes final_path(), i.e. an arbitrary file the user account can write. Severity: data loss.
-void known_task_path_escape() {
+// which sanitised it. "../../victim.txt" or an absolute path escaped `dir`; Manager::remove(id, true)
+// deleted final_path(), i.e. an arbitrary file the user account can write. display_name() now
+// sanitises file_name and suggested_name, so the same holds for a hostile name loaded from a
+// queue file (task_from_json) as for one set directly.
+void test_task_path_containment() {
     namespace fs = std::filesystem;
     Task t;
     t.dir = fs::path("base") / "dl";
@@ -143,6 +145,30 @@ void known_task_path_escape() {
         }
         return {};
     });
+    pt::for_all("queue-file names stay inside dir", [](Rng& r) { return pt::gen_hostile_name(r); }, [](const std::string& name) -> std::string {
+        // A downloads.json entry as an attacker (or an imported queue) could write it.
+        json::Object o;
+        o["id"] = std::uint64_t{7};
+        o["url"] = std::string("http://h/x");
+        o["dir"] = std::string("base/dl");
+        o["file_name"] = name;
+        o["suggested_name"] = name;
+        Task t = task_from_json(json::Value(std::move(o)));
+        for (int pass = 0; pass < 2; ++pass) {
+            for (const auto& p : {t.final_path(), t.part_path()}) {
+                if (p.parent_path().lexically_normal() != t.dir.lexically_normal()) return "escapes to " + p.string();
+            }
+            t.file_name.clear();  // second pass: the name comes from suggested_name
+        }
+        return {};
+    });
+    for (const char* hostile : {"C:\\Windows\\win.ini", "\\\\server\\share\\x", "/etc/passwd", "a.txt:stream", "D:x", "..", "CON"}) {
+        Task t;
+        t.dir = std::filesystem::path("base") / "dl";
+        t.url = "http://h/x";
+        t.file_name = hostile;
+        PT_CHECK_MSG(t.final_path().parent_path().lexically_normal() == t.dir.lexically_normal(), hostile << " -> " << t.final_path().string());
+    }
 }
 
 struct TaskCase {
@@ -207,11 +233,29 @@ std::string diff_tasks(const Task& a, const Task& b) {
 void test_task_json_roundtrip() {
     pt::for_all("task json round trip", [](Rng& r) { return gen_task(r); }, [](const TaskCase& c) -> std::string {
         const std::string text = json::dump_compact(task_to_json(c.t, false));
+        if (!valid_utf8(text)) return "dump is not valid UTF-8";
         const auto parsed = json::parse(text);
         if (!parsed) return "dump not parseable";
         const Task back = task_from_json(*parsed.value);
-        if (const auto d = diff_tasks(c.t, back); !d.empty()) return "state: " + d;
+        // JSON text is UTF-8: a string field with ill-formed bytes is written with U+FFFD in
+        // their place (json.hpp), so it comes back repaired; valid fields come back unchanged.
+        // (This test used to expect invalid bytes to survive, i.e. the invalid JSON text.)
+        Task want = c.t;
+        want.url = to_valid_utf8(want.url);
+        want.file_name = to_valid_utf8(want.file_name);
+        if (want.etag) want.etag = to_valid_utf8(*want.etag);
+        if (want.referer) want.referer = to_valid_utf8(*want.referer);
+        if (want.suggested_name) want.suggested_name = to_valid_utf8(*want.suggested_name);
+        for (auto& m : want.mirrors) m = to_valid_utf8(m);
+        if (const auto d = diff_tasks(want, back); !d.empty()) return "state: " + d;
         return {};
+    }, 2.0);
+    // The queue writer (save_now) must emit exactly dump_compact(task_to_json(t)), including the
+    // U+FFFD repair of invalid UTF-8 (both go through json::append_quoted / escape_string).
+    pt::for_all("append_task_state_json == dump_compact(task_to_json)", [](Rng& r) { return gen_task(r); }, [](const TaskCase& c) -> std::string {
+        std::string fast;
+        append_task_state_json(fast, c.t);
+        return fast == json::dump_compact(task_to_json(c.t, false)) ? std::string() : "the two queue writers differ";
     }, 2.0);
     pt::for_all("secrets not persisted", [](Rng& r) { return gen_task(r); }, [](const TaskCase& c) -> std::string {
         Task t = c.t;
@@ -245,6 +289,25 @@ Settings gen_settings(Rng& r) {
     s.conflict = static_cast<ConflictPolicy>(r.below(3));
     s.remote.enabled = r.coin();
     s.remote.token = pt::gen_alnum(r, 40);
+    s.remote.bind = "127.0.0.1:" + std::to_string(r.in(1024, 65535));
+    s.retries = static_cast<std::uint32_t>(r.in(0, 20));
+    s.category_folders = r.coin();
+    s.watch_clipboard = r.coin();
+    s.clipboard_auto_download = r.coin();
+    s.launch_at_login = r.coin();
+    s.auto_verify = r.coin();
+    if (r.coin()) s.language = pt::gen_utf8(r, 6, false);
+    if (r.coin()) s.download_dir = path_from_utf8("dl/\xC3\xA9t\xC3\xA9-" + pt::gen_alnum(r, 4) + "x");
+    s.traffic_mode = static_cast<TrafficMode>(r.below(4));
+    s.traffic_presets = {pt::gen_u64(r), pt::gen_u64(r), pt::gen_u64(r)};
+    for (std::size_t n = r.below(3); n > 0; --n) {
+        FolderRule fr;
+        for (std::size_t k = r.below(4); k > 0; --k) fr.extensions.push_back(pt::gen_alnum(r, 4) + "x");
+        fr.folder = path_from_utf8("rules/" + pt::gen_utf8(r, 6, false) + "f");
+        s.folder_rules.push_back(std::move(fr));
+    }
+    s.modules.enabled = r.coin();
+    if (r.coin()) s.modules.approved["mod-" + pt::gen_from(r, "abcxyz019-", 5)] = std::string(64, 'a');
     return s;
 }
 
@@ -261,7 +324,19 @@ std::string diff_settings(const Settings& a, const Settings& b) {
     if (a.proxy != b.proxy) return "proxy";
     if (a.schedule.enabled != b.schedule.enabled || a.schedule.start != b.schedule.start || a.schedule.stop != b.schedule.stop) return "schedule";
     if (a.conflict != b.conflict) return "conflict";
-    if (a.remote.enabled != b.remote.enabled || a.remote.token != b.remote.token) return "remote";
+    if (a.remote.enabled != b.remote.enabled || a.remote.token != b.remote.token || a.remote.bind != b.remote.bind) return "remote";
+    if (a.retries != b.retries) return "retries";
+    if (a.category_folders != b.category_folders || a.watch_clipboard != b.watch_clipboard ||
+        a.clipboard_auto_download != b.clipboard_auto_download || a.launch_at_login != b.launch_at_login ||
+        a.auto_verify != b.auto_verify) return "flags";
+    if (a.traffic_mode != b.traffic_mode) return "traffic_mode";
+    if (a.traffic_presets != b.traffic_presets) return "traffic_presets";
+    if (a.folder_rules.size() != b.folder_rules.size()) return "folder_rules count";
+    for (std::size_t i = 0; i < a.folder_rules.size(); ++i) {
+        if (a.folder_rules[i].extensions != b.folder_rules[i].extensions || a.folder_rules[i].folder != b.folder_rules[i].folder) return "folder_rules";
+    }
+    // site_rules is in-memory only by design (nothing sets or reads it yet), so it is not compared.
+    if (!(a.modules == b.modules)) return "modules";
     return {};
 }
 
@@ -274,33 +349,83 @@ void test_settings_roundtrip(const std::filesystem::path& tmp) {
     }, 0.25);
     pt::for_all("settings load total and clamped", [](Rng& r) { return pt::mutate(r, json::dump_compact(Settings::defaults().to_json()), 5); },
                 [&](const std::string& text) -> std::string {
-                    if (!valid_utf8(text)) return {};  // see known_settings_load_throws_on_invalid_utf8
                     const auto f = tmp / "junk.json";
                     { std::ofstream(f, std::ios::binary | std::ios::trunc).write(text.data(), static_cast<std::streamsize>(text.size())); }
-                    const Settings s = Settings::load(f);
+                    Settings s;
+                    try {
+                        s = Settings::load(f);
+                    } catch (const std::exception& e) {
+                        return std::string("load threw: ") + e.what();
+                    }
                     if (s.max_concurrent < 1 || s.max_concurrent > 64 || s.max_connections < 1 || s.max_connections > 32) return "limits outside clamps";
                     return {};
                 }, 0.25);
 }
 
-// COUNTEREXAMPLE (settings.cpp to_json/from_json): to_json writes traffic_mode but from_json never
-// reads it, and traffic_presets / folder_rules / site_rules are not serialised at all, so the
-// user's traffic mode, presets and per-extension folder rules are silently lost on every restart.
-void known_settings_fields_dropped(const std::filesystem::path& tmp) {
+// REGRESSION (was a COUNTEREXAMPLE): to_json wrote traffic_mode but from_json never read it, and
+// traffic_presets / folder_rules were not serialised at all, so the user's traffic mode and
+// presets (both set in the settings dialog) were silently lost on every restart. site_rules is
+// still not persisted, by design: nothing in the app sets or reads it yet. folder_rules is
+// written only when non-empty, so ordinary settings files gain only the traffic_presets key, and
+// a file from an older version (no such keys) loads exactly as before.
+void test_settings_fields_kept(const std::filesystem::path& tmp) {
     Settings s = Settings::defaults();
     s.traffic_mode = TrafficMode::Low;
     const auto f = tmp / "settings2.json";
     PT_CHECK(s.save(f).is_ok());
     const Settings back = Settings::load(f);
     PT_CHECK_MSG(back.traffic_mode == TrafficMode::Low, "traffic_mode lost on save/load");
+    // Old files: no traffic_presets / folder_rules, out-of-range or partial values.
+    const auto old = tmp / "old.json";
+    { std::ofstream(old, std::ios::binary | std::ios::trunc) << R"({"language":"en","traffic_mode":9,"traffic_presets":[1,2],"max_concurrent":4})"; }
+    const Settings o = Settings::load(old);
+    PT_CHECK(o.language == "en" && o.max_concurrent == 4);
+    PT_CHECK(o.traffic_mode == Settings::defaults().traffic_mode);
+    PT_CHECK(o.traffic_presets == Settings::defaults().traffic_presets);
+    PT_CHECK(o.folder_rules.empty());
+    // A rule set round trips, and to_json(load(save(s))) == to_json(s).
+    Settings r = Settings::defaults();
+    r.folder_rules.push_back(FolderRule{{"mp4", "mkv"}, std::filesystem::path("D:/Videos")});
+    r.traffic_presets = {1, 2, 3};
+    PT_CHECK(r.save(f).is_ok());
+    PT_CHECK(json::dump_compact(Settings::load(f).to_json()) == json::dump_compact(r.to_json()));
 }
 
-// COUNTEREXAMPLE (Windows only; settings.cpp from_json builds std::filesystem::path from the raw JSON
-// string): a settings.json whose download_dir holds bytes that are not valid in the active code page,
-// e.g. {"download_dir":"\xD6"}, makes Settings::load throw std::filesystem::filesystem_error
-// ("Cannot convert character sequence"), which nothing catches: the application dies at startup
-// (and the same call is reachable through the remote settings API). Severity: crash.
-void known_settings_load_throws_on_invalid_utf8(const std::filesystem::path& tmp) {
+// A settings file that does not parse degrades to the defaults; the file is left in place
+// (modules.cpp refuses to overwrite such a file) and a copy is kept as settings.json.corrupt.
+void test_settings_corrupt_file_preserved(const std::filesystem::path& tmp) {
+    const auto dir = tmp / "corrupt";
+    std::filesystem::create_directories(dir);
+    const auto f = dir / "settings.json";
+    const std::string junk = "{\"language\":\"en\", oops";
+    { std::ofstream(f, std::ios::binary | std::ios::trunc) << junk; }
+    const Settings s = Settings::load(f);
+    PT_CHECK(s.language == Settings::defaults().language);
+    auto read = [](const std::filesystem::path& p) {
+        std::ifstream in(p, std::ios::binary);
+        return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    };
+    PT_CHECK_MSG(read(f) == junk, "the damaged settings file was changed");
+    auto backup = f;
+    backup += ".corrupt";
+    PT_CHECK_MSG(read(backup) == junk, "no .corrupt copy of the damaged settings file");
+    // A file that is not a JSON object is treated the same way.
+    { std::ofstream(f, std::ios::binary | std::ios::trunc) << "[1,2]"; }
+    PT_CHECK(Settings::load(f).language == Settings::defaults().language);
+    PT_CHECK(read(backup) == "[1,2]");
+    // Invalid UTF-8 inside a string is not corruption: it reads as U+FFFD (json.hpp).
+    { std::ofstream(f, std::ios::binary | std::ios::trunc) << "{\"language\":\"\xFF\"}"; }
+    PT_CHECK(Settings::load(f).language == "\xEF\xBF\xBD");
+}
+
+// REGRESSION (was a COUNTEREXAMPLE on Windows, severity: crash): from_json built
+// std::filesystem::path from the raw JSON string, so a settings.json whose download_dir held
+// bytes that are not UTF-8, e.g. {"download_dir":"\xD6"}, made Settings::load throw
+// std::filesystem::filesystem_error ("Cannot convert character sequence"), which nothing caught:
+// the application died at startup. The parser now reads such bytes as U+FFFD (json.hpp), and
+// from_json checks the text before converting it through path_from_utf8, so a Value built in
+// memory with such text keeps the default directory.
+void test_settings_load_does_not_throw(const std::filesystem::path& tmp) {
     const auto f = tmp / "bad_dir.json";
     { std::ofstream(f, std::ios::binary | std::ios::trunc) << "{\"download_dir\":\"\xD6\"}"; }
     bool threw = false;
@@ -310,6 +435,21 @@ void known_settings_load_throws_on_invalid_utf8(const std::filesystem::path& tmp
         threw = true;
     }
     PT_CHECK_MSG(!threw, "Settings::load threw on a settings file with an unconvertible download_dir");
+    // from_json on a Value built in memory (no parser in between) is safe as well.
+    json::Object rule;
+    rule["folder"] = std::string("\xE3");
+    rule["extensions"] = json::Array{};
+    json::Object o;
+    o["download_dir"] = std::string("\xD6");
+    o["folder_rules"] = json::Array{json::Value(std::move(rule))};
+    threw = false;
+    try {
+        const Settings s = Settings::from_json(json::Value(std::move(o)));
+        PT_CHECK(s.download_dir == Settings::defaults().download_dir && s.folder_rules.empty());
+    } catch (const std::exception&) {
+        threw = true;
+    }
+    PT_CHECK_MSG(!threw, "Settings::from_json threw on an unconvertible directory");
 }
 
 // EXHAUSTIVE: Schedule::parse_hm over every 5-character string on the alphabet {0-9 : space + -}
@@ -432,10 +572,11 @@ void test_content_range() {
     PT_CHECK(!parse_content_range("items 0-1/2"));
 }
 
-// COUNTEREXAMPLE (http_client.cpp parse_content_range): the complete length is not compared to the
-// range, so "bytes 5-9/7" (last byte 9 of a 7 byte representation) is accepted. RFC 9110 14.4
-// requires last-pos < complete-length. Low severity: the engine compares totals elsewhere.
-void known_content_range_total_below_end() {
+// REGRESSION (was a COUNTEREXAMPLE): the complete length was not compared to the range, so
+// "bytes 5-9/7" (last byte 9 of a 7 byte representation) was accepted. RFC 9110 14.4 requires
+// last-pos < complete-length. (The engine now also checks each ranged response's Content-Range
+// against the requested range and the probed size; see test_properties_engine.)
+void test_content_range_total_above_last_pos() {
     for (const char* h : {"bytes 5-9/7", "bytes 0-0/0", "bytes 0-1000/10"}) {
         const auto p = parse_content_range(h);
         PT_CHECK_MSG(!p || !p->total || p->end < *p->total, h << " accepted with total <= last-pos");
@@ -568,37 +709,39 @@ void test_torrent_parser_total() {
     if (ok.is_ok()) {
         PT_CHECK(ok.value().total_length == 40000 && ok.value().piece_length == 16384 && ok.value().piece_hashes.size() == 3);
     }
-    // Random mutations and arbitrary bytes. Digit runs are capped at 18 so the integer-overflow bug
-    // registered below (which hangs) cannot be hit here.
+    // Random mutations, including huge length prefixes (the digit runs used to be capped
+    // because one of them hung the parser; see test_torrent_length_overflow).
     pt::for_all("parse_torrent_bytes total (mutations)", [](Rng& r) {
         std::string s = pt::mutate(r, make_torrent(r.in(0, 100000), r.in(1, 40000), r.below(8)), 6);
-        std::string out;
-        std::size_t digits = 0;
-        for (char c : s) {
-            digits = std::isdigit(static_cast<unsigned char>(c)) ? digits + 1 : 0;
-            if (digits <= 18) out.push_back(c);
-        }
-        return out;
+        if (r.chance(1, 4)) s.insert(static_cast<std::size_t>(r.below(s.size() + 1)), std::to_string(pt::gen_u64(r)) + ":");
+        return s;
     }, [](const std::string& s) -> std::string {
         (void)parse_torrent_bytes(bytes_of(s));
         return {};
     }, 2.0);
 }
 
-// COUNTEREXAMPLE (torrent.cpp parse_bytes): `pos_ + len > size` wraps for a huge length prefix.
-// "l18446744073709551595:" (22 bytes) makes pos_ + len wrap back below size, so the element is
-// "found" at the same offset again and the list loop never terminates while its vector grows
-// without bound: a hang and then out-of-memory from a 22 byte input. Isolated in a child process.
-void known_torrent_length_overflow() {
+// REGRESSION (was a COUNTEREXAMPLE): `pos_ + len > size` wrapped for a huge length prefix.
+// "l18446744073709551595:" (22 bytes) made pos_ + len wrap back below size, so the element was
+// "found" at the same offset again and the list loop never terminated while its vector grew
+// without bound: a hang and then out-of-memory from a 22 byte input. The check is now
+// `len > size - pos_`. Still run in a child process, so a regression fails instead of hanging.
+void test_torrent_length_overflow() {
     const auto r = parse_torrent_bytes(bytes_of(std::string("l18446744073709551595:")));
     PT_CHECK(r.is_err());
+    for (std::uint64_t k = 0; k < 64; ++k) {
+        const std::string doc = "l" + std::to_string(kU64Max - k) + ":e";
+        PT_CHECK_MSG(parse_torrent_bytes(bytes_of(doc)).is_err(), doc);
+    }
 }
 
-// COUNTEREXAMPLE (torrent.cpp parse_torrent_bytes): total_length is not cross-checked against the
-// pieces. A torrent that declares length 10 with piece length 16384 but carries 2 piece hashes parses
-// "successfully"; the downloader then sizes its buffer from total_length and writes one full piece
-// per hash, so the second piece lands past the end of the buffer (heap overflow, remote input).
-void known_torrent_piece_count_mismatch() {
+// REGRESSION (was a COUNTEREXAMPLE, severity: heap overflow from remote input): total_length was
+// not cross-checked against the pieces. A torrent that declared length 10 with piece length 16384
+// but carried 2 piece hashes parsed "successfully"; download_from_peers sizes its buffer from
+// total_length and copies one piece per hash, so the second piece landed past the end of the
+// buffer. The parser now requires ceil(total / piece_length) hashes and sums file lengths with
+// an overflow check, and download_from_peers repeats the checks for a TorrentMeta built elsewhere.
+void test_torrent_piece_count_mismatch() {
     const auto r = parse_torrent_bytes(bytes_of(make_torrent(10, 16384, 2)));
     PT_CHECK_MSG(r.is_err(), "length 10, piece length 16384, 2 hashes was accepted");
     // The multi-file sum can also wrap: lengths 2^63-1, 2^63-1, 2 add up to 0.
@@ -607,6 +750,21 @@ void known_torrent_piece_count_mismatch() {
         "4:name1:d12:piece lengthi16384e6:pieces0:ee";
     const auto m = parse_torrent_bytes(bytes_of(multi));
     PT_CHECK_MSG(m.is_err() || m.value().total_length >= 9223372036854775807ULL, "file lengths wrapped to " << (m.is_ok() ? m.value().total_length : 0));
+    // EXHAUSTIVE over small shapes: accepted iff hashes == ceil(length / piece_length).
+    for (std::uint64_t len = 0; len <= 70; ++len) {
+        for (std::uint64_t plen = 1; plen <= 24; ++plen) {
+            for (std::size_t h = 0; h <= 8; ++h) {
+                const bool want = h == (len + plen - 1) / plen;
+                if (parse_torrent_bytes(bytes_of(make_torrent(len, plen, h))).is_ok() != want) {
+                    pt::record_counterexample("piece count", std::make_tuple(len, plen, h), want ? "rejected a consistent torrent" : "accepted an inconsistent torrent");
+                    return;
+                }
+            }
+        }
+    }
+    pt::note_check();
+    PT_CHECK(parse_torrent_bytes(bytes_of(make_torrent(1ULL << 33, 1ULL << 32, 2))).is_err());  // piece length above 32 bits
+    PT_CHECK(parse_torrent_bytes(bytes_of(make_torrent((1ULL << 32) - 1, (1ULL << 32) - 1, 1))).is_ok());
 }
 
 }  // namespace
@@ -616,21 +774,20 @@ int main(int argc, char** argv) {
     pt::Suite s;
     s.test("task.validate_headers_oracle", test_validate_headers);
     s.test("task.basics", test_task_basics);
-    s.known_bug("task.final_path_stays_in_dir", "task.cpp display_name() returns suggested_name unsanitised", known_task_path_escape);
+    s.test("task.final_path_stays_in_dir", test_task_path_containment);
     s.test("task.json_round_trip_and_no_secrets", test_task_json_roundtrip);
     s.test("settings.round_trip", [&] { test_settings_roundtrip(tmp.path()); });
-    s.known_bug("settings.no_field_dropped_on_save", "settings.cpp from_json ignores traffic_mode", [&] { known_settings_fields_dropped(tmp.path()); });
-#ifdef _WIN32
-    s.known_bug("settings.load_does_not_throw_on_unconvertible_path", "settings.cpp from_json path(string) throws on Windows", [&] { known_settings_load_throws_on_invalid_utf8(tmp.path()); });
-#endif
+    s.test("settings.no_field_dropped_on_save", [&] { test_settings_fields_kept(tmp.path()); });
+    s.test("settings.corrupt_file_preserved", [&] { test_settings_corrupt_file_preserved(tmp.path()); });
+    s.test("settings.load_does_not_throw_on_unconvertible_path", [&] { test_settings_load_does_not_throw(tmp.path()); });
     s.test("settings.schedule_exhaustive", test_schedule_exhaustive);
     s.test("http.parse_url_and_same_origin", test_parse_url_and_origin);
     s.test("http.content_range", test_content_range);
-    s.known_bug("http.content_range_total_above_last_pos", "http_client.cpp parse_content_range", known_content_range_total_below_end);
+    s.test("http.content_range_total_above_last_pos", test_content_range_total_above_last_pos);
     s.test("sites.github_and_ids", test_github_repo_urls);
     s.test("segments.build_sources_credential_scoping", test_build_sources);
     s.test("torrent.parser_total_on_mutations", test_torrent_parser_total);
-    s.isolated_known_bug("torrent.bencode_length_overflow_hangs", "torrent.cpp parse_bytes pos_ + len wraps", 5000, known_torrent_length_overflow);
-    s.known_bug("torrent.piece_count_and_length_consistency", "torrent.cpp parse_torrent_bytes does not validate pieces vs length", known_torrent_piece_count_mismatch);
+    s.isolated("torrent.bencode_length_overflow_rejected", 5000, test_torrent_length_overflow);
+    s.test("torrent.piece_count_and_length_consistency", test_torrent_piece_count_mismatch);
     return s.run(argc, argv, "properties-system");
 }

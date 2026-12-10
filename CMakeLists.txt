@@ -145,6 +145,14 @@ if(DOWNLOADER_BUILD_TESTS AND NOT CMAKE_CROSSCOMPILING)
     add_test(NAME unit_properties_system COMMAND test_properties_system)
     set_tests_properties(unit_properties_system PROPERTIES TIMEOUT 300)
 
+    add_executable(test_properties_engine tests/unit/test_properties_engine.cpp)
+    target_link_libraries(test_properties_engine PRIVATE dlcore)
+    if(NOT MSVC)
+        target_compile_options(test_properties_engine PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+    add_test(NAME unit_properties_engine COMMAND test_properties_engine)
+    set_tests_properties(unit_properties_engine PROPERTIES TIMEOUT 300)
+
     # Development-only example module (never packaged); also the fake module in unit_modules.
     add_dlcore_executable(dlx-module-example modules/examples/example-resolver/dlx_module_example.cpp)
 

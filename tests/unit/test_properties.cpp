@@ -68,16 +68,45 @@ bool valid_utf8(std::string_view s) {
     return true;
 }
 
+// Test-side model of the documented repair: a byte that does not start a well-formed UTF-8
+// sequence becomes U+FFFD, everything else is copied.
+std::string repair_utf8(std::string_view s) {
+    std::string out;
+    std::size_t i = 0;
+    while (i < s.size()) {
+        const auto b0 = static_cast<unsigned char>(s[i]);
+        const std::size_t len = b0 < 0x80 ? 1 : (b0 & 0xE0) == 0xC0 ? 2 : (b0 & 0xF0) == 0xE0 ? 3 : (b0 & 0xF8) == 0xF0 ? 4 : 0;
+        if (len != 0 && i + len <= s.size() && valid_utf8(s.substr(i, len))) {
+            out.append(s.substr(i, len));
+            i += len;
+        } else {
+            out += "\xEF\xBF\xBD";
+            ++i;
+        }
+    }
+    return out;
+}
+
 std::span<const std::uint8_t> bytes_of(std::string_view s) {
     return {reinterpret_cast<const std::uint8_t*>(s.data()), s.size()};
 }
 
+// The device names of the Win32 "Naming Files, Paths, and Namespaces" page: CON, PRN, AUX, NUL,
+// COM0-9, LPT0-9, COM/LPT with a superscript 1-3, plus CONIN$ and CONOUT$. Windows ignores
+// trailing spaces of the stem ("NUL .txt" opens NUL). The oracle used to list only the
+// classic 22 names; the product now rejects all of them, so the oracle checks all of them.
 bool is_reserved_device(std::string_view name) {
     const auto dot = name.find('.');
-    const std::string stem = to_lower_ascii(name.substr(0, dot));
-    static const std::set<std::string> kRes{"con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5",
-                                            "com6", "com7", "com8", "com9", "lpt1", "lpt2", "lpt3", "lpt4",
-                                            "lpt5", "lpt6", "lpt7", "lpt8", "lpt9"};
+    std::string stem = to_lower_ascii(name.substr(0, dot));
+    while (!stem.empty() && stem.back() == ' ') stem.pop_back();
+    static const std::set<std::string> kRes = [] {
+        std::set<std::string> s{"con", "prn", "aux", "nul", "conin$", "conout$"};
+        for (const char* p : {"com", "lpt"}) {
+            for (char d = '0'; d <= '9'; ++d) s.insert(std::string(p) + d);
+            for (const char* sup : {"\xC2\xB9", "\xC2\xB2", "\xC2\xB3"}) s.insert(std::string(p) + sup);
+        }
+        return s;
+    }();
     return kRes.count(stem) != 0;
 }
 
@@ -225,7 +254,7 @@ void test_sanitize_dir_containment() {
     const fs::path dir = fs::path("base") / "downloads";
     pt::for_all("dir/sanitize(x) is a child of dir", gen_any_name, [&](const std::string& in) -> std::string {
         const std::string clean = sanitize_filename(in);
-        if (!valid_utf8(clean)) return {};  // not convertible to a native path on Windows; see known bug
+        if (!valid_utf8(clean)) return "output is not valid UTF-8";
         const fs::path p = dir / clean;
         if (p.parent_path().lexically_normal() != dir.lexically_normal()) return "escapes: " + p.string();
         if (p.is_absolute() || p.has_root_name() || p.has_root_directory()) return "rooted path";
@@ -240,11 +269,11 @@ void test_sanitize_dir_containment() {
     }
 }
 
-// COUNTEREXAMPLE (src/core/util.cpp:218-225): when a name is longer than 200 bytes and has no
-// short extension, out.resize(200) can leave a trailing '.' or ' ' (the trailing-dot strip at
-// line 209 ran BEFORE the truncation). Windows removes trailing dots/spaces, so the file that
-// is created is not the file whose name was recorded.
-void known_trailing_dot_after_truncation() {
+// REGRESSION (was a COUNTEREXAMPLE): when a name was longer than 200 bytes and had no short
+// extension, out.resize(200) could leave a trailing '.' or ' ' (the trailing-dot strip ran
+// BEFORE the truncation). Windows removes trailing dots/spaces, so the file that was created
+// was not the file whose name was recorded. truncate_file_name() now strips after cutting.
+void test_trailing_dot_after_truncation() {
     const std::string example = std::string(199, 'a') + "." + std::string(100, 'b');
     const std::string out = sanitize_filename(example);
     PT_CHECK_MSG(out.empty() || (out.back() != '.' && out.back() != ' '), "example -> ..." << pt::escape(out.substr(190)));
@@ -255,9 +284,10 @@ void known_trailing_dot_after_truncation() {
     }, 1.0);
 }
 
-// COUNTEREXAMPLE (src/core/util.cpp:230-232): the '_' prefix for device names is added after the
-// length cut, so a 200-byte reserved-name result grows to 201 bytes > kMaxFileNameBytes.
-void known_length_after_device_prefix() {
+// REGRESSION (was a COUNTEREXAMPLE): the '_' prefix for device names was added after the length
+// cut, so a 200-byte reserved-name result grew to 201 bytes > kMaxFileNameBytes. Such a name is
+// now cut to kMaxFileNameBytes - 1 before the prefix.
+void test_length_after_device_prefix() {
     const std::string example = "con." + std::string(300, 'a');
     PT_CHECK_MSG(sanitize_filename(example).size() <= kMaxFileNameBytes, "size " << sanitize_filename(example).size());
     pt::for_all("bounded length", gen_any_name, [](const std::string& in) -> std::string {
@@ -266,10 +296,11 @@ void known_length_after_device_prefix() {
     }, 2.0);
 }
 
-// COUNTEREXAMPLE (src/core/util.cpp:224): out.resize(kMaxFileNameBytes) and the extension
-// splice at line 222 cut at a byte offset, so a multi-byte UTF-8 character can be split and the
-// resulting file name is not valid UTF-8 (it cannot be converted to a Windows wide path).
-void known_truncation_splits_utf8() {
+// REGRESSION (was a COUNTEREXAMPLE): out.resize(kMaxFileNameBytes) and the extension splice cut
+// at a byte offset, so a multi-byte UTF-8 character could be split and the resulting file name
+// was not valid UTF-8 (it cannot be converted to a Windows wide path). Cuts are now made on a
+// character boundary.
+void test_truncation_keeps_utf8() {
     std::string example = "a";
     for (int i = 0; i < 150; ++i) example += "\xC3\xA9";  // 301 bytes
     PT_CHECK_MSG(valid_utf8(sanitize_filename(example)), "example not valid UTF-8 after truncation");
@@ -283,25 +314,34 @@ void known_truncation_splits_utf8() {
     }, 1.0);
 }
 
-// COUNTEREXAMPLE (Windows only; util.cpp:193-234): sanitize_filename passes bytes >= 0x80 through
-// unchanged, so a name such as "\xE3" (a server header in a legacy code page) comes back as invalid
-// UTF-8. Converting it to std::filesystem::path throws std::filesystem::filesystem_error on
-// Windows ("Cannot convert character sequence"), from code paths that assume sanitising makes a
-// name safe to use (final_path(), part_path(), the engine's open of the part file).
-void known_sanitize_output_not_path_convertible() {
-    const std::string out = sanitize_filename("\xE3");
-    bool threw = false;
-    try {
-        const std::filesystem::path p = std::filesystem::path("dl") / out;
-        (void)p;
-    } catch (const std::exception&) {
-        threw = true;
-    }
-    PT_CHECK_MSG(!threw, "path(sanitize_filename(\"\\xE3\")) throws");
+// REGRESSION (was a COUNTEREXAMPLE on Windows): sanitize_filename passed bytes >= 0x80 through
+// unchanged, so a name such as "\xE3" (a server header in a legacy code page) came back as
+// invalid UTF-8, and converting it to std::filesystem::path threw filesystem_error on Windows
+// ("Cannot convert character sequence") from final_path(), part_path() and the engine's open of
+// the part file. Each byte that is not part of well-formed UTF-8 now becomes '_'.
+void test_sanitize_output_path_convertible() {
+    auto converts = [](const std::string& out) {
+        try {
+            const std::filesystem::path p = std::filesystem::path("dl") / out;
+            (void)p;
+            return true;
+        } catch (const std::exception&) {
+            return false;
+        }
+    };
+    PT_CHECK_MSG(converts(sanitize_filename("\xE3")), "path(sanitize_filename(\"\\xE3\")) throws");
+    PT_CHECK(sanitize_filename("a\xE3.txt") == "a_.txt");
+    PT_CHECK(sanitize_filename("\xC3\xA9t\xC3\xA9.txt") == "\xC3\xA9t\xC3\xA9.txt");  // valid UTF-8 kept
+    pt::for_all("output valid UTF-8 and convertible", [](Rng& r) { return r.coin() ? pt::gen_invalid_utf8(r, 30) : gen_any_name(r); },
+                [&](const std::string& in) -> std::string {
+                    const std::string out = sanitize_filename(in);
+                    if (!valid_utf8(out)) return "output is not valid UTF-8";
+                    return converts(out) ? std::string() : "path conversion throws";
+                }, 2.0);
 }
 
-// Idempotence. COUNTEREXAMPLE for the same three reasons as above (truncation + device prefix).
-void known_sanitize_not_idempotent() {
+// Idempotence. REGRESSION for the same three reasons as above (truncation + device prefix).
+void test_sanitize_idempotent() {
     const std::string example = std::string(199, 'a') + "." + std::string(100, 'b');
     PT_CHECK(sanitize_filename(sanitize_filename(example)) == sanitize_filename(example));
     pt::for_all("sanitize idempotent", gen_any_name, [](const std::string& in) -> std::string {
@@ -444,26 +484,65 @@ void test_disposition_safety() {
     });
 }
 
-// COUNTEREXAMPLE (src/core/util.cpp:278-281): the value is cut at the first ';' even inside a
-// quoted-string (RFC 6266 allows ';' there), so filename="a;b.txt" is read as `"a`.
-void known_disposition_semicolon_in_quotes() {
+// REGRESSION (was a COUNTEREXAMPLE): the value was cut at the first ';' even inside a
+// quoted-string (RFC 6266 allows ';' there), so filename="a;b.txt" was read as `"a`.
+void test_disposition_semicolon_in_quotes() {
     const auto got = name_from_disposition("attachment; filename=\"a;b.txt\"");
     PT_CHECK_MSG(got && *got == "a;b.txt", "got " << (got ? *got : "<none>") << " expected a;b.txt");
     pt::for_all("quoted semicolon", [](Rng& r) { return pt::gen_alnum(r, 6) + ";" + pt::gen_alnum(r, 6) + "x"; },
                 [](const std::string& name) -> std::string {
                     const auto n = name_from_disposition("attachment; filename=\"" + name + "\"");
-                    return (n && *n == name) ? std::string() : "got " + (n ? pt::escape(*n) : std::string("none"));
+                    return (n && *n == sanitize_filename(name)) ? std::string() : "got " + (n ? pt::escape(*n) : std::string("none"));
                 });
 }
 
-// COUNTEREXAMPLE (src/core/util.cpp:268): RFC 5987 ext-value is charset'[language]'value; only
-// the empty-language form `''` is recognised, so UTF-8'en'name.txt keeps its prefix.
-void known_disposition_language_tag() {
+// REGRESSION (was a COUNTEREXAMPLE): RFC 5987 ext-value is charset'[language]'value; only the
+// empty-language form `''` was recognised, so UTF-8'en'name.txt kept its prefix.
+void test_disposition_language_tag() {
     const auto got = name_from_disposition("attachment; filename*=UTF-8'en'report.pdf");
     PT_CHECK_MSG(got && *got == "report.pdf", "got " << (got ? *got : "<none>"));
+    // Compared with sanitize_filename(name), not name: a generated "aux" comes back as "_aux".
     pt::for_all("lang tag", [](Rng& r) { return pt::gen_alnum(r, 8) + "x"; }, [](const std::string& name) -> std::string {
         const auto n = name_from_disposition("attachment; filename*=UTF-8'" + std::string("en") + "'" + percent_encode_filename(name));
-        return (n && *n == name) ? std::string() : "got " + (n ? pt::escape(*n) : std::string("none"));
+        return (n && *n == sanitize_filename(name)) ? std::string() : "got " + (n ? pt::escape(*n) : std::string("none"));
+    });
+}
+
+// RFC 6266 / 5987 details: quoted-pair escapes, filename* preferred in either order, the
+// ISO-8859-1 charset, an unknown charset falling back to filename, case-insensitive names, and
+// every result passing through sanitize_filename.
+void test_disposition_rfc6266() {
+    auto is = [](std::string_view hdr, std::string_view want) {
+        const auto got = name_from_disposition(hdr);
+        PT_CHECK_MSG(got && *got == want, pt::escape(std::string(hdr)) << " -> " << (got ? pt::escape(*got) : std::string("<none>")));
+    };
+    is(R"(attachment; filename="a\"b.txt")", "a_b.txt");          // '"' is not allowed in a Windows name
+    is(R"(attachment; filename="a\\b.txt")", "b.txt");            // '\' is a separator
+    is(R"(attachment; filename="x\yz.txt")", "xyz.txt");          // quoted-pair of an ordinary char
+    is("attachment; filename*=UTF-8''%E2%82%AC.txt; filename=\"e.txt\"", "\xE2\x82\xAC.txt");
+    is("attachment; filename=\"e.txt\"; filename*=UTF-8''%E2%82%AC.txt", "\xE2\x82\xAC.txt");
+    is("attachment; FILENAME*=utf-8''r%C3%A9sum%C3%A9.pdf", "r\xC3\xA9sum\xC3\xA9.pdf");
+    is("attachment; filename*=iso-8859-1'de'%E4rger.txt", "\xC3\xA4rger.txt");
+    is("attachment; filename*=x-unknown''abc.txt; filename=\"fallback.txt\"", "fallback.txt");
+    is("attachment; filename = \"spaced.txt\" ", "spaced.txt");
+    is("attachment; filename*=UTF-8''..%2F..%2Fevil.txt", "evil.txt");
+    is("attachment; filename=\"C:\\\\Windows\\\\x.dll\"", "x.dll");
+    is("attachment; filename=\"file.txt:ads\"", "file.txt_ads");
+    PT_CHECK(!name_from_disposition("attachment"));
+    PT_CHECK(!name_from_disposition("attachment; filename=\"\""));
+    PT_CHECK(!name_from_disposition("attachment; xfilename=\"a.txt\""));
+    // Quoted round trip for any name: escape '"' and '\' as quoted-pairs.
+    pt::for_all("quoted-string round trip", [](Rng& r) { return pt::gen_utf8(r, 20, true); }, [](const std::string& name) -> std::string {
+        std::string q;
+        for (char c : name) {
+            if (c == '"' || c == '\\') q += '\\';
+            q += c;
+        }
+        const auto n = name_from_disposition("attachment; filename=\"" + q + "\"; size=3");
+        bool printable = !name.empty();
+        for (unsigned char c : name) if (c < 0x20 || c == 0x7F) printable = false;
+        if (!printable) return {};
+        return (n && *n == sanitize_filename(name)) ? std::string() : "got " + (n ? pt::escape(*n) : std::string("none"));
     });
 }
 
@@ -518,9 +597,10 @@ void test_human_size() {
     PT_CHECK(human_size(kU64Max).find("TiB") != std::string::npos);
 }
 
-// COUNTEREXAMPLE (util.cpp:121-126): parse_size has no TiB (or EiB) unit although human_size
-// prints TiB, so a size printed by the app cannot be typed back into a speed-limit field.
-void known_parse_size_rejects_human_tib() {
+// REGRESSION (was a COUNTEREXAMPLE): parse_size had no TiB unit although human_size prints TiB,
+// so a size printed by the app could not be typed back into a speed-limit field. The largest
+// sizes print as "16777216 TiB" (2^64 after rounding), which parse_size reads as UINT64_MAX.
+void test_parse_size_accepts_human_size() {
     const auto got = parse_size(human_size(3ULL << 40));
     PT_CHECK_MSG(got.has_value(), "parse_size(\"" << human_size(3ULL << 40) << "\") is nullopt");
     pt::for_all("parse(human_size(x)) ~ x", [](Rng& r) { return pt::gen_u64(r) >> r.below(30); }, [](const std::uint64_t& x) -> std::string {
@@ -589,10 +669,37 @@ void test_parse_size_suffixes() {
     PT_CHECK(parse_size("0.5K") == 512);
 }
 
-// COUNTEREXAMPLE (util.cpp:109-134): the number goes through double and std::llround (a signed
-// 64-bit result), so integers above 2^53 lose precision and values in [2^63, 2^64) overflow
-// llround: parse_size("18446744073709551615") returns 9223372036854775808.
-void known_parse_size_wrong_value_for_large_integers() {
+// REGRESSION (was a COUNTEREXAMPLE): the number went through double and std::llround (a signed
+// 64-bit result), so integers above 2^53 lost precision and values in [2^63, 2^64) overflowed
+// llround: parse_size("18446744073709551615") returned 9223372036854775808. The integer part is
+// now read exactly and every overflow is rejected.
+void test_parse_size_large_integers() {
+    PT_CHECK(!parse_size("18446744073709551616"));
+    PT_CHECK(!parse_size("16777217 TiB"));
+    PT_CHECK(!parse_size("16777216.5 TiB"));
+    PT_CHECK(parse_size("16777216 TiB") == kU64Max);
+    PT_CHECK(parse_size("16777215 TiB") == kU64Max - ((1ULL << 40) - 1));
+    PT_CHECK(!parse_size("17179869185 GiB"));
+    PT_CHECK(parse_size("17179869184 GiB") == kU64Max);
+    PT_CHECK(parse_size("3 TiB") == 3ULL << 40);
+    PT_CHECK(parse_size("2t") == 2ULL << 40);
+    PT_CHECK(parse_size("1.5 TB/s") == 3ULL << 39);
+    PT_CHECK(parse_size("512 KiB/s") == 512ULL << 10);
+    PT_CHECK(parse_size(".5k") == 512);
+    PT_CHECK(!parse_size("5 KiB/"));
+    PT_CHECK(!parse_size("5 PiB"));
+    PT_CHECK(!parse_size("1..5"));
+    pt::for_all("unit-scaled u64 exact or rejected", [](Rng& r) { return std::make_pair(pt::gen_u64(r) >> r.below(64), r.below(5)); },
+                [](const std::pair<std::uint64_t, std::uint64_t>& p) -> std::string {
+                    static const char* kUnits[5] = {"", " KiB", " MiB", " GiB", " TiB"};
+                    const unsigned shift = static_cast<unsigned>(p.second * 10);
+                    const auto got = parse_size(std::to_string(p.first) + kUnits[p.second]);
+                    const bool fits = shift == 0 || p.first <= (kU64Max >> shift);
+                    const bool is_2_64 = shift != 0 && p.first == (kU64Max >> shift) + 1;
+                    if (fits) return got == (p.first << shift) ? std::string() : "wrong value";
+                    if (is_2_64) return got == kU64Max ? std::string() : "2^64 not saturated";
+                    return got ? "overflow accepted" : std::string();
+                });
     const auto big = parse_size("18446744073709551615");
     PT_CHECK_MSG(!big || *big == kU64Max, "parse_size(2^64-1) = " << (big ? *big : 0));
     const auto odd = parse_size("9007199254740993");
@@ -674,39 +781,145 @@ void test_validate_source() {
     PT_CHECK(validate_source("https://user:pass@example.com/a").is_err());
 }
 
-// COUNTEREXAMPLE (util.cpp:430-437): validate_source accepts "http://:80/" and "http://h:70000/"
-// although parse_url rejects them, so the add succeeds and the download fails later; and it
-// rejects "http://host?next=a@b" because the authority is cut at '/' only (not at '?' or '#').
-void known_validate_source_parse_url_mismatch() {
+// REGRESSION (was a COUNTEREXAMPLE): validate_source accepted "http://:80/" and "http://h:70000/"
+// although parse_url rejects them, so the add succeeded and the download failed later; and it
+// rejected "http://host?next=a@b" because the authority was cut at '/' only (not at '?' or '#').
+void test_validate_source_agrees_with_parse_url() {
     for (const char* u : {"http://:80/", "http://h:70000/", "http://h:/x", "http://[::1/"}) {
         PT_CHECK_MSG(validate_source(u).is_err() || parse_url(u).has_value(), "validate_source ok but parse_url fails: " << u);
     }
     PT_CHECK_MSG(validate_source("http://example.com?next=a@b.c").is_ok(), "valid URL with '@' in the query was rejected");
+    PT_CHECK(validate_source("http://example.com#a@b").is_ok());
+    PT_CHECK(validate_source("http://u@example.com/").is_err());
+    pt::for_all("http(s) accepted => parse_url ok", [](Rng& r) {
+        return std::string(r.coin() ? "http://" : "https://") + pt::mutate(r, "h.example:8080/p?q=a@b#f", 3);
+    }, [](const std::string& u) -> std::string {
+        return (validate_source(u).is_err() || parse_url(u).has_value()) ? std::string() : "validate_source ok but parse_url fails";
+    }, 2.0);
+}
+
+// is_valid_utf8 / utf8_sequence_length / to_valid_utf8 / path_from_utf8 against the test-side
+// oracles valid_utf8 and repair_utf8. RANDOM(400*2) + the boundary cases of RFC 3629.
+void test_utf8_helpers() {
+    pt::for_all("utf8 helpers == oracle", [](Rng& r) { return r.coin() ? pt::gen_invalid_utf8(r, 12) : pt::gen_utf8(r, 12, true); },
+                [](const std::string& s) -> std::string {
+                    if (is_valid_utf8(s) != valid_utf8(s)) return "is_valid_utf8 disagrees";
+                    if (to_valid_utf8(s) != repair_utf8(s)) return "to_valid_utf8 disagrees";
+                    if (!valid_utf8(to_valid_utf8(s))) return "repair is not valid";
+                    if (valid_utf8(s) && to_valid_utf8(s) != s) return "valid text changed";
+                    try {
+                        const auto p = path_from_utf8(s);
+                        if (valid_utf8(s) && p.u8string() != std::u8string(s.begin(), s.end())) return "path text changed";
+                    } catch (const std::exception&) {
+                        return "path_from_utf8 threw";
+                    }
+                    return {};
+                }, 2.0);
+    for (const char* bad : {"\xC0\x80", "\xC1\xBF", "\xE0\x9F\xBF", "\xED\xA0\x80", "\xED\xBF\xBF", "\xF0\x8F\xBF\xBF", "\xF4\x90\x80\x80",
+                            "\xF5\x80\x80\x80", "\xFF", "\x80", "\xE2\x82"}) {
+        PT_CHECK_MSG(!is_valid_utf8(bad) && utf8_sequence_length(bad, 0) == 0, pt::escape(bad));
+    }
+    for (const char* good : {"\x7F", "\xC2\x80", "\xDF\xBF", "\xE0\xA0\x80", "\xED\x9F\xBF", "\xEE\x80\x80", "\xF0\x90\x80\x80", "\xF4\x8F\xBF\xBF"}) {
+        PT_CHECK_MSG(is_valid_utf8(good) && utf8_sequence_length(good, 0) == std::strlen(good), pt::escape(good));
+    }
+}
+
+// unique_name: every candidate is at most kMaxFileNameBytes, valid UTF-8, its own sanitize image
+// (Task::display_name() sanitises again and must name the file that was checked), and free.
+void test_unique_name_bounded(const std::filesystem::path& root) {
+    namespace fs = std::filesystem;
+    const fs::path dir = root / "unique";
+    fs::create_directories(dir);
+    pt::for_all("unique_name bounded and free", [](Rng& r) { return gen_any_name(r); }, [&](const std::string& in) -> std::string {
+        const std::string clean = sanitize_filename(in);
+        std::error_code ec;
+        fs::remove_all(dir, ec);
+        fs::create_directories(dir, ec);
+        // A file that cannot be created (a long name in a deep temp directory exceeds
+        // MAX_PATH) ends the uniqueness part of the case; the name checks still ran.
+        auto create = [&](const std::string& name) {
+            { std::ofstream(dir / name) << "x"; }
+            return fs::exists(dir / name, ec);
+        };
+        if (!create(clean)) return {};
+        std::string prev;
+        for (int i = 0; i < 3; ++i) {
+            const std::string u = unique_name(dir, in);
+            if (u.size() > kMaxFileNameBytes) return "too long: " + std::to_string(u.size());
+            if (!valid_utf8(u)) return "not valid UTF-8";
+            if (sanitize_filename(u) != u) return "not a sanitize fixed point: " + pt::escape(u.substr(0, 40));
+            if (fs::exists(dir / u)) return "name is taken";
+            if (u == prev) return "same name twice";
+            prev = u;
+            if (!create(u)) return {};
+        }
+        return {};
+    }, 0.5);
+    std::error_code ec;
+    fs::remove_all(dir, ec);
 }
 
 // ============================================================================ json ===
 
-// RANDOM(400*3): parse(dump(v)) == v for every value the serialiser can emit except doubles
-// (see below) and lone surrogate escapes. PROVED structurally: dump_impl (json.cpp:271-329)
-// emits each container with explicit delimiters, escape_string (246-269) escapes exactly
-// '"', '\\' and < 0x20 and passes other bytes through, and the parser's string loop (113-157)
-// copies unescaped bytes verbatim, so string bytes (even invalid UTF-8) round trip.
+// The value dump() actually encodes: every string and key with its ill-formed UTF-8 bytes
+// replaced by U+FFFD (json.hpp documents this). Keys that collide after the repair keep the
+// last value in map order, as the parser's insert_or_assign does.
+Value canon_json(const Value& v) {
+    if (const auto s = v.as_string()) return Value(repair_utf8(*s));
+    if (const auto* a = v.as_array()) {
+        json::Array out;
+        for (const auto& x : *a) out.push_back(canon_json(x));
+        return Value(std::move(out));
+    }
+    if (const auto* o = v.as_object()) {
+        json::Object out;
+        for (const auto& [k, x] : *o) out[repair_utf8(k)] = canon_json(x);
+        return Value(std::move(out));
+    }
+    return v;
+}
+
+bool all_strings_valid(const Value& v) {
+    if (const auto s = v.as_string()) return valid_utf8(*s);
+    if (const auto* a = v.as_array()) {
+        for (const auto& x : *a) if (!all_strings_valid(x)) return false;
+    }
+    if (const auto* o = v.as_object()) {
+        for (const auto& [k, x] : *o) if (!valid_utf8(k) || !all_strings_valid(x)) return false;
+    }
+    return true;
+}
+
+// RANDOM(400*3): parse(dump(v)) == canon(v) for every value. PROVED structurally: dump_impl
+// emits each container with explicit delimiters, escape_string escapes '"', '\\' and < 0x20,
+// copies well-formed UTF-8 and writes U+FFFD for any other byte, and the parser's string loop
+// copies unescaped (necessarily valid) bytes verbatim. So valid UTF-8 strings round trip byte
+// for byte (canon(v) == v), and a string with invalid UTF-8 comes back repaired.
+// The expectation used to be parse(dump(v)) == v for invalid UTF-8 too; that is no longer
+// wanted: dump() then wrote text that is not JSON (RFC 8259 8.1), which strict readers such as
+// the browser extension reject.
 void test_json_roundtrip() {
     auto gen = [](Rng& r) { return JsonCase{gen_json(r, 4, false)}; };
-    pt::for_all("parse(dump_compact(v)) == v", gen, [](const JsonCase& c) -> std::string {
+    pt::for_all("parse(dump_compact(v)) == canon(v)", gen, [](const JsonCase& c) -> std::string {
         const auto p = json::parse(json::dump_compact(c.v));
         if (!p) return "parse failed: " + p.error;
-        return jeq(*p.value, c.v) ? std::string() : "value changed: " + json::dump_compact(*p.value);
+        if (all_strings_valid(c.v) && !jeq(*p.value, c.v)) return "valid UTF-8 value changed";
+        return jeq(*p.value, canon_json(c.v)) ? std::string() : "value changed: " + json::dump_compact(*p.value);
     }, 3.0);
-    pt::for_all("parse(dump_pretty(v)) == v", gen, [](const JsonCase& c) -> std::string {
+    pt::for_all("parse(dump_pretty(v)) == canon(v)", gen, [](const JsonCase& c) -> std::string {
         const auto p = json::parse(json::dump_pretty(c.v, 1 + static_cast<int>(c.v.data.index() % 4)));
         if (!p) return "parse failed: " + p.error;
-        return jeq(*p.value, c.v) ? std::string() : "value changed";
+        return jeq(*p.value, canon_json(c.v)) ? std::string() : "value changed";
     }, 2.0);
     pt::for_all("dump idempotent through parse", gen, [](const JsonCase& c) -> std::string {
+        // dump(v) == dump(canon(v)) and canon is a fixed point, so one cycle is the identity.
         const std::string d1 = json::dump_compact(c.v);
         const auto p = json::parse(d1);
-        return (p && json::dump_compact(*p.value) == d1) ? std::string() : "dump(parse(dump(v))) != dump(v)";
+        if (!p) return "dump not parseable";
+        const std::string d2 = json::dump_compact(*p.value);
+        if (d2 != json::dump_compact(canon_json(c.v))) return "dump(parse(dump(v))) != dump(canon(v))";
+        if (all_strings_valid(c.v) && d2 != d1) return "dump(parse(dump(v))) != dump(v)";
+        return {};
     });
     // Original examples.
     const auto p = json::parse(R"({"a":1,"b":[true,null,"hi\u0020there"]})");
@@ -731,13 +944,24 @@ void test_json_integers() {
     PT_CHECK(!json::parse("-"));
 }
 
-// COUNTEREXAMPLE (json.cpp:285): dump uses setprecision(15), but a double needs 17 significant
-// digits to round-trip, so 0.1 + 0.2 is written as 0.3. Some denormals also dump to text that
-// std::stod rejects with out_of_range (json.cpp:181), so the output cannot be parsed back.
-void known_json_double_precision() {
+// REGRESSION (was a COUNTEREXAMPLE): dump used setprecision(15), but a double needs 17 significant
+// digits to round-trip, so 0.1 + 0.2 was written as 0.3. Some denormals also dumped to text that
+// std::stod rejected with out_of_range, so the output could not be parsed back. dump now writes
+// the shortest round-trip form (std::to_chars), with ".0" when that form looks like an integer
+// (an integral double above 2^64 would otherwise not parse at all, and -0 would come back as 0).
+void test_json_double_round_trip() {
     const double d = 0.1 + 0.2;
     const auto p = json::parse(json::dump_compact(Value(d)));
     PT_CHECK_MSG(p && p.value->as_f64() == d, "0.1+0.2 dumped as " << json::dump_compact(Value(d)));
+    PT_CHECK(json::dump_compact(Value(0.5)) == "0.5");
+    PT_CHECK(json::dump_compact(Value(3.0)) == "3.0");
+    PT_CHECK(json::dump_compact(Value(-0.0)) == "-0.0");
+    PT_CHECK(json::dump_compact(Value(1e300)) == "1e+300");
+    PT_CHECK(json::dump_compact(Value(std::numeric_limits<double>::infinity())) == "null");
+    // Every number an older version wrote (std::ostream, precision 15) still parses.
+    for (const char* old : {"0.3", "1e+20", "1.5e-07", "-0", "3", "123456789012345", "4.94065645841247e-324"}) {
+        PT_CHECK_MSG(json::parse(old).value.has_value(), "old output rejected: " << old);
+    }
     pt::for_all("finite double round trip", [](Rng& r) { return JsonCase{gen_json(r, 0, true)}; }, [](const JsonCase& c) -> std::string {
         const auto* d = std::get_if<double>(&c.v.data);
         if (!d) return {};
@@ -834,12 +1058,24 @@ void test_json_strings() {
     });
 }
 
-// COUNTEREXAMPLE (json.cpp:141-151): a high surrogate with no following \u escape, and any lone
-// low surrogate, are passed to append_utf8 as code points U+D800..U+DFFF, producing the
-// 3-byte CESU form ED A0 80, which is not valid UTF-8.
-void known_json_lone_surrogate() {
+// REGRESSION (was a COUNTEREXAMPLE): a high surrogate with no following \u escape, and any lone
+// low surrogate, were passed to append_utf8 as code points U+D800..U+DFFF, producing the 3-byte
+// CESU form ED A0 80, which is not valid UTF-8. A lone surrogate now decodes to U+FFFD (it is
+// valid JSON grammar, so rejecting it would refuse documents other writers produce), and a high
+// surrogate followed by an escape that is not a low surrogate leaves that escape to be decoded
+// on its own.
+void test_json_lone_surrogate() {
     const auto p = json::parse("\"\\ud800\"");
     PT_CHECK_MSG(!p || valid_utf8(*p.value->as_string()), "\\ud800 decoded to invalid UTF-8");
+    auto decodes_to = [](const char* doc, std::string_view want) {
+        const auto q = json::parse(doc);
+        PT_CHECK_MSG(q && q.value->as_string() && *q.value->as_string() == want, doc);
+    };
+    decodes_to("\"\\ud800\"", "\xEF\xBF\xBD");
+    decodes_to("\"\\udc00x\"", "\xEF\xBF\xBDx");
+    decodes_to("\"\\ud800\\u0041\"", "\xEF\xBF\xBD" "A");
+    decodes_to("\"\\ud800\\ud800\\udc00\"", "\xEF\xBF\xBD\xF0\x90\x80\x80");
+    decodes_to("\"\\ud83d\\ude00\"", "\xF0\x9F\x98\x80");
     pt::for_all("valid JSON text -> valid UTF-8 strings", [](Rng& r) {
         std::string s = "\"";
         for (std::size_t i = r.below(6); i > 0; --i) {
@@ -855,22 +1091,60 @@ void known_json_lone_surrogate() {
     });
 }
 
-// COUNTEREXAMPLE (json.cpp:262): the serialiser copies string bytes >= 0x20 unchanged, so a
-// std::string holding invalid UTF-8 (a file name from a server header, say) is emitted as
+// REGRESSION (was a COUNTEREXAMPLE): the serialiser copied string bytes >= 0x20 unchanged, so a
+// std::string holding invalid UTF-8 (a file name from a server header, say) was emitted as
 // invalid JSON text which strict clients (browsers' Response.json(), the Chrome extension)
-// reject.
-void known_json_dump_invalid_utf8() {
+// reject. Such bytes are now written as U+FFFD, in dump_*() and append_quoted() alike.
+void test_json_dump_invalid_utf8() {
     const std::string out = json::dump_compact(Value(std::string("bad\xFF.txt")));
     PT_CHECK_MSG(valid_utf8(out), "dump_compact emitted invalid UTF-8: " << pt::escape(out));
+    PT_CHECK(out == "\"bad\xEF\xBF\xBD.txt\"");
     pt::for_all("dump output is valid UTF-8", [](Rng& r) { return pt::gen_invalid_utf8(r, 6); }, [](const std::string& s) -> std::string {
-        return valid_utf8(json::dump_compact(Value(s))) ? std::string() : "dump_compact emitted invalid UTF-8";
+        const std::string d = json::dump_compact(Value(s));
+        if (!valid_utf8(d)) return "dump_compact emitted invalid UTF-8";
+        std::string q;
+        json::append_quoted(q, s);
+        if (q != d) return "append_quoted differs from dump_compact";
+        const auto p = json::parse(d);
+        if (!p || !p.value->as_string() || *p.value->as_string() != repair_utf8(s)) return "does not read back as the repaired string";
+        return {};
     });
 }
 
-// COUNTEREXAMPLE (json.cpp:166-181): the number token is scanned permissively and handed to
-// std::stod / from_chars, which accept "01", "1.", "-.5" and "1e" (stod stops at the 'e' and
-// the rest of the token is ignored), none of which are JSON.
-void known_json_lenient_numbers() {
+// The parser never returns invalid UTF-8: overlongs, surrogates encoded in UTF-8, code points
+// above U+10FFFF, stray continuation bytes and truncated sequences inside a string decode to
+// U+FFFD, one per byte, exactly as dump() repairs them. They are not rejected, because older
+// versions wrote such bytes unchanged into downloads.json and those queues must still load.
+void test_json_repairs_invalid_utf8() {
+    for (const char* bad : {"\xFF", "\xC0\xAF", "\xED\xA0\x80", "\xF4\x90\x80\x80", "\x80", "\xE2\x82", "a\xE2\x82\xAC\xE2"}) {
+        const auto p = json::parse("\"" + std::string(bad) + "\"");
+        PT_CHECK_MSG(p && p.value->as_string() && *p.value->as_string() == repair_utf8(bad), "wrong repair of " << pt::escape(bad));
+    }
+    const auto k = json::parse("{\"\xFE\":1}");
+    PT_CHECK(k && k.value->get("\xEF\xBF\xBD") != nullptr);
+    pt::for_all("parse(string) == repair(string)", [](Rng& r) { return r.coin() ? pt::gen_invalid_utf8(r, 8) : pt::gen_utf8(r, 8, true); },
+                [](const std::string& s) -> std::string {
+                    std::string doc = "\"";
+                    std::string want;
+                    for (char c : s) {
+                        if (static_cast<unsigned char>(c) < 0x20) continue;
+                        if (c == '"' || c == '\\') doc += '\\';
+                        doc += c;
+                        want += c;
+                    }
+                    doc += '"';
+                    const auto p = json::parse(doc);
+                    if (!p || !p.value->as_string()) return "rejected";
+                    if (!valid_utf8(*p.value->as_string())) return "returned invalid UTF-8";
+                    return *p.value->as_string() == repair_utf8(want) ? std::string() : "repair differs from the model";
+                });
+}
+
+// REGRESSION (was a COUNTEREXAMPLE): the number token was scanned permissively and handed to
+// std::stod / from_chars, which accepted "01", "1.", "-.5" and "1e" (stod stopped at the 'e' and
+// the rest of the token was ignored), none of which are JSON. The scanner now follows the
+// RFC 8259 grammar exactly.
+void test_json_strict_numbers() {
     for (const char* bad : {"01", "1.", "-.5", "1e", "1e+", "00", "-01", "1.e3"}) {
         PT_CHECK_MSG(!json::parse(bad), "accepted non-JSON number " << bad);
     }
@@ -906,17 +1180,24 @@ void known_json_lenient_numbers() {
     }, 2.0);
 }
 
-// COUNTEREXAMPLE (json.hpp:85-100): the numeric accessors cast without range checks.
-// as_u64() on a double >= 2^64 (e.g. parse("1e30")) is an out-of-range float-to-integer
-// conversion (undefined behaviour); as_i64() on a uint64 > INT64_MAX wraps to a negative number.
-// Both are reachable from file content (task_from_json reads "total", "added", ...).
-void known_json_accessors_out_of_range() {
+// REGRESSION (was a COUNTEREXAMPLE): the numeric accessors cast without range checks.
+// as_u64() on a double >= 2^64 (e.g. parse("1e30")) was an out-of-range float-to-integer
+// conversion (undefined behaviour); as_i64() on a uint64 > INT64_MAX wrapped to a negative number.
+// Both were reachable from file content (task_from_json reads "total", "added", ...). Out of
+// range now gives nullopt.
+void test_json_accessors_range_checked() {
     const auto big = json::parse("1e30");
     PT_CHECK(big.value.has_value());
     const auto u = big.value->as_u64();
     PT_CHECK_MSG(!u || *u == kU64Max, "as_u64(1e30) = " << (u ? *u : 0) << " (garbage instead of nullopt/saturation)");
     const auto w = Value(std::uint64_t{1} << 63).as_i64();
     PT_CHECK_MSG(!w || *w >= 0, "as_i64(2^63) = " << (w ? *w : 0));
+    PT_CHECK(!Value(1e30).as_u64() && !Value(-1e30).as_i64() && !Value(18446744073709551616.0).as_u64());
+    PT_CHECK(!Value(std::nan("")).as_u64() && !Value(std::nan("")).as_i64());
+    PT_CHECK(Value(-9223372036854775808.0).as_i64() == std::numeric_limits<std::int64_t>::min());
+    PT_CHECK(!Value(9223372036854775808.0).as_i64());
+    PT_CHECK(Value(42.9).as_u64() == 42U && Value(-1.5).as_i64() == -1);
+    PT_CHECK(Value(std::uint64_t{1} << 63).as_u64() == (std::uint64_t{1} << 63));
     pt::for_all("as_i64 sign", [](Rng& r) { return pt::gen_u64(r); }, [](const std::uint64_t& n) -> std::string {
         const auto i = Value(n).as_i64();
         if (n > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) && i && *i < 0) return "wrapped to negative";
@@ -1331,12 +1612,65 @@ void test_limiter_cancel_and_concurrency() {
     }
 }
 
-// COUNTEREXAMPLE (limiter.cpp:45-54): set_rate() calls cv_.notify_all() "to wake sleepers", but the
-// wait predicate in sleep_cancellable only checks stop_requested(), so a woken thread goes straight
-// back to sleep for the remainder of its ORIGINAL wait. Raising or removing a limit while a
-// worker is sleeping off a large debt has no effect until that sleep ends.
+// REGRESSION (was a COUNTEREXAMPLE): set_rate() called cv_.notify_all() "to wake sleepers", but
+// the wait predicate in sleep_cancellable only checked stop_requested(), so a woken thread went
+// straight back to sleep for the remainder of its ORIGINAL wait. Raising or removing a limit
+// while a worker was sleeping off a large debt had no effect until that sleep ended.
 // Minimal input: rate 100 B/s, acquire(10000) (about 100 s), then set_rate(0) after 100 ms.
-void known_limiter_set_rate_does_not_wake() {
+// The sleep now ends on a rate change and the bytes are charged again at the new rate; the
+// same holds for acquire_dual when either limiter changes (the case the engine uses).
+void test_limiter_set_rate_wakes_sleepers() {
+    {
+        // Raising the limit: 10000 B at 100 B/s (100 s) re-charged at 1 MB/s (10 ms).
+        RateLimiter lim(100);
+        std::stop_source safety;
+        std::atomic<bool> done{false};
+        std::thread t([&] {
+            (void)lim.acquire(10000, safety.get_token());
+            done = true;
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        lim.set_rate(1'000'000);
+        const auto t0 = Clock::now();
+        while (!done.load() && Clock::now() - t0 < std::chrono::seconds(2)) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        const bool woke = done.load();
+        safety.request_stop();
+        t.join();
+        PT_CHECK_MSG(woke, "a sleeper was not released by raising the rate within 2 s");
+    }
+    for (const bool change_global : {false, true}) {
+        RateLimiter local(change_global ? 0 : 100), global(change_global ? 100 : 0);
+        std::stop_source safety;
+        std::atomic<int> result{-1};
+        std::thread t([&] { result = RateLimiter::acquire_dual(local, global, 10000, safety.get_token()) ? 1 : 0; });
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        (change_global ? global : local).set_rate(0);
+        const auto t0 = Clock::now();
+        while (result.load() < 0 && Clock::now() - t0 < std::chrono::seconds(2)) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        const int got = result.load();
+        safety.request_stop();
+        t.join();
+        PT_CHECK_MSG(got == 1, "acquire_dual not released by set_rate(0) on the " << (change_global ? "global" : "local") << " limiter");
+    }
+    {
+        // Lowering the limit is re-evaluated too: the sleeper keeps waiting.
+        RateLimiter lim(1'000'000);
+        (void)lim.reserve(200'000);  // a debt of about 0.18 s
+        std::stop_source ss;
+        std::atomic<bool> done{false};
+        std::thread t([&] {
+            (void)lim.acquire(200'000, ss.get_token());
+            done = true;
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        lim.set_rate(1000);  // now 200 s
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        const bool finished_early = done.load();
+        ss.request_stop();
+        t.join();
+        PT_CHECK_MSG(!finished_early, "lowering the rate did not lengthen the wait");
+    }
+    // The original minimal input.
     RateLimiter lim(100);
     std::stop_source safety;
     std::atomic<bool> done{false};
@@ -1354,13 +1688,26 @@ void known_limiter_set_rate_does_not_wake() {
     PT_CHECK_MSG(woke, "a sleeper was not woken by set_rate(0) within 2 s");
 }
 
-// COUNTEREXAMPLE (limiter.cpp:41-42): the wait is converted with duration_cast<nanoseconds>(
+// REGRESSION (was a COUNTEREXAMPLE on x86): the wait was converted with duration_cast<nanoseconds>(
 // duration<double>), which overflows (undefined behaviour; INT64_MIN on x86-64) once
-// bytes/rate exceeds 9.2e9 s. reserve(2^63) at 1 byte/s returns a NEGATIVE wait.
-void known_limiter_overflow() {
+// bytes/rate exceeds 9.2e9 s. reserve(2^63) at 1 byte/s returned a NEGATIVE wait. It now
+// saturates at Duration::max(), and a sleeper on such a wait can still be stopped.
+void test_limiter_overflow() {
     RateLimiter lim(1);
     const auto w = lim.reserve(1ULL << 63);
     PT_CHECK_MSG(w > RateLimiter::Duration::zero(), "reserve(2^63) at 1 B/s returned " << w.count() << " ns");
+    PT_CHECK(w == RateLimiter::Duration::max());
+    {
+        RateLimiter huge(1);
+        std::stop_source ss;
+        std::atomic<int> result{-1};
+        std::thread t([&] { result = huge.acquire(kU64Max, ss.get_token()) ? 1 : 0; });
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        PT_CHECK_MSG(result.load() == -1, "a saturated wait returned at once");
+        ss.request_stop();
+        t.join();
+        PT_CHECK(result.load() == 0);
+    }
     pt::for_all("wait never negative", [](Rng& r) { return std::make_pair(r.in(1, 1000), pt::gen_u64(r)); },
                 [](const std::pair<std::uint64_t, std::uint64_t>& p) -> std::string {
                     RateLimiter l(p.first);
@@ -1612,37 +1959,39 @@ int main(int argc, char** argv) {
     s.test("util.sanitize_filename.examples", test_sanitize_known_examples);
     s.test("util.sanitize_filename.good_names_unchanged", test_sanitize_preserves_good_names);
     s.test("util.sanitize_filename.idempotent_short_names", test_sanitize_idempotent_for_ordinary_names);
-    s.known_bug("util.sanitize_filename.no_trailing_dot_after_truncation", "util.cpp:218-225 truncation after the trailing-dot strip", known_trailing_dot_after_truncation);
-    s.known_bug("util.sanitize_filename.bounded_length_with_device_prefix", "util.cpp:230-232 '_' prefix added after the length cut", known_length_after_device_prefix);
-    s.known_bug("util.sanitize_filename.utf8_preserved_by_truncation", "util.cpp:222-224 byte-wise truncation splits UTF-8", known_truncation_splits_utf8);
-#ifdef _WIN32
-    s.known_bug("util.sanitize_filename.output_convertible_to_path", "util.cpp:193-234 invalid UTF-8 passes through; fs::path throws on Windows", known_sanitize_output_not_path_convertible);
-#endif
-    s.known_bug("util.sanitize_filename.idempotent","util.cpp:218-232 (same root causes)", known_sanitize_not_idempotent);
+    s.test("util.sanitize_filename.no_trailing_dot_after_truncation", test_trailing_dot_after_truncation);
+    s.test("util.sanitize_filename.bounded_length_with_device_prefix", test_length_after_device_prefix);
+    s.test("util.sanitize_filename.utf8_preserved_by_truncation", test_truncation_keeps_utf8);
+    s.test("util.sanitize_filename.output_convertible_to_path", test_sanitize_output_path_convertible);
+    s.test("util.sanitize_filename.idempotent", test_sanitize_idempotent);
     s.test("util.percent.round_trip", test_percent_roundtrip);
     s.test("util.name_from_url", test_name_from_url);
     s.test("util.name_from_disposition.safety_and_round_trip", test_disposition_safety);
-    s.known_bug("util.name_from_disposition.semicolon_in_quoted_string", "util.cpp:278-281 splits at ';' inside quotes", known_disposition_semicolon_in_quotes);
-    s.known_bug("util.name_from_disposition.rfc5987_language_tag", "util.cpp:268 only handles the empty-language form", known_disposition_language_tag);
+    s.test("util.name_from_disposition.semicolon_in_quoted_string", test_disposition_semicolon_in_quotes);
+    s.test("util.name_from_disposition.rfc5987_language_tag", test_disposition_language_tag);
+    s.test("util.name_from_disposition.rfc6266", test_disposition_rfc6266);
     s.test("util.human_size", test_human_size);
-    s.known_bug("util.parse_size.accepts_human_size_output", "util.cpp:121-126 no TiB unit", known_parse_size_rejects_human_tib);
+    s.test("util.parse_size.accepts_human_size_output", test_parse_size_accepts_human_size);
     s.test("util.human_eta", test_human_eta);
     s.test("util.parse_size.suffixes_and_totality", test_parse_size_suffixes);
-    s.known_bug("util.parse_size.large_integers", "util.cpp:109-134 double + llround", known_parse_size_wrong_value_for_large_integers);
+    s.test("util.parse_size.large_integers", test_parse_size_large_integers);
     s.test("util.misc", test_misc_util);
     s.test("util.validate_source", test_validate_source);
-    s.known_bug("util.validate_source.agrees_with_parse_url", "util.cpp:430-437 authority cut only at '/'", known_validate_source_parse_url_mismatch);
+    s.test("util.validate_source.agrees_with_parse_url", test_validate_source_agrees_with_parse_url);
+    s.test("util.utf8_helpers", test_utf8_helpers);
+    s.test("util.unique_name_bounded", [&] { test_unique_name_bounded(tmp.path()); });
 
     s.test("json.round_trip", test_json_roundtrip);
     s.test("json.integers", test_json_integers);
     s.test("json.total_on_arbitrary_input", test_json_total);
     s.test("json.depth_guard", test_json_depth);
     s.test("json.strings_and_escapes", test_json_strings);
-    s.known_bug("json.double_round_trip", "json.cpp:285 setprecision(15); json.cpp:181 stod range", known_json_double_precision);
-    s.known_bug("json.lone_surrogate_yields_invalid_utf8", "json.cpp:141-151", known_json_lone_surrogate);
-    s.known_bug("json.dump_of_invalid_utf8_is_invalid_json", "json.cpp:262", known_json_dump_invalid_utf8);
-    s.known_bug("json.number_grammar_is_strict", "json.cpp:161-181 lenient scanner + stod", known_json_lenient_numbers);
-    s.known_bug("json.accessors_range_checked", "json.hpp:85-100 unchecked casts", known_json_accessors_out_of_range);
+    s.test("json.double_round_trip", test_json_double_round_trip);
+    s.test("json.lone_surrogate_yields_valid_utf8", test_json_lone_surrogate);
+    s.test("json.dump_of_invalid_utf8_is_valid_json", test_json_dump_invalid_utf8);
+    s.test("json.parse_repairs_invalid_utf8", test_json_repairs_invalid_utf8);
+    s.test("json.number_grammar_is_strict", test_json_strict_numbers);
+    s.test("json.accessors_range_checked", test_json_accessors_range_checked);
 
     s.test("checksum.published_vectors", test_hash_vectors);
     s.test("checksum.chunking_equals_one_shot", test_hash_chunking);
@@ -1653,14 +2002,8 @@ int main(int argc, char** argv) {
     s.test("limiter.token_bucket_bound", test_limiter_bound);
     s.test("limiter.burst_cap_and_set_rate", test_limiter_burst_and_set_rate);
     s.test("limiter.cancel_and_concurrent_set_rate", test_limiter_cancel_and_concurrency);
-#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
-    constexpr bool kFloatOverflowWraps = true;
-#else
-    constexpr bool kFloatOverflowWraps = false;
-#endif
-    s.known_bug_if(kFloatOverflowWraps, "limiter.reserve_overflow", "limiter.cpp:44-46 duration_cast overflow", known_limiter_overflow);
-
-    s.known_bug("limiter.set_rate_wakes_sleepers", "limiter.cpp:45-54 wait predicate ignores rate changes", known_limiter_set_rate_does_not_wake);
+    s.test("limiter.reserve_overflow", test_limiter_overflow);
+    s.test("limiter.set_rate_wakes_sleepers", test_limiter_set_rate_wakes_sleepers);
     s.test("segments.plan_partition", test_plan_segments);
     s.test("segments.claim_state_machine", test_claim_segment_state_machine);
     s.test("segments.coverage_exhaustive", test_verify_segment_coverage_exhaustive);

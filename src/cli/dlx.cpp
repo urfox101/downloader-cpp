@@ -113,6 +113,13 @@ int main(int argc, char* argv[]) {
 #ifndef _WIN32
     std::signal(SIGPIPE, SIG_IGN);
 #endif
+    // Arguments become paths and names, which the library treats as UTF-8; on Windows
+    // argv is in the ANSI code page, where non-ASCII text made the path conversion throw.
+    std::vector<std::string> args_utf8 = dlcore::utf8_args(argc, argv);
+    std::vector<char*> argv_utf8;
+    for (auto& a : args_utf8) argv_utf8.push_back(a.data());
+    argv_utf8.push_back(nullptr);
+    argv = argv_utf8.data();
 
     std::filesystem::path out_dir = ".";
     std::optional<std::string> out_name;
@@ -396,7 +403,7 @@ int main(int argc, char* argv[]) {
             continue;
         }
         if (dlcore::protocols::sites::youtube_video_id(url)) {
-            auto yt = dlcore::protocols::sites::resolve_youtube(*http, url, audio, "https://www.youtube.com/", g_stop.get_token());
+            auto yt = dlcore::protocols::sites::resolve_youtube(*http, url, audio, "https://www.youtube.com/", g_stop.get_token(), proxy);
             if (!yt) {
                 ++failed;
                 const auto code = dlcore::error_code(yt.error());
@@ -420,7 +427,7 @@ int main(int argc, char* argv[]) {
             }
             if (!user_agent) task.user_agent = yt.value().user_agent;
         } else if (dlcore::protocols::sites::x_status_id(url)) {
-            auto xv = dlcore::protocols::sites::resolve_x(*http, url, "https://cdn.syndication.twimg.com/", g_stop.get_token());
+            auto xv = dlcore::protocols::sites::resolve_x(*http, url, "https://cdn.syndication.twimg.com/", g_stop.get_token(), proxy);
             if (!xv) {
                 ++failed;
                 const auto code = dlcore::error_code(xv.error());
@@ -441,7 +448,7 @@ int main(int argc, char* argv[]) {
                 task.suggested_name = *xv.value().title + (xv.value().is_hls ? ".m3u8" : ".mp4");
             }
         } else if (dlcore::protocols::sites::facebook_reel_id(url)) {
-            auto fb = dlcore::protocols::sites::resolve_facebook_reel(*http, url, std::nullopt, {}, g_stop.get_token());
+            auto fb = dlcore::protocols::sites::resolve_facebook_reel(*http, url, std::nullopt, {}, g_stop.get_token(), proxy);
             if (!fb) {
                 ++failed;
                 const auto code = dlcore::error_code(fb.error());

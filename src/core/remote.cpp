@@ -278,7 +278,8 @@ std::variant<NewDownload, RemoteResponse> parse_new_download(std::string_view bo
         } else if (key == "dir") {
             auto s = as_owned_string(value);
             if (!s) return bad();
-            d.dir = std::filesystem::path(*s);
+            if (!is_valid_utf8(*s)) return bad();
+            if (!s->empty()) d.dir = path_from_utf8(*s);
         } else if (key == "name" || key == "file_name") {
             auto s = as_owned_string(value);
             if (!s) return bad();
