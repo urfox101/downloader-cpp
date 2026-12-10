@@ -247,6 +247,23 @@ void test_task_json_roundtrip() {
         if (want.referer) want.referer = to_valid_utf8(*want.referer);
         if (want.suggested_name) want.suggested_name = to_valid_utf8(*want.suggested_name);
         for (auto& m : want.mirrors) m = to_valid_utf8(m);
+        // Loading drops progress that cannot be resumed from (see task_from_json): ranges
+        // that do not tile a known total, and any state for an unknown total other than
+        // the single open-ended stream. A completed task is loaded as recorded.
+        if (want.status != Status::Completed) {
+            if (want.total && !want.segments.empty() &&
+                !verify_segment_layout(want.segments, *want.total)) {
+                want.segments.clear();
+                want.resumable = false;
+            }
+            if (!want.total) {
+                want.resumable = false;
+                if (want.segments.size() != 1 || want.segments.front().start != 0 ||
+                    want.segments.front().end != kUnknownEnd) {
+                    want.segments.clear();
+                }
+            }
+        }
         if (const auto d = diff_tasks(want, back); !d.empty()) return "state: " + d;
         return {};
     }, 2.0);

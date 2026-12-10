@@ -9,6 +9,30 @@
 
 namespace dlcore {
 
+std::optional<HeaderList> headers_from_json(const json::Value& v) {
+    HeaderList out;
+    if (const auto* obj = v.as_object()) {
+        for (const auto& [name, value] : *obj) {
+            const auto s = value.as_string();
+            if (!s) return std::nullopt;
+            out.emplace_back(name, std::string(*s));
+        }
+        return out;
+    }
+    if (const auto* arr = v.as_array()) {
+        for (const auto& pair : *arr) {
+            const auto* p = pair.as_array();
+            if (!p || p->size() != 2) return std::nullopt;
+            const auto name = (*p)[0].as_string();
+            const auto value = (*p)[1].as_string();
+            if (!name || !value) return std::nullopt;
+            out.emplace_back(std::string(*name), std::string(*value));
+        }
+        return out;
+    }
+    return std::nullopt;
+}
+
 json::Value task_to_json(const Task& t, bool for_export) {
     json::Object obj;
     obj["id"] = t.id;
@@ -261,6 +285,11 @@ Task task_from_json(const json::Value& v) {
             if (m.as_string()) t.mirrors.emplace_back(*m.as_string());
         }
     }
+    if (const auto* headers = v.get("headers")) {
+        if (auto parsed = headers_from_json(*headers); parsed && validate_headers(*parsed)) {
+            t.headers = std::move(*parsed);
+        }
+    }
     if (const auto* segs = v.get("segments"); segs && segs->as_array()) {
         for (const auto& sv : *segs->as_array()) {
             if (!sv.is_object()) continue;
@@ -270,6 +299,21 @@ Task task_from_json(const json::Value& v) {
             if (s && s->as_u64() && p && p->as_u64() && e && e->as_u64()) {
                 t.segments.push_back(Seg{*s->as_u64(), *p->as_u64(), *e->as_u64(), false});
             }
+        }
+    }
+    // Progress that does not tile the file cannot be resumed from; start over instead.
+    // A completed task keeps whatever it recorded: its segments only feed the size shown.
+    const bool finished = t.status == Status::Completed;
+    if (!finished && t.total && !t.segments.empty() &&
+        !verify_segment_layout(t.segments, *t.total)) {
+        t.segments.clear();
+        t.resumable = false;
+    }
+    if (!finished && !t.total) {
+        t.resumable = false;
+        if (t.segments.size() != 1 || t.segments.front().start != 0 ||
+            t.segments.front().end != kUnknownEnd) {
+            t.segments.clear();
         }
     }
     return t;
@@ -517,6 +561,10 @@ Result<std::uint64_t> Manager::add_entry(NewDownload d, const Settings& cfg, Url
         }
         if (index) index->urls.insert(d.url);
 
+        // Zero means the id space is used up (a loaded queue held UINT64_MAX): never wrap.
+        if (next_id_.load(std::memory_order_relaxed) == 0) {
+            return Result<std::uint64_t>::err("download ID space exhausted");
+        }
         auto t = std::make_shared<Task>();
         t->id = next_id_.fetch_add(1, std::memory_order_relaxed);
         t->url = std::move(d.url);
@@ -875,15 +923,12 @@ void Manager::save_now() {
         std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
         if (!out) return;
         out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
-        out.flush();
+        out.close();
+        if (!out) return;
     }
+    // Never remove the existing queue file: a failed rename must leave it in place.
     std::error_code ec;
     std::filesystem::rename(tmp, path, ec);
-    if (ec) {
-        std::filesystem::remove(path, ec);
-        ec.clear();
-        std::filesystem::rename(tmp, path, ec);
-    }
     if (!ec) {
         last_saved_bytes_ = bytes;
     }

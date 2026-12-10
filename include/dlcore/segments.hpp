@@ -30,6 +30,9 @@ struct ProbeResult {
 [[nodiscard]] std::vector<Seg> plan_segments(std::uint64_t total, std::uint32_t conns);
 [[nodiscard]] std::optional<std::size_t> claim_segment(
     std::vector<Seg>& segs, bool can_split);
+// Segments tile [0, total) exactly, each with start <= pos <= end.
+[[nodiscard]] Result<void> verify_segment_layout(
+    const std::vector<Seg>& segs, std::uint64_t total);
 [[nodiscard]] Result<void> verify_segment_coverage(
     const std::vector<Seg>& segs, std::uint64_t total);
 
