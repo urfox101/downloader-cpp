@@ -593,9 +593,9 @@ Result<std::uint64_t> download_from_peers(
 
             if (!piece_ok) break;
             // Verify piece SHA-1 hash
-            Sha1Hasher h;
-            h.update(piece_buf);
-            if (h.finalize() != meta.piece_hashes[pi]) {
+            // hash_bytes uses the platform SHA-1 (CNG / OpenSSL), several times faster
+            // than Sha1Hasher on whole pieces.
+            if (hash_bytes(piece_buf, HashAlgo::Sha1) != to_hex_lower(meta.piece_hashes[pi])) {
                 return Result<std::uint64_t>::err(
                     "verification failed: torrent piece " + std::to_string(pi) + " SHA-1 mismatch");
             }
