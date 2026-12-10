@@ -5,9 +5,6 @@
  "extDesc": {
   "message": "Envía las descargas a la app Downloader (multiconexión, reanudables)."
  },
- "menuDownload": {
-  "message": "Descargar con Downloader"
- },
  "menuLink": {
   "message": "Descargar enlace con Downloader"
  },
@@ -71,16 +68,5 @@
     "content": "$1"
    }
   }
- },
- "sentLinks": {
-  "message": "Se enviaron $X$ enlaces a Downloader",
-  "placeholders": {
-   "x": {
-    "content": "$1"
-   }
-  }
- },
- "noLinks": {
-  "message": "No hay enlaces en esta página"
  }
 }

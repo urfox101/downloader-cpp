@@ -103,7 +103,6 @@ using UniqueIcon = UniqueHandle<HICON, IconTraits>;
 using UniqueBitmap = UniqueHandle<HBITMAP, GdiObjTraits<HBITMAP>>;
 using UniqueFont = UniqueHandle<HFONT, GdiObjTraits<HFONT>>;
 using UniqueBrush = UniqueHandle<HBRUSH, GdiObjTraits<HBRUSH>>;
-using UniquePen = UniqueHandle<HPEN, GdiObjTraits<HPEN>>;
 using UniqueRegion = UniqueHandle<HRGN, GdiObjTraits<HRGN>>;
 using UniqueDc = UniqueHandle<HDC, DcTraits>;
 using UniqueMenu = UniqueHandle<HMENU, MenuTraits>;

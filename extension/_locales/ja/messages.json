@@ -5,9 +5,6 @@
  "extDesc": {
   "message": "ダウンロードを Downloader アプリに渡します（マルチ接続・レジューム対応）。"
  },
- "menuDownload": {
-  "message": "Downloader でダウンロード"
- },
  "menuLink": {
   "message": "リンクを Downloader でダウンロード"
  },
@@ -71,16 +68,5 @@
     "content": "$1"
    }
   }
- },
- "sentLinks": {
-  "message": "$X$ 件のリンクを Downloader に送りました",
-  "placeholders": {
-   "x": {
-    "content": "$1"
-   }
-  }
- },
- "noLinks": {
-  "message": "このページにリンクはありません"
  }
 }

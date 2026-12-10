@@ -56,7 +56,6 @@
 
 #include <windows.h>
 
-#include <array>
 #include <cstdint>
 
 namespace dl::ui {
@@ -105,50 +104,10 @@ enum class IconId : std::uint16_t {
     ShieldFail = IDR_SVG_SHIELD_FAIL,
 };
 
-inline constexpr std::array<IconId, 35> kAllIconIds = {
-    IconId::App,
-    IconId::Add,
-    IconId::Start,
-    IconId::Pause,
-    IconId::StartAll,
-    IconId::PauseAll,
-    IconId::Delete,
-    IconId::Clear,
-    IconId::Settings,
-    IconId::Compact,
-    IconId::Language,
-    IconId::ImportQueue,
-    IconId::ExportQueue,
-    IconId::Folder,
-    IconId::Info,
-    IconId::Search,
-    IconId::Speed,
-    IconId::CatAll,
-    IconId::CatActive,
-    IconId::CatCompleted,
-    IconId::CatVideo,
-    IconId::CatMusic,
-    IconId::CatArchives,
-    IconId::CatDocuments,
-    IconId::CatPrograms,
-    IconId::CatImages,
-    IconId::CatOther,
-    IconId::StatusQueued,
-    IconId::StatusDownloading,
-    IconId::StatusPaused,
-    IconId::StatusVerifying,
-    IconId::StatusCompleted,
-    IconId::StatusError,
-    IconId::ShieldCheck,
-    IconId::ShieldFail,
-};
-
 enum ControlId : int {
-    IDC_TOOLBAR = 1010,
     IDC_TOTAL_SPEED = 1011,
     IDC_SIDEBAR_LIST = 1020,
     IDC_SEARCH_EDIT = 1030,
-    IDC_SEARCH_ICON = 1031,
     IDC_DOWNLOAD_LIST = 1040,
     IDC_DETAIL_NAME = 1051,
     IDC_DETAIL_URL = 1052,
@@ -157,7 +116,6 @@ enum ControlId : int {
     IDC_BTN_DETAIL_PROPS = 1055,
     IDC_BTN_DETAIL_FOLDER = 1056,
     IDC_BTN_DETAIL_COPY_URL = 1057,
-    IDC_STATUS_BAR = 1070,
     IDC_BTN_ADD = 1101,
     IDC_BTN_START = 1102,
     IDC_BTN_PAUSE = 1103,
@@ -189,7 +147,6 @@ enum CommandId : WORD {
     IDM_DELETE_WITH_FILE = 2016,
     IDM_OPEN_FILE = 2017,
     IDM_TASK_PROPERTIES = 2018,
-    IDM_RESTART_TASK = 2019,
     IDM_FOCUS_SEARCH = 2020,
     IDM_OPEN_FOLDER = 2031,
     IDM_COPY_URL = 2032,
