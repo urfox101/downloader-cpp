@@ -17,6 +17,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <winioctl.h>
 #else
 #include <fcntl.h>
 #include <unistd.h>
@@ -33,7 +34,8 @@ public:
     PositionedFile(const PositionedFile&) = delete;
     PositionedFile& operator=(const PositionedFile&) = delete;
 
-    Result<void> open(const std::filesystem::path& path, bool truncate) {
+    // `sparse`: several connections will write at scattered offsets.
+    Result<void> open(const std::filesystem::path& path, bool truncate, bool sparse) {
         close();
 #ifdef _WIN32
         const DWORD disp = truncate ? CREATE_ALWAYS : OPEN_ALWAYS;
@@ -48,7 +50,18 @@ public:
         if (handle_ == INVALID_HANDLE_VALUE) {
             return Result<void>::err("cannot open file for writing: " + path.string());
         }
+        // On a normal NTFS file a write past the valid data length first zero-fills the
+        // gap synchronously, so connections writing at scattered offsets ran 4-40x
+        // slower than in-order writes; in a sparse file the gap stays a hole. The flag
+        // is left on the finished file (it has no holes then): clearing it made NTFS
+        // rewrite the file, about 3 s per GiB. Where unsupported (FAT, exFAT) the
+        // writes just take the slow path, as before.
+        if (sparse) {
+            DWORD returned = 0;
+            DeviceIoControl(handle_, FSCTL_SET_SPARSE, nullptr, 0, nullptr, 0, &returned, nullptr);
+        }
 #else
+        (void)sparse;
         const int flags = O_CREAT | O_RDWR | (truncate ? O_TRUNC : 0);
         fd_ = ::open(path.c_str(), flags, 0644);
         if (fd_ < 0) {
@@ -61,18 +74,19 @@ public:
     Result<void> write_at(std::uint64_t offset, std::span<const std::uint8_t> data) {
         if (data.empty()) return Result<void>::ok();
 #ifdef _WIN32
-        std::lock_guard lock(win_mu_);
-        LARGE_INTEGER li{};
-        li.QuadPart = static_cast<LONGLONG>(offset);
-        if (!SetFilePointerEx(handle_, li, nullptr, FILE_BEGIN)) {
-            return Result<void>::err("disk write error: seek failed");
-        }
+        // Positional write (the pwrite equivalent on a synchronous handle): no shared
+        // file pointer, so the workers no longer serialise on a seek+write mutex.
         std::size_t done = 0;
         while (done < data.size()) {
+            const std::uint64_t at = offset + done;
+            OVERLAPPED ov{};
+            ov.Offset = static_cast<DWORD>(at & 0xFFFFFFFFULL);
+            ov.OffsetHigh = static_cast<DWORD>(at >> 32);
             DWORD written = 0;
             if (!WriteFile(
                     handle_, data.data() + done,
-                    static_cast<DWORD>(data.size() - done), &written, nullptr)) {
+                    static_cast<DWORD>(data.size() - done), &written, &ov) ||
+                written == 0) {
                 return Result<void>::err("disk write error: WriteFile failed");
             }
             done += written;
@@ -125,7 +139,6 @@ public:
 private:
 #ifdef _WIN32
     HANDLE handle_{INVALID_HANDLE_VALUE};
-    std::mutex win_mu_;
 #else
     int fd_{-1};
 #endif
@@ -582,8 +595,9 @@ Outcome download_task(Task& task, std::mutex& task_mu, const EngineCtx& ctx) {
             use_range = task.resumable && total_size.has_value();
         }
 
+        const std::uint32_t worker_count = use_range ? conns : 1U;
         PositionedFile file;
-        if (auto open_res = file.open(part_path, truncate_part); !open_res) {
+        if (auto open_res = file.open(part_path, truncate_part, worker_count > 1); !open_res) {
             std::lock_guard lock(task_mu);
             task.status = Status::Error;
             task.error = open_res.error();
@@ -591,7 +605,6 @@ Outcome download_task(Task& task, std::mutex& task_mu, const EngineCtx& ctx) {
         }
 
         // Launch worker threads
-        const std::uint32_t worker_count = use_range ? conns : 1U;
         std::atomic<bool> failed{false};
         std::mutex err_mu;
         std::string worker_err;
@@ -599,8 +612,23 @@ Outcome download_task(Task& task, std::mutex& task_mu, const EngineCtx& ctx) {
 
         std::stop_callback forward_stop(ctx.stop, [&] { worker_stop.request_stop(); });
 
+        // Read size adapts per connection between 32 and 256 KiB. Each read costs a fixed
+        // ~28 us in WinHTTP, so 32 KiB reads capped one connection near 750 MiB/s and cost
+        // about a quarter of a core per 300 MiB/s. But a synchronous read returns only
+        // once the buffer is full, so on a slow link a large buffer would delay progress
+        // and pause: the size doubles while reads complete within 10 ms and halves when
+        // one takes over 100 ms. Under a speed limit it stays at 32 KiB, as before, so the
+        // limiter keeps pacing in small steps.
+        constexpr std::size_t kReadMin = 32U * 1024U;
+        constexpr std::size_t kReadMax = 256U * 1024U;
+        auto limited = [&]() {
+            return (ctx.task_limiter && ctx.task_limiter->rate() > 0) ||
+                   (ctx.global_limiter && ctx.global_limiter->rate() > 0);
+        };
+
         auto worker_fn = [&]() {
-            std::array<std::uint8_t, 32768> buf{};
+            std::vector<std::uint8_t> buf(kReadMax);
+            std::size_t read_size = kReadMin;
             while (!worker_stop.stop_requested() && !failed.load(std::memory_order_acquire)) {
                 std::optional<std::size_t> seg_idx;
                 std::uint64_t cur_pos = 0;
@@ -687,13 +715,22 @@ Outcome download_task(Task& task, std::mutex& task_mu, const EngineCtx& ctx) {
                         }
                         if (cur_pos >= live_end) break;
 
-                        std::size_t to_read = buf.size();
+                        if (limited()) read_size = kReadMin;
+                        std::size_t to_read = read_size;
                         if (live_end != kUnknownEnd) {
                             const std::uint64_t rem = live_end - cur_pos;
                             if (rem < to_read) to_read = static_cast<std::size_t>(rem);
                         }
+                        const auto read_start = std::chrono::steady_clock::now();
                         auto rd = r.body->read(
                             std::span<std::uint8_t>(buf.data(), to_read), worker_stop.get_token());
+                        const auto read_time = std::chrono::steady_clock::now() - read_start;
+                        if (rd && rd.value() == to_read && to_read == read_size &&
+                            read_time < std::chrono::milliseconds(10)) {
+                            read_size = std::min(read_size * 2, kReadMax);
+                        } else if (read_time > std::chrono::milliseconds(100)) {
+                            read_size = std::max(read_size / 2, kReadMin);
+                        }
                         if (!rd) {
                             stream_error = true;
                             stream_err_msg = rd.error();
@@ -757,7 +794,7 @@ Outcome download_task(Task& task, std::mutex& task_mu, const EngineCtx& ctx) {
                         // The retry starts at byte zero when Range was ignored.
                         // Drop any bytes beyond the new response's eventual EOF.
                         if (!use_range) {
-                            if (auto reset = file.open(part_path, true); !reset) {
+                            if (auto reset = file.open(part_path, true, false); !reset) {
                                 std::lock_guard el(err_mu);
                                 if (worker_err.empty()) worker_err = reset.error();
                                 failed.store(true, std::memory_order_release);
