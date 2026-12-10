@@ -1,14 +1,17 @@
 #include "dlcore/util.hpp"
 #include "dlcore/category.hpp"
+#include "dlcore/http_client.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <iomanip>
+#include <limits>
 #include <random>
 #include <sstream>
 
@@ -92,48 +95,75 @@ std::string human_eta(std::uint64_t secs) {
 }
 
 std::optional<std::uint64_t> parse_size(std::string_view input) {
+    // <digits>[.<digits>] or .<digits>, optional spaces, optional unit. The integer part is
+    // read exactly (not through a double), so every uint64 value round-trips; the
+    // fraction is scaled separately and rounded to the nearest byte.
     const std::string s = trim_ascii(input);
-    if (s.empty()) return std::nullopt;
+    const std::string_view sv(s);
     std::size_t pos = 0;
-    bool seen_dot = false;
-    while (pos < s.size()) {
-        const unsigned char c = static_cast<unsigned char>(s[pos]);
-        if (std::isdigit(c)) {
-            ++pos;
-        } else if (c == '.' && !seen_dot) {
-            seen_dot = true;
-            ++pos;
-        } else {
-            break;
-        }
+    while (pos < sv.size() && std::isdigit(static_cast<unsigned char>(sv[pos]))) ++pos;
+    const std::string_view int_digits = sv.substr(0, pos);
+    std::string_view frac_digits;
+    if (pos < sv.size() && sv[pos] == '.') {
+        const std::size_t frac_start = ++pos;
+        while (pos < sv.size() && std::isdigit(static_cast<unsigned char>(sv[pos]))) ++pos;
+        frac_digits = sv.substr(frac_start, pos - frac_start);
     }
-    if (pos == 0) return std::nullopt;
-    double val = 0.0;
-    try {
-        val = std::stod(s.substr(0, pos));
-    } catch (...) {
-        return std::nullopt;
-    }
-    if (!std::isfinite(val) || val < 0.0) return std::nullopt;
+    if (int_digits.empty() && frac_digits.empty()) return std::nullopt;
 
-    const std::string suffix = to_lower_ascii(trim_ascii(std::string_view(s).substr(pos)));
-    double mult = 1.0;
-    if (suffix.empty() || suffix == "b") {
-        mult = 1.0;
-    } else if (suffix == "k" || suffix == "kb" || suffix == "kib" || suffix == "k/s" || suffix == "kb/s") {
-        mult = 1024.0;
-    } else if (suffix == "m" || suffix == "mb" || suffix == "mib" || suffix == "m/s" || suffix == "mb/s") {
-        mult = 1024.0 * 1024.0;
-    } else if (suffix == "g" || suffix == "gb" || suffix == "gib" || suffix == "g/s" || suffix == "gb/s") {
-        mult = 1024.0 * 1024.0 * 1024.0;
-    } else {
-        return std::nullopt;
+    std::uint64_t whole = 0;
+    if (!int_digits.empty()) {
+        const auto [ptr, ec] =
+            std::from_chars(int_digits.data(), int_digits.data() + int_digits.size(), whole);
+        if (ec != std::errc() || ptr != int_digits.data() + int_digits.size()) return std::nullopt;
     }
-    const double scaled = val * mult;
-    if (scaled > static_cast<double>(std::numeric_limits<std::uint64_t>::max())) {
-        return std::nullopt;
+
+    // Units: what the speed fields accept, plus everything human_size() prints.
+    // "", "b", and for x in k, m, g, t: x, xb, xib, each optionally followed by "/s".
+    const std::string suffix = to_lower_ascii(trim_ascii(sv.substr(pos)));
+    unsigned shift = 0;
+    if (!suffix.empty() && suffix != "b") {
+        std::string_view unit = suffix;
+        if (unit.ends_with("/s")) unit.remove_suffix(2);
+        if (unit.size() == 3 && unit.substr(1) == "ib") {
+            unit = unit.substr(0, 1);
+        } else if (unit.size() == 2 && unit[1] == 'b') {
+            unit = unit.substr(0, 1);
+        }
+        if (unit == "k") shift = 10;
+        else if (unit == "m") shift = 20;
+        else if (unit == "g") shift = 30;
+        else if (unit == "t") shift = 40;
+        else return std::nullopt;
     }
-    return static_cast<std::uint64_t>(std::llround(scaled));
+
+    // Overflow is rejected, with one exception: a value with a unit that comes to exactly
+    // 2^64 bytes is read as UINT64_MAX. human_size() rounds the largest sizes up to that
+    // ("16777216 TiB"), and its output must parse.
+    constexpr std::uint64_t kMax = std::numeric_limits<std::uint64_t>::max();
+    if (shift > 0 && whole == (kMax >> shift) + 1) {
+        const bool zero_frac = frac_digits.find_first_not_of('0') == std::string_view::npos;
+        return zero_frac ? std::optional<std::uint64_t>(kMax) : std::nullopt;
+    }
+    if (shift > 0 && whole > (kMax >> shift)) return std::nullopt;
+    std::uint64_t total = whole << shift;
+    if (!frac_digits.empty()) {
+        // 0.<frac> * 2^shift < 2^40, so a double holds it with an error far below 1 byte;
+        // digits past the 20th cannot change the result and could only underflow.
+        const std::string frac_text = "0." + std::string(frac_digits.substr(0, 20));
+        double frac = 0.0;
+        const auto [ptr, ec] =
+            std::from_chars(frac_text.data(), frac_text.data() + frac_text.size(), frac);
+        if (ec != std::errc() || ptr != frac_text.data() + frac_text.size()) return std::nullopt;
+        const auto extra = static_cast<std::uint64_t>(
+            std::llround(std::ldexp(frac, static_cast<int>(shift))));
+        if (extra > kMax - total) {
+            if (extra - (kMax - total) == 1) return kMax;  // exactly 2^64 after rounding
+            return std::nullopt;
+        }
+        total += extra;
+    }
+    return total;
 }
 
 namespace {
@@ -639,14 +669,18 @@ Result<void> validate_source(std::string_view source) {
         scheme != "rtsp" && scheme != "mms" && scheme != "mmsh") {
         return Result<void>::err("unsupported url scheme: " + scheme);
     }
+    // The authority ends at the first '/', '?' or '#' (RFC 3986 3.2), as in parse_url.
     const auto rest = source.substr(scheme_end + 3);
-    const auto slash = rest.find('/');
-    const auto authority = (slash == std::string_view::npos) ? rest : rest.substr(0, slash);
+    const auto authority = rest.substr(0, rest.find_first_of("/?#"));
     if (authority.empty()) {
         return Result<void>::err("invalid url: missing host");
     }
     if (authority.find('@') != std::string_view::npos) {
         return Result<void>::err("invalid url: embedded credentials are not allowed");
+    }
+    // Accept exactly what the downloader can parse later (empty host, bad port, ...).
+    if (!parse_url(source)) {
+        return Result<void>::err("invalid url: bad host or port");
     }
     return Result<void>::ok();
 }

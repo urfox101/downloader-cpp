@@ -68,6 +68,25 @@ bool valid_utf8(std::string_view s) {
     return true;
 }
 
+// Test-side model of the documented repair: a byte that does not start a well-formed UTF-8
+// sequence becomes U+FFFD, everything else is copied.
+std::string repair_utf8(std::string_view s) {
+    std::string out;
+    std::size_t i = 0;
+    while (i < s.size()) {
+        const auto b0 = static_cast<unsigned char>(s[i]);
+        const std::size_t len = b0 < 0x80 ? 1 : (b0 & 0xE0) == 0xC0 ? 2 : (b0 & 0xF0) == 0xE0 ? 3 : (b0 & 0xF8) == 0xF0 ? 4 : 0;
+        if (len != 0 && i + len <= s.size() && valid_utf8(s.substr(i, len))) {
+            out.append(s.substr(i, len));
+            i += len;
+        } else {
+            out += "\xEF\xBF\xBD";
+            ++i;
+        }
+    }
+    return out;
+}
+
 std::span<const std::uint8_t> bytes_of(std::string_view s) {
     return {reinterpret_cast<const std::uint8_t*>(s.data()), s.size()};
 }
@@ -578,9 +597,10 @@ void test_human_size() {
     PT_CHECK(human_size(kU64Max).find("TiB") != std::string::npos);
 }
 
-// COUNTEREXAMPLE (util.cpp:121-126): parse_size has no TiB (or EiB) unit although human_size
-// prints TiB, so a size printed by the app cannot be typed back into a speed-limit field.
-void known_parse_size_rejects_human_tib() {
+// REGRESSION (was a COUNTEREXAMPLE): parse_size had no TiB unit although human_size prints TiB,
+// so a size printed by the app could not be typed back into a speed-limit field. The largest
+// sizes print as "16777216 TiB" (2^64 after rounding), which parse_size reads as UINT64_MAX.
+void test_parse_size_accepts_human_size() {
     const auto got = parse_size(human_size(3ULL << 40));
     PT_CHECK_MSG(got.has_value(), "parse_size(\"" << human_size(3ULL << 40) << "\") is nullopt");
     pt::for_all("parse(human_size(x)) ~ x", [](Rng& r) { return pt::gen_u64(r) >> r.below(30); }, [](const std::uint64_t& x) -> std::string {
@@ -649,10 +669,37 @@ void test_parse_size_suffixes() {
     PT_CHECK(parse_size("0.5K") == 512);
 }
 
-// COUNTEREXAMPLE (util.cpp:109-134): the number goes through double and std::llround (a signed
-// 64-bit result), so integers above 2^53 lose precision and values in [2^63, 2^64) overflow
-// llround: parse_size("18446744073709551615") returns 9223372036854775808.
-void known_parse_size_wrong_value_for_large_integers() {
+// REGRESSION (was a COUNTEREXAMPLE): the number went through double and std::llround (a signed
+// 64-bit result), so integers above 2^53 lost precision and values in [2^63, 2^64) overflowed
+// llround: parse_size("18446744073709551615") returned 9223372036854775808. The integer part is
+// now read exactly and every overflow is rejected.
+void test_parse_size_large_integers() {
+    PT_CHECK(!parse_size("18446744073709551616"));
+    PT_CHECK(!parse_size("16777217 TiB"));
+    PT_CHECK(!parse_size("16777216.5 TiB"));
+    PT_CHECK(parse_size("16777216 TiB") == kU64Max);
+    PT_CHECK(parse_size("16777215 TiB") == kU64Max - ((1ULL << 40) - 1));
+    PT_CHECK(!parse_size("17179869185 GiB"));
+    PT_CHECK(parse_size("17179869184 GiB") == kU64Max);
+    PT_CHECK(parse_size("3 TiB") == 3ULL << 40);
+    PT_CHECK(parse_size("2t") == 2ULL << 40);
+    PT_CHECK(parse_size("1.5 TB/s") == 3ULL << 39);
+    PT_CHECK(parse_size("512 KiB/s") == 512ULL << 10);
+    PT_CHECK(parse_size(".5k") == 512);
+    PT_CHECK(!parse_size("5 KiB/"));
+    PT_CHECK(!parse_size("5 PiB"));
+    PT_CHECK(!parse_size("1..5"));
+    pt::for_all("unit-scaled u64 exact or rejected", [](Rng& r) { return std::make_pair(pt::gen_u64(r) >> r.below(64), r.below(5)); },
+                [](const std::pair<std::uint64_t, std::uint64_t>& p) -> std::string {
+                    static const char* kUnits[5] = {"", " KiB", " MiB", " GiB", " TiB"};
+                    const unsigned shift = static_cast<unsigned>(p.second * 10);
+                    const auto got = parse_size(std::to_string(p.first) + kUnits[p.second]);
+                    const bool fits = shift == 0 || p.first <= (kU64Max >> shift);
+                    const bool is_2_64 = shift != 0 && p.first == (kU64Max >> shift) + 1;
+                    if (fits) return got == (p.first << shift) ? std::string() : "wrong value";
+                    if (is_2_64) return got == kU64Max ? std::string() : "2^64 not saturated";
+                    return got ? "overflow accepted" : std::string();
+                });
     const auto big = parse_size("18446744073709551615");
     PT_CHECK_MSG(!big || *big == kU64Max, "parse_size(2^64-1) = " << (big ? *big : 0));
     const auto odd = parse_size("9007199254740993");
@@ -734,14 +781,82 @@ void test_validate_source() {
     PT_CHECK(validate_source("https://user:pass@example.com/a").is_err());
 }
 
-// COUNTEREXAMPLE (util.cpp:430-437): validate_source accepts "http://:80/" and "http://h:70000/"
-// although parse_url rejects them, so the add succeeds and the download fails later; and it
-// rejects "http://host?next=a@b" because the authority is cut at '/' only (not at '?' or '#').
-void known_validate_source_parse_url_mismatch() {
+// REGRESSION (was a COUNTEREXAMPLE): validate_source accepted "http://:80/" and "http://h:70000/"
+// although parse_url rejects them, so the add succeeded and the download failed later; and it
+// rejected "http://host?next=a@b" because the authority was cut at '/' only (not at '?' or '#').
+void test_validate_source_agrees_with_parse_url() {
     for (const char* u : {"http://:80/", "http://h:70000/", "http://h:/x", "http://[::1/"}) {
         PT_CHECK_MSG(validate_source(u).is_err() || parse_url(u).has_value(), "validate_source ok but parse_url fails: " << u);
     }
     PT_CHECK_MSG(validate_source("http://example.com?next=a@b.c").is_ok(), "valid URL with '@' in the query was rejected");
+    PT_CHECK(validate_source("http://example.com#a@b").is_ok());
+    PT_CHECK(validate_source("http://u@example.com/").is_err());
+    pt::for_all("http(s) accepted => parse_url ok", [](Rng& r) {
+        return std::string(r.coin() ? "http://" : "https://") + pt::mutate(r, "h.example:8080/p?q=a@b#f", 3);
+    }, [](const std::string& u) -> std::string {
+        return (validate_source(u).is_err() || parse_url(u).has_value()) ? std::string() : "validate_source ok but parse_url fails";
+    }, 2.0);
+}
+
+// is_valid_utf8 / utf8_sequence_length / to_valid_utf8 / path_from_utf8 against the test-side
+// oracles valid_utf8 and repair_utf8. RANDOM(400*2) + the boundary cases of RFC 3629.
+void test_utf8_helpers() {
+    pt::for_all("utf8 helpers == oracle", [](Rng& r) { return r.coin() ? pt::gen_invalid_utf8(r, 12) : pt::gen_utf8(r, 12, true); },
+                [](const std::string& s) -> std::string {
+                    if (is_valid_utf8(s) != valid_utf8(s)) return "is_valid_utf8 disagrees";
+                    if (to_valid_utf8(s) != repair_utf8(s)) return "to_valid_utf8 disagrees";
+                    if (!valid_utf8(to_valid_utf8(s))) return "repair is not valid";
+                    if (valid_utf8(s) && to_valid_utf8(s) != s) return "valid text changed";
+                    try {
+                        const auto p = path_from_utf8(s);
+                        if (valid_utf8(s) && p.u8string() != std::u8string(s.begin(), s.end())) return "path text changed";
+                    } catch (const std::exception&) {
+                        return "path_from_utf8 threw";
+                    }
+                    return {};
+                }, 2.0);
+    for (const char* bad : {"\xC0\x80", "\xC1\xBF", "\xE0\x9F\xBF", "\xED\xA0\x80", "\xED\xBF\xBF", "\xF0\x8F\xBF\xBF", "\xF4\x90\x80\x80",
+                            "\xF5\x80\x80\x80", "\xFF", "\x80", "\xE2\x82"}) {
+        PT_CHECK_MSG(!is_valid_utf8(bad) && utf8_sequence_length(bad, 0) == 0, pt::escape(bad));
+    }
+    for (const char* good : {"\x7F", "\xC2\x80", "\xDF\xBF", "\xE0\xA0\x80", "\xED\x9F\xBF", "\xEE\x80\x80", "\xF0\x90\x80\x80", "\xF4\x8F\xBF\xBF"}) {
+        PT_CHECK_MSG(is_valid_utf8(good) && utf8_sequence_length(good, 0) == std::strlen(good), pt::escape(good));
+    }
+}
+
+// unique_name: every candidate is at most kMaxFileNameBytes, valid UTF-8, its own sanitize image
+// (Task::display_name() sanitises again and must name the file that was checked), and free.
+void test_unique_name_bounded(const std::filesystem::path& root) {
+    namespace fs = std::filesystem;
+    const fs::path dir = root / "unique";
+    fs::create_directories(dir);
+    pt::for_all("unique_name bounded and free", [](Rng& r) { return gen_any_name(r); }, [&](const std::string& in) -> std::string {
+        const std::string clean = sanitize_filename(in);
+        std::error_code ec;
+        fs::remove_all(dir, ec);
+        fs::create_directories(dir, ec);
+        // A file that cannot be created (a long name in a deep temp directory exceeds
+        // MAX_PATH) ends the uniqueness part of the case; the name checks still ran.
+        auto create = [&](const std::string& name) {
+            { std::ofstream(dir / name) << "x"; }
+            return fs::exists(dir / name, ec);
+        };
+        if (!create(clean)) return {};
+        std::string prev;
+        for (int i = 0; i < 3; ++i) {
+            const std::string u = unique_name(dir, in);
+            if (u.size() > kMaxFileNameBytes) return "too long: " + std::to_string(u.size());
+            if (!valid_utf8(u)) return "not valid UTF-8";
+            if (sanitize_filename(u) != u) return "not a sanitize fixed point: " + pt::escape(u.substr(0, 40));
+            if (fs::exists(dir / u)) return "name is taken";
+            if (u == prev) return "same name twice";
+            prev = u;
+            if (!create(u)) return {};
+        }
+        return {};
+    }, 0.5);
+    std::error_code ec;
+    fs::remove_all(dir, ec);
 }
 
 // ============================================================================ json ===
@@ -1684,13 +1799,15 @@ int main(int argc, char** argv) {
     s.test("util.name_from_disposition.rfc5987_language_tag", test_disposition_language_tag);
     s.test("util.name_from_disposition.rfc6266", test_disposition_rfc6266);
     s.test("util.human_size", test_human_size);
-    s.known_bug("util.parse_size.accepts_human_size_output", "util.cpp:121-126 no TiB unit", known_parse_size_rejects_human_tib);
+    s.test("util.parse_size.accepts_human_size_output", test_parse_size_accepts_human_size);
     s.test("util.human_eta", test_human_eta);
     s.test("util.parse_size.suffixes_and_totality", test_parse_size_suffixes);
-    s.known_bug("util.parse_size.large_integers", "util.cpp:109-134 double + llround", known_parse_size_wrong_value_for_large_integers);
+    s.test("util.parse_size.large_integers", test_parse_size_large_integers);
     s.test("util.misc", test_misc_util);
     s.test("util.validate_source", test_validate_source);
-    s.known_bug("util.validate_source.agrees_with_parse_url", "util.cpp:430-437 authority cut only at '/'", known_validate_source_parse_url_mismatch);
+    s.test("util.validate_source.agrees_with_parse_url", test_validate_source_agrees_with_parse_url);
+    s.test("util.utf8_helpers", test_utf8_helpers);
+    s.test("util.unique_name_bounded", [&] { test_unique_name_bounded(tmp.path()); });
 
     s.test("json.round_trip", test_json_roundtrip);
     s.test("json.integers", test_json_integers);
