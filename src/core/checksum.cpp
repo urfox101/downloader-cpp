@@ -6,7 +6,21 @@
 #include <cctype>
 #include <cstring>
 #include <fstream>
+#include <mutex>
 #include <sstream>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <bcrypt.h>
+#else
+#include <openssl/evp.h>
+#endif
 
 namespace dlcore {
 
@@ -485,58 +499,71 @@ void Blake2b512Hasher::compress(const std::uint8_t block[128], bool is_last) noe
     for (std::size_t i = 0; i < 16; ++i) {
         m[i] = load_le64(block + i * 8);
     }
-    std::array<std::uint64_t, 16> v{};
-    for (std::size_t i = 0; i < 8; ++i) {
-        v[i] = h_[i];
-        v[i + 8] = kBlake2bIv[i];
-    }
-    v[12] ^= t0_;
-    v[13] ^= t1_;
-    if (is_last) {
-        v[14] = ~v[14];
-    }
-    auto mix = [&](std::size_t a, std::size_t b, std::size_t c, std::size_t d,
-                   std::uint64_t x, std::uint64_t y) {
-        v[a] = v[a] + v[b] + x;
-        v[d] = std::rotr(v[d] ^ v[a], 32);
-        v[c] = v[c] + v[d];
-        v[b] = std::rotr(v[b] ^ v[c], 24);
-        v[a] = v[a] + v[b] + y;
-        v[d] = std::rotr(v[d] ^ v[a], 16);
-        v[c] = v[c] + v[d];
-        v[b] = std::rotr(v[b] ^ v[c], 63);
-    };
+    // The working vector lives in named locals so the compiler keeps it in registers;
+    // indexing a std::array through a lambda forced it through memory on every step.
+    std::uint64_t v0 = h_[0], v1 = h_[1], v2 = h_[2], v3 = h_[3];
+    std::uint64_t v4 = h_[4], v5 = h_[5], v6 = h_[6], v7 = h_[7];
+    std::uint64_t v8 = kBlake2bIv[0], v9 = kBlake2bIv[1], v10 = kBlake2bIv[2], v11 = kBlake2bIv[3];
+    std::uint64_t v12 = kBlake2bIv[4] ^ t0_, v13 = kBlake2bIv[5] ^ t1_;
+    std::uint64_t v14 = is_last ? ~kBlake2bIv[6] : kBlake2bIv[6], v15 = kBlake2bIv[7];
+#define DLCORE_B2_G(a, b, c, d, x, y)        \
+    do {                                     \
+        a = a + b + (x);                     \
+        d = std::rotr(d ^ a, 32);            \
+        c = c + d;                           \
+        b = std::rotr(b ^ c, 24);            \
+        a = a + b + (y);                     \
+        d = std::rotr(d ^ a, 16);            \
+        c = c + d;                           \
+        b = std::rotr(b ^ c, 63);            \
+    } while (false)
     for (std::size_t r = 0; r < 12; ++r) {
         const auto& s = kBlake2bSigma[r];
-        mix(0, 4, 8, 12, m[s[0]], m[s[1]]);
-        mix(1, 5, 9, 13, m[s[2]], m[s[3]]);
-        mix(2, 6, 10, 14, m[s[4]], m[s[5]]);
-        mix(3, 7, 11, 15, m[s[6]], m[s[7]]);
-        mix(0, 5, 10, 15, m[s[8]], m[s[9]]);
-        mix(1, 6, 11, 12, m[s[10]], m[s[11]]);
-        mix(2, 7, 8, 13, m[s[12]], m[s[13]]);
-        mix(3, 4, 9, 14, m[s[14]], m[s[15]]);
+        DLCORE_B2_G(v0, v4, v8, v12, m[s[0]], m[s[1]]);
+        DLCORE_B2_G(v1, v5, v9, v13, m[s[2]], m[s[3]]);
+        DLCORE_B2_G(v2, v6, v10, v14, m[s[4]], m[s[5]]);
+        DLCORE_B2_G(v3, v7, v11, v15, m[s[6]], m[s[7]]);
+        DLCORE_B2_G(v0, v5, v10, v15, m[s[8]], m[s[9]]);
+        DLCORE_B2_G(v1, v6, v11, v12, m[s[10]], m[s[11]]);
+        DLCORE_B2_G(v2, v7, v8, v13, m[s[12]], m[s[13]]);
+        DLCORE_B2_G(v3, v4, v9, v14, m[s[14]], m[s[15]]);
     }
-    for (std::size_t i = 0; i < 8; ++i) {
-        h_[i] ^= v[i] ^ v[i + 8];
-    }
+#undef DLCORE_B2_G
+    h_[0] ^= v0 ^ v8;
+    h_[1] ^= v1 ^ v9;
+    h_[2] ^= v2 ^ v10;
+    h_[3] ^= v3 ^ v11;
+    h_[4] ^= v4 ^ v12;
+    h_[5] ^= v5 ^ v13;
+    h_[6] ^= v6 ^ v14;
+    h_[7] ^= v7 ^ v15;
 }
 
 void Blake2b512Hasher::update(std::span<const std::uint8_t> data) noexcept {
     if (data.empty()) return;
     std::size_t offset = 0;
-    while (offset < data.size()) {
-        if (buf_len_ == 128) {
-            t0_ += 128;
-            if (t0_ < 128) ++t1_;
-            compress(buf_.data(), false);
-            buf_len_ = 0;
-        }
-        const std::size_t take = std::min(128 - buf_len_, data.size() - offset);
-        std::memcpy(buf_.data() + buf_len_, data.data() + offset, take);
+    // A block is compressed only once more input follows it: the final block must
+    // be compressed by finalize() with the last-block flag.
+    if (buf_len_ > 0 || data.size() <= 128) {
+        const std::size_t take = std::min(128 - buf_len_, data.size());
+        std::memcpy(buf_.data() + buf_len_, data.data(), take);
         buf_len_ += take;
-        offset += take;
+        offset = take;
+        if (offset == data.size()) return;
+        t0_ += 128;
+        if (t0_ < 128) ++t1_;
+        compress(buf_.data(), false);
+        buf_len_ = 0;
     }
+    while (data.size() - offset > 128) {
+        t0_ += 128;
+        if (t0_ < 128) ++t1_;
+        compress(data.data() + offset, false);
+        offset += 128;
+    }
+    const std::size_t rest = data.size() - offset;
+    std::memcpy(buf_.data(), data.data() + offset, rest);
+    buf_len_ = rest;
 }
 
 std::array<std::uint8_t, 64> Blake2b512Hasher::finalize() noexcept {
@@ -638,7 +665,143 @@ std::optional<Checksum> Checksum::guess(std::string_view input) {
     }
 }
 
+namespace {
+
+// Platform hash backend: CNG (bcrypt) on Windows, OpenSSL EVP elsewhere. Both use
+// the CPU's SHA extensions where present and are several times faster than the
+// portable hashers above, which remain the fallback when the backend is unavailable.
+#ifdef _WIN32
+
+LPCWSTR cng_algorithm_id(HashAlgo algo) noexcept {
+    switch (algo) {
+        case HashAlgo::Md5: return BCRYPT_MD5_ALGORITHM;
+        case HashAlgo::Sha1: return BCRYPT_SHA1_ALGORITHM;
+        case HashAlgo::Sha256: return BCRYPT_SHA256_ALGORITHM;
+        case HashAlgo::Sha512: return BCRYPT_SHA512_ALGORITHM;
+        case HashAlgo::Blake2b: return nullptr;  // not provided by CNG
+    }
+    return nullptr;
+}
+
+// Algorithm providers are expensive to open and safe to share between threads, so
+// each is opened once and kept for the life of the process.
+BCRYPT_ALG_HANDLE cng_provider(HashAlgo algo) noexcept {
+    static std::array<std::once_flag, 5> once;
+    static std::array<BCRYPT_ALG_HANDLE, 5> handles{};
+    const auto idx = static_cast<std::size_t>(algo);
+    if (idx >= handles.size()) return nullptr;
+    std::call_once(once[idx], [&] {
+        const LPCWSTR id = cng_algorithm_id(algo);
+        BCRYPT_ALG_HANDLE h = nullptr;
+        if (id && BCryptOpenAlgorithmProvider(&h, id, nullptr, 0) >= 0) handles[idx] = h;
+    });
+    return handles[idx];
+}
+
+class NativeHasher {
+public:
+    explicit NativeHasher(HashAlgo algo) noexcept {
+        if (const auto alg = cng_provider(algo)) {
+            if (BCryptCreateHash(alg, &hash_, nullptr, 0, nullptr, 0, 0) < 0) hash_ = nullptr;
+        }
+    }
+    ~NativeHasher() noexcept {
+        if (hash_) BCryptDestroyHash(hash_);
+    }
+    NativeHasher(const NativeHasher&) = delete;
+    NativeHasher& operator=(const NativeHasher&) = delete;
+
+    [[nodiscard]] bool ok() const noexcept { return hash_ != nullptr && !failed_; }
+
+    void update(std::span<const std::uint8_t> data) noexcept {
+        while (!data.empty() && ok()) {
+            const std::size_t n = std::min<std::size_t>(data.size(), 1U << 30);
+            if (BCryptHashData(hash_, const_cast<PUCHAR>(data.data()), static_cast<ULONG>(n), 0) < 0) {
+                failed_ = true;
+            }
+            data = data.subspan(n);
+        }
+    }
+
+    [[nodiscard]] std::optional<std::string> finalize(std::size_t digest_len) noexcept {
+        std::array<std::uint8_t, 64> out{};
+        if (!ok() || digest_len > out.size() ||
+            BCryptFinishHash(hash_, out.data(), static_cast<ULONG>(digest_len), 0) < 0) {
+            return std::nullopt;
+        }
+        return to_hex_lower(std::span<const std::uint8_t>(out.data(), digest_len));
+    }
+
+private:
+    BCRYPT_HASH_HANDLE hash_{nullptr};
+    bool failed_{false};
+};
+
+#else
+
+const EVP_MD* evp_digest(HashAlgo algo) noexcept {
+    switch (algo) {
+        case HashAlgo::Md5: return EVP_md5();
+        case HashAlgo::Sha1: return EVP_sha1();
+        case HashAlgo::Sha256: return EVP_sha256();
+        case HashAlgo::Sha512: return EVP_sha512();
+        case HashAlgo::Blake2b:
+#ifndef OPENSSL_NO_BLAKE2
+            return EVP_blake2b512();
+#else
+            return nullptr;
+#endif
+    }
+    return nullptr;
+}
+
+class NativeHasher {
+public:
+    explicit NativeHasher(HashAlgo algo) noexcept : ctx_(EVP_MD_CTX_new()) {
+        const EVP_MD* md = evp_digest(algo);
+        // Init fails for MD5 under a FIPS-only provider; the portable hasher takes over.
+        if (!ctx_ || !md || EVP_DigestInit_ex(ctx_, md, nullptr) != 1) failed_ = true;
+    }
+    ~NativeHasher() noexcept {
+        if (ctx_) EVP_MD_CTX_free(ctx_);
+    }
+    NativeHasher(const NativeHasher&) = delete;
+    NativeHasher& operator=(const NativeHasher&) = delete;
+
+    [[nodiscard]] bool ok() const noexcept { return ctx_ != nullptr && !failed_; }
+
+    void update(std::span<const std::uint8_t> data) noexcept {
+        if (ok() && !data.empty() && EVP_DigestUpdate(ctx_, data.data(), data.size()) != 1) {
+            failed_ = true;
+        }
+    }
+
+    [[nodiscard]] std::optional<std::string> finalize(std::size_t digest_len) noexcept {
+        std::array<std::uint8_t, EVP_MAX_MD_SIZE> out{};
+        unsigned int len = 0;
+        if (!ok() || EVP_DigestFinal_ex(ctx_, out.data(), &len) != 1 || len != digest_len) {
+            return std::nullopt;
+        }
+        return to_hex_lower(std::span<const std::uint8_t>(out.data(), len));
+    }
+
+private:
+    EVP_MD_CTX* ctx_{nullptr};
+    bool failed_{false};
+};
+
+#endif
+
+}  // namespace
+
 std::string hash_bytes(std::span<const std::uint8_t> data, HashAlgo algo) {
+    {
+        NativeHasher native(algo);
+        if (native.ok()) {
+            native.update(data);
+            if (auto hex = native.finalize(algo_hex_len(algo) / 2)) return std::move(*hex);
+        }
+    }
     switch (algo) {
         case HashAlgo::Md5: {
             Md5Hasher h;
@@ -683,7 +846,7 @@ Result<std::string> hash_file(
         return Result<std::string>::err("cannot open file for hashing: " + path.string());
     }
     std::vector<std::uint8_t> buf(1024 * 1024);
-    auto run = [&](auto& hasher) -> Result<std::string> {
+    auto feed = [&](auto& hasher) -> bool {
         std::uint64_t done = 0;
         while (in) {
             in.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
@@ -694,7 +857,25 @@ Result<std::string> hash_file(
                 if (progress) progress->store(done, std::memory_order_relaxed);
             }
         }
-        if (in.bad()) {
+        return !in.bad();
+    };
+    {
+        NativeHasher native(algo);
+        if (native.ok()) {
+            if (!feed(native)) {
+                return Result<std::string>::err("read error while hashing: " + path.string());
+            }
+            if (auto hex = native.finalize(algo_hex_len(algo) / 2)) {
+                return Result<std::string>::ok(std::move(*hex));
+            }
+            // The backend failed part-way: hash again with the portable implementation.
+            in.clear();
+            in.seekg(0);
+            if (!in) return Result<std::string>::err("read error while hashing: " + path.string());
+        }
+    }
+    auto run = [&](auto& hasher) -> Result<std::string> {
+        if (!feed(hasher)) {
             return Result<std::string>::err("read error while hashing: " + path.string());
         }
         const auto digest = hasher.finalize();

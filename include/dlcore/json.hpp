@@ -105,5 +105,7 @@ struct ParseResult {
 [[nodiscard]] ParseResult parse(std::string_view input, std::size_t max_depth = 64);
 [[nodiscard]] std::string dump_compact(const Value& v);
 [[nodiscard]] std::string dump_pretty(const Value& v, int indent = 2);
+// Appends `s` as a quoted, escaped JSON string: the same bytes dump_compact writes for it.
+void append_quoted(std::string& out, std::string_view s);
 
 }  // namespace dlcore::json

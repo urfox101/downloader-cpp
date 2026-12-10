@@ -110,6 +110,19 @@ private:
         if (!consume('"')) return ParseResult{std::nullopt, "expected '\"'"};
         std::string out;
         while (pos_ < in_.size()) {
+            // Take the run of plain characters up to the next quote, backslash or
+            // control character in one append instead of one push_back per byte.
+            std::size_t run = pos_;
+            while (run < in_.size()) {
+                const unsigned char rc = static_cast<unsigned char>(in_[run]);
+                if (rc == '"' || rc == '\\' || rc < 0x20) break;
+                ++run;
+            }
+            if (run > pos_) {
+                out.append(in_.data() + pos_, run - pos_);
+                pos_ = run;
+                if (pos_ >= in_.size()) break;
+            }
             const unsigned char c = static_cast<unsigned char>(in_[pos_++]);
             if (c == '"') {
                 return ParseResult{Value(std::move(out)), {}};
@@ -175,10 +188,10 @@ private:
             if (pos_ < in_.size() && (in_[pos_] == '+' || in_[pos_] == '-')) ++pos_;
             while (pos_ < in_.size() && std::isdigit(static_cast<unsigned char>(in_[pos_]))) ++pos_;
         }
-        const std::string token(in_.substr(start, pos_ - start));
+        const std::string_view token = in_.substr(start, pos_ - start);
         if (is_float) {
             try {
-                return ParseResult{Value(std::stod(token)), {}};
+                return ParseResult{Value(std::stod(std::string(token))), {}};
             } catch (...) {
                 return ParseResult{std::nullopt, "invalid float number"};
             }
@@ -243,9 +256,21 @@ private:
     std::size_t max_depth_{64};
 };
 
+constexpr bool needs_escape(unsigned char c) noexcept {
+    return c < 0x20 || c == '"' || c == '\\';
+}
+
 void escape_string(std::string& out, std::string_view s) {
     out.push_back('"');
-    for (unsigned char c : s) {
+    std::size_t i = 0;
+    while (i < s.size()) {
+        // Copy the run of characters that need no escaping in one append.
+        std::size_t j = i;
+        while (j < s.size() && !needs_escape(static_cast<unsigned char>(s[j]))) ++j;
+        out.append(s.data() + i, j - i);
+        if (j == s.size()) break;
+        const unsigned char c = static_cast<unsigned char>(s[j]);
+        i = j + 1;
         switch (c) {
             case '"': out += "\\\""; break;
             case '\\': out += "\\\\"; break;
@@ -268,15 +293,23 @@ void escape_string(std::string& out, std::string_view s) {
     out.push_back('"');
 }
 
+template <typename Int>
+void append_integer(std::string& out, Int v) {
+    char buf[24];
+    const auto [end, ec] = std::to_chars(buf, buf + sizeof(buf), v);
+    (void)ec;  // 24 bytes hold any 64-bit integer
+    out.append(buf, static_cast<std::size_t>(end - buf));
+}
+
 void dump_impl(std::string& out, const Value& v, int indent, int level) {
     if (std::holds_alternative<std::nullptr_t>(v.data)) {
         out += "null";
     } else if (const auto* b = std::get_if<bool>(&v.data)) {
         out += (*b ? "true" : "false");
     } else if (const auto* i = std::get_if<std::int64_t>(&v.data)) {
-        out += std::to_string(*i);
+        append_integer(out, *i);
     } else if (const auto* u = std::get_if<std::uint64_t>(&v.data)) {
-        out += std::to_string(*u);
+        append_integer(out, *u);
     } else if (const auto* d = std::get_if<double>(&v.data)) {
         if (!std::isfinite(*d)) {
             out += "null";
@@ -345,6 +378,10 @@ std::string dump_pretty(const Value& v, int indent) {
     std::string out;
     dump_impl(out, v, indent > 0 ? indent : 2, 0);
     return out;
+}
+
+void append_quoted(std::string& out, std::string_view s) {
+    escape_string(out, s);
 }
 
 }  // namespace dlcore::json
