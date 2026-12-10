@@ -233,11 +233,29 @@ std::string diff_tasks(const Task& a, const Task& b) {
 void test_task_json_roundtrip() {
     pt::for_all("task json round trip", [](Rng& r) { return gen_task(r); }, [](const TaskCase& c) -> std::string {
         const std::string text = json::dump_compact(task_to_json(c.t, false));
+        if (!valid_utf8(text)) return "dump is not valid UTF-8";
         const auto parsed = json::parse(text);
         if (!parsed) return "dump not parseable";
         const Task back = task_from_json(*parsed.value);
-        if (const auto d = diff_tasks(c.t, back); !d.empty()) return "state: " + d;
+        // JSON text is UTF-8: a string field with ill-formed bytes is written with U+FFFD in
+        // their place (json.hpp), so it comes back repaired; valid fields come back unchanged.
+        // (This test used to expect invalid bytes to survive, i.e. the invalid JSON text.)
+        Task want = c.t;
+        want.url = to_valid_utf8(want.url);
+        want.file_name = to_valid_utf8(want.file_name);
+        if (want.etag) want.etag = to_valid_utf8(*want.etag);
+        if (want.referer) want.referer = to_valid_utf8(*want.referer);
+        if (want.suggested_name) want.suggested_name = to_valid_utf8(*want.suggested_name);
+        for (auto& m : want.mirrors) m = to_valid_utf8(m);
+        if (const auto d = diff_tasks(want, back); !d.empty()) return "state: " + d;
         return {};
+    }, 2.0);
+    // The queue writer (save_now) must emit exactly dump_compact(task_to_json(t)), including the
+    // U+FFFD repair of invalid UTF-8 (both go through json::append_quoted / escape_string).
+    pt::for_all("append_task_state_json == dump_compact(task_to_json)", [](Rng& r) { return gen_task(r); }, [](const TaskCase& c) -> std::string {
+        std::string fast;
+        append_task_state_json(fast, c.t);
+        return fast == json::dump_compact(task_to_json(c.t, false)) ? std::string() : "the two queue writers differ";
     }, 2.0);
     pt::for_all("secrets not persisted", [](Rng& r) { return gen_task(r); }, [](const TaskCase& c) -> std::string {
         Task t = c.t;
@@ -647,7 +665,7 @@ int main(int argc, char** argv) {
     s.test("settings.round_trip", [&] { test_settings_roundtrip(tmp.path()); });
     s.known_bug("settings.no_field_dropped_on_save", "settings.cpp from_json ignores traffic_mode", [&] { known_settings_fields_dropped(tmp.path()); });
 #ifdef _WIN32
-    s.known_bug("settings.load_does_not_throw_on_unconvertible_path", "settings.cpp from_json path(string) throws on Windows", [&] { known_settings_load_throws_on_invalid_utf8(tmp.path()); });
+    s.test("settings.load_does_not_throw_on_unconvertible_path", [&] { known_settings_load_throws_on_invalid_utf8(tmp.path()); });
 #endif
     s.test("settings.schedule_exhaustive", test_schedule_exhaustive);
     s.test("http.parse_url_and_same_origin", test_parse_url_and_origin);

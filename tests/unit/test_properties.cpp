@@ -861,27 +861,65 @@ void test_unique_name_bounded(const std::filesystem::path& root) {
 
 // ============================================================================ json ===
 
-// RANDOM(400*3): parse(dump(v)) == v for every value the serialiser can emit except doubles
-// (see below) and lone surrogate escapes. PROVED structurally: dump_impl (json.cpp:271-329)
-// emits each container with explicit delimiters, escape_string (246-269) escapes exactly
-// '"', '\\' and < 0x20 and passes other bytes through, and the parser's string loop (113-157)
-// copies unescaped bytes verbatim, so string bytes (even invalid UTF-8) round trip.
+// The value dump() actually encodes: every string and key with its ill-formed UTF-8 bytes
+// replaced by U+FFFD (json.hpp documents this). Keys that collide after the repair keep the
+// last value in map order, as the parser's insert_or_assign does.
+Value canon_json(const Value& v) {
+    if (const auto s = v.as_string()) return Value(repair_utf8(*s));
+    if (const auto* a = v.as_array()) {
+        json::Array out;
+        for (const auto& x : *a) out.push_back(canon_json(x));
+        return Value(std::move(out));
+    }
+    if (const auto* o = v.as_object()) {
+        json::Object out;
+        for (const auto& [k, x] : *o) out[repair_utf8(k)] = canon_json(x);
+        return Value(std::move(out));
+    }
+    return v;
+}
+
+bool all_strings_valid(const Value& v) {
+    if (const auto s = v.as_string()) return valid_utf8(*s);
+    if (const auto* a = v.as_array()) {
+        for (const auto& x : *a) if (!all_strings_valid(x)) return false;
+    }
+    if (const auto* o = v.as_object()) {
+        for (const auto& [k, x] : *o) if (!valid_utf8(k) || !all_strings_valid(x)) return false;
+    }
+    return true;
+}
+
+// RANDOM(400*3): parse(dump(v)) == canon(v) for every value. PROVED structurally: dump_impl
+// emits each container with explicit delimiters, escape_string escapes '"', '\\' and < 0x20,
+// copies well-formed UTF-8 and writes U+FFFD for any other byte, and the parser's string loop
+// copies unescaped (necessarily valid) bytes verbatim. So valid UTF-8 strings round trip byte
+// for byte (canon(v) == v), and a string with invalid UTF-8 comes back repaired.
+// The expectation used to be parse(dump(v)) == v for invalid UTF-8 too; that is no longer
+// wanted: dump() then wrote text that is not JSON (RFC 8259 8.1), which strict readers such as
+// the browser extension reject.
 void test_json_roundtrip() {
     auto gen = [](Rng& r) { return JsonCase{gen_json(r, 4, false)}; };
-    pt::for_all("parse(dump_compact(v)) == v", gen, [](const JsonCase& c) -> std::string {
+    pt::for_all("parse(dump_compact(v)) == canon(v)", gen, [](const JsonCase& c) -> std::string {
         const auto p = json::parse(json::dump_compact(c.v));
         if (!p) return "parse failed: " + p.error;
-        return jeq(*p.value, c.v) ? std::string() : "value changed: " + json::dump_compact(*p.value);
+        if (all_strings_valid(c.v) && !jeq(*p.value, c.v)) return "valid UTF-8 value changed";
+        return jeq(*p.value, canon_json(c.v)) ? std::string() : "value changed: " + json::dump_compact(*p.value);
     }, 3.0);
-    pt::for_all("parse(dump_pretty(v)) == v", gen, [](const JsonCase& c) -> std::string {
+    pt::for_all("parse(dump_pretty(v)) == canon(v)", gen, [](const JsonCase& c) -> std::string {
         const auto p = json::parse(json::dump_pretty(c.v, 1 + static_cast<int>(c.v.data.index() % 4)));
         if (!p) return "parse failed: " + p.error;
-        return jeq(*p.value, c.v) ? std::string() : "value changed";
+        return jeq(*p.value, canon_json(c.v)) ? std::string() : "value changed";
     }, 2.0);
     pt::for_all("dump idempotent through parse", gen, [](const JsonCase& c) -> std::string {
+        // dump(v) == dump(canon(v)) and canon is a fixed point, so one cycle is the identity.
         const std::string d1 = json::dump_compact(c.v);
         const auto p = json::parse(d1);
-        return (p && json::dump_compact(*p.value) == d1) ? std::string() : "dump(parse(dump(v))) != dump(v)";
+        if (!p) return "dump not parseable";
+        const std::string d2 = json::dump_compact(*p.value);
+        if (d2 != json::dump_compact(canon_json(c.v))) return "dump(parse(dump(v))) != dump(canon(v))";
+        if (all_strings_valid(c.v) && d2 != d1) return "dump(parse(dump(v))) != dump(v)";
+        return {};
     });
     // Original examples.
     const auto p = json::parse(R"({"a":1,"b":[true,null,"hi\u0020there"]})");
@@ -906,13 +944,24 @@ void test_json_integers() {
     PT_CHECK(!json::parse("-"));
 }
 
-// COUNTEREXAMPLE (json.cpp:285): dump uses setprecision(15), but a double needs 17 significant
-// digits to round-trip, so 0.1 + 0.2 is written as 0.3. Some denormals also dump to text that
-// std::stod rejects with out_of_range (json.cpp:181), so the output cannot be parsed back.
-void known_json_double_precision() {
+// REGRESSION (was a COUNTEREXAMPLE): dump used setprecision(15), but a double needs 17 significant
+// digits to round-trip, so 0.1 + 0.2 was written as 0.3. Some denormals also dumped to text that
+// std::stod rejected with out_of_range, so the output could not be parsed back. dump now writes
+// the shortest round-trip form (std::to_chars), with ".0" when that form looks like an integer
+// (an integral double above 2^64 would otherwise not parse at all, and -0 would come back as 0).
+void test_json_double_round_trip() {
     const double d = 0.1 + 0.2;
     const auto p = json::parse(json::dump_compact(Value(d)));
     PT_CHECK_MSG(p && p.value->as_f64() == d, "0.1+0.2 dumped as " << json::dump_compact(Value(d)));
+    PT_CHECK(json::dump_compact(Value(0.5)) == "0.5");
+    PT_CHECK(json::dump_compact(Value(3.0)) == "3.0");
+    PT_CHECK(json::dump_compact(Value(-0.0)) == "-0.0");
+    PT_CHECK(json::dump_compact(Value(1e300)) == "1e+300");
+    PT_CHECK(json::dump_compact(Value(std::numeric_limits<double>::infinity())) == "null");
+    // Every number an older version wrote (std::ostream, precision 15) still parses.
+    for (const char* old : {"0.3", "1e+20", "1.5e-07", "-0", "3", "123456789012345", "4.94065645841247e-324"}) {
+        PT_CHECK_MSG(json::parse(old).value.has_value(), "old output rejected: " << old);
+    }
     pt::for_all("finite double round trip", [](Rng& r) { return JsonCase{gen_json(r, 0, true)}; }, [](const JsonCase& c) -> std::string {
         const auto* d = std::get_if<double>(&c.v.data);
         if (!d) return {};
@@ -1009,12 +1058,24 @@ void test_json_strings() {
     });
 }
 
-// COUNTEREXAMPLE (json.cpp:141-151): a high surrogate with no following \u escape, and any lone
-// low surrogate, are passed to append_utf8 as code points U+D800..U+DFFF, producing the
-// 3-byte CESU form ED A0 80, which is not valid UTF-8.
-void known_json_lone_surrogate() {
+// REGRESSION (was a COUNTEREXAMPLE): a high surrogate with no following \u escape, and any lone
+// low surrogate, were passed to append_utf8 as code points U+D800..U+DFFF, producing the 3-byte
+// CESU form ED A0 80, which is not valid UTF-8. A lone surrogate now decodes to U+FFFD (it is
+// valid JSON grammar, so rejecting it would refuse documents other writers produce), and a high
+// surrogate followed by an escape that is not a low surrogate leaves that escape to be decoded
+// on its own.
+void test_json_lone_surrogate() {
     const auto p = json::parse("\"\\ud800\"");
     PT_CHECK_MSG(!p || valid_utf8(*p.value->as_string()), "\\ud800 decoded to invalid UTF-8");
+    auto decodes_to = [](const char* doc, std::string_view want) {
+        const auto q = json::parse(doc);
+        PT_CHECK_MSG(q && q.value->as_string() && *q.value->as_string() == want, doc);
+    };
+    decodes_to("\"\\ud800\"", "\xEF\xBF\xBD");
+    decodes_to("\"\\udc00x\"", "\xEF\xBF\xBDx");
+    decodes_to("\"\\ud800\\u0041\"", "\xEF\xBF\xBD" "A");
+    decodes_to("\"\\ud800\\ud800\\udc00\"", "\xEF\xBF\xBD\xF0\x90\x80\x80");
+    decodes_to("\"\\ud83d\\ude00\"", "\xF0\x9F\x98\x80");
     pt::for_all("valid JSON text -> valid UTF-8 strings", [](Rng& r) {
         std::string s = "\"";
         for (std::size_t i = r.below(6); i > 0; --i) {
@@ -1030,22 +1091,60 @@ void known_json_lone_surrogate() {
     });
 }
 
-// COUNTEREXAMPLE (json.cpp:262): the serialiser copies string bytes >= 0x20 unchanged, so a
-// std::string holding invalid UTF-8 (a file name from a server header, say) is emitted as
+// REGRESSION (was a COUNTEREXAMPLE): the serialiser copied string bytes >= 0x20 unchanged, so a
+// std::string holding invalid UTF-8 (a file name from a server header, say) was emitted as
 // invalid JSON text which strict clients (browsers' Response.json(), the Chrome extension)
-// reject.
-void known_json_dump_invalid_utf8() {
+// reject. Such bytes are now written as U+FFFD, in dump_*() and append_quoted() alike.
+void test_json_dump_invalid_utf8() {
     const std::string out = json::dump_compact(Value(std::string("bad\xFF.txt")));
     PT_CHECK_MSG(valid_utf8(out), "dump_compact emitted invalid UTF-8: " << pt::escape(out));
+    PT_CHECK(out == "\"bad\xEF\xBF\xBD.txt\"");
     pt::for_all("dump output is valid UTF-8", [](Rng& r) { return pt::gen_invalid_utf8(r, 6); }, [](const std::string& s) -> std::string {
-        return valid_utf8(json::dump_compact(Value(s))) ? std::string() : "dump_compact emitted invalid UTF-8";
+        const std::string d = json::dump_compact(Value(s));
+        if (!valid_utf8(d)) return "dump_compact emitted invalid UTF-8";
+        std::string q;
+        json::append_quoted(q, s);
+        if (q != d) return "append_quoted differs from dump_compact";
+        const auto p = json::parse(d);
+        if (!p || !p.value->as_string() || *p.value->as_string() != repair_utf8(s)) return "does not read back as the repaired string";
+        return {};
     });
 }
 
-// COUNTEREXAMPLE (json.cpp:166-181): the number token is scanned permissively and handed to
-// std::stod / from_chars, which accept "01", "1.", "-.5" and "1e" (stod stops at the 'e' and
-// the rest of the token is ignored), none of which are JSON.
-void known_json_lenient_numbers() {
+// The parser never returns invalid UTF-8: overlongs, surrogates encoded in UTF-8, code points
+// above U+10FFFF, stray continuation bytes and truncated sequences inside a string decode to
+// U+FFFD, one per byte, exactly as dump() repairs them. They are not rejected, because older
+// versions wrote such bytes unchanged into downloads.json and those queues must still load.
+void test_json_repairs_invalid_utf8() {
+    for (const char* bad : {"\xFF", "\xC0\xAF", "\xED\xA0\x80", "\xF4\x90\x80\x80", "\x80", "\xE2\x82", "a\xE2\x82\xAC\xE2"}) {
+        const auto p = json::parse("\"" + std::string(bad) + "\"");
+        PT_CHECK_MSG(p && p.value->as_string() && *p.value->as_string() == repair_utf8(bad), "wrong repair of " << pt::escape(bad));
+    }
+    const auto k = json::parse("{\"\xFE\":1}");
+    PT_CHECK(k && k.value->get("\xEF\xBF\xBD") != nullptr);
+    pt::for_all("parse(string) == repair(string)", [](Rng& r) { return r.coin() ? pt::gen_invalid_utf8(r, 8) : pt::gen_utf8(r, 8, true); },
+                [](const std::string& s) -> std::string {
+                    std::string doc = "\"";
+                    std::string want;
+                    for (char c : s) {
+                        if (static_cast<unsigned char>(c) < 0x20) continue;
+                        if (c == '"' || c == '\\') doc += '\\';
+                        doc += c;
+                        want += c;
+                    }
+                    doc += '"';
+                    const auto p = json::parse(doc);
+                    if (!p || !p.value->as_string()) return "rejected";
+                    if (!valid_utf8(*p.value->as_string())) return "returned invalid UTF-8";
+                    return *p.value->as_string() == repair_utf8(want) ? std::string() : "repair differs from the model";
+                });
+}
+
+// REGRESSION (was a COUNTEREXAMPLE): the number token was scanned permissively and handed to
+// std::stod / from_chars, which accepted "01", "1.", "-.5" and "1e" (stod stopped at the 'e' and
+// the rest of the token was ignored), none of which are JSON. The scanner now follows the
+// RFC 8259 grammar exactly.
+void test_json_strict_numbers() {
     for (const char* bad : {"01", "1.", "-.5", "1e", "1e+", "00", "-01", "1.e3"}) {
         PT_CHECK_MSG(!json::parse(bad), "accepted non-JSON number " << bad);
     }
@@ -1081,17 +1180,24 @@ void known_json_lenient_numbers() {
     }, 2.0);
 }
 
-// COUNTEREXAMPLE (json.hpp:85-100): the numeric accessors cast without range checks.
-// as_u64() on a double >= 2^64 (e.g. parse("1e30")) is an out-of-range float-to-integer
-// conversion (undefined behaviour); as_i64() on a uint64 > INT64_MAX wraps to a negative number.
-// Both are reachable from file content (task_from_json reads "total", "added", ...).
-void known_json_accessors_out_of_range() {
+// REGRESSION (was a COUNTEREXAMPLE): the numeric accessors cast without range checks.
+// as_u64() on a double >= 2^64 (e.g. parse("1e30")) was an out-of-range float-to-integer
+// conversion (undefined behaviour); as_i64() on a uint64 > INT64_MAX wrapped to a negative number.
+// Both were reachable from file content (task_from_json reads "total", "added", ...). Out of
+// range now gives nullopt.
+void test_json_accessors_range_checked() {
     const auto big = json::parse("1e30");
     PT_CHECK(big.value.has_value());
     const auto u = big.value->as_u64();
     PT_CHECK_MSG(!u || *u == kU64Max, "as_u64(1e30) = " << (u ? *u : 0) << " (garbage instead of nullopt/saturation)");
     const auto w = Value(std::uint64_t{1} << 63).as_i64();
     PT_CHECK_MSG(!w || *w >= 0, "as_i64(2^63) = " << (w ? *w : 0));
+    PT_CHECK(!Value(1e30).as_u64() && !Value(-1e30).as_i64() && !Value(18446744073709551616.0).as_u64());
+    PT_CHECK(!Value(std::nan("")).as_u64() && !Value(std::nan("")).as_i64());
+    PT_CHECK(Value(-9223372036854775808.0).as_i64() == std::numeric_limits<std::int64_t>::min());
+    PT_CHECK(!Value(9223372036854775808.0).as_i64());
+    PT_CHECK(Value(42.9).as_u64() == 42U && Value(-1.5).as_i64() == -1);
+    PT_CHECK(Value(std::uint64_t{1} << 63).as_u64() == (std::uint64_t{1} << 63));
     pt::for_all("as_i64 sign", [](Rng& r) { return pt::gen_u64(r); }, [](const std::uint64_t& n) -> std::string {
         const auto i = Value(n).as_i64();
         if (n > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) && i && *i < 0) return "wrapped to negative";
@@ -1814,11 +1920,12 @@ int main(int argc, char** argv) {
     s.test("json.total_on_arbitrary_input", test_json_total);
     s.test("json.depth_guard", test_json_depth);
     s.test("json.strings_and_escapes", test_json_strings);
-    s.known_bug("json.double_round_trip", "json.cpp:285 setprecision(15); json.cpp:181 stod range", known_json_double_precision);
-    s.known_bug("json.lone_surrogate_yields_invalid_utf8", "json.cpp:141-151", known_json_lone_surrogate);
-    s.known_bug("json.dump_of_invalid_utf8_is_invalid_json", "json.cpp:262", known_json_dump_invalid_utf8);
-    s.known_bug("json.number_grammar_is_strict", "json.cpp:161-181 lenient scanner + stod", known_json_lenient_numbers);
-    s.known_bug("json.accessors_range_checked", "json.hpp:85-100 unchecked casts", known_json_accessors_out_of_range);
+    s.test("json.double_round_trip", test_json_double_round_trip);
+    s.test("json.lone_surrogate_yields_valid_utf8", test_json_lone_surrogate);
+    s.test("json.dump_of_invalid_utf8_is_valid_json", test_json_dump_invalid_utf8);
+    s.test("json.parse_repairs_invalid_utf8", test_json_repairs_invalid_utf8);
+    s.test("json.number_grammar_is_strict", test_json_strict_numbers);
+    s.test("json.accessors_range_checked", test_json_accessors_range_checked);
 
     s.test("checksum.published_vectors", test_hash_vectors);
     s.test("checksum.chunking_equals_one_shot", test_hash_chunking);
