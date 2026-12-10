@@ -211,7 +211,11 @@ Task task_from_json(const json::Value& v) {
     if (const auto* x = v.get("kind"); x && x->as_u64() && *x->as_u64() <= 2) {
         t.kind = static_cast<DownloadKind>(*x->as_u64());
     }
-    if (const auto* x = v.get("dir"); x && x->as_string()) t.dir = std::filesystem::path(*x->as_string());
+    // Text that is not valid UTF-8 cannot name a Windows directory (the conversion
+    // throws); the task then has no directory and the caller supplies the default.
+    if (const auto* x = v.get("dir"); x && x->as_string() && is_valid_utf8(*x->as_string())) {
+        t.dir = path_from_utf8(*x->as_string());
+    }
     if (const auto* x = v.get("file_name"); x && x->as_string()) t.file_name = std::string(*x->as_string());
     if (const auto* x = v.get("total"); x && x->as_u64()) t.total = *x->as_u64();
     if (const auto* x = v.get("etag"); x && x->as_string()) t.etag = std::string(*x->as_string());
@@ -352,6 +356,8 @@ void Manager::load_tasks() {
         if (t.status == Status::Downloading || t.status == Status::Verifying) {
             t.status = Status::Queued;
         }
+        // Never resolve a download against the working directory.
+        if (t.dir.empty()) t.dir = settings_.download_dir;
         max_id = std::max(max_id, t.id);
         auto e = std::make_unique<Entry>();
         e->task = std::make_shared<Task>(std::move(t));
@@ -519,7 +525,7 @@ Result<std::uint64_t> Manager::add_entry(NewDownload d, const Settings& cfg, Url
         const std::string guess_name = t->suggested_name.value_or(
             github_repo ? github_repo->repo + ".zip" : name_from_url(t->url));
         t->category = github_repo ? Category::Archive : category_from_name(guess_name);
-        t->dir = d.dir.value_or(cfg.folder_for_name(guess_name, t->category));
+        t->dir = (d.dir && !d.dir->empty()) ? *d.dir : cfg.folder_for_name(guess_name, t->category);
         t->connections = std::clamp(d.connections.value_or(cfg.max_connections), 1U, 32U);
         t->speed_limit = d.speed_limit.value_or(cfg.per_download_limit);
         t->checksum = std::move(d.checksum);

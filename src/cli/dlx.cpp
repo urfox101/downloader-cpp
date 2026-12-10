@@ -113,6 +113,13 @@ int main(int argc, char* argv[]) {
 #ifndef _WIN32
     std::signal(SIGPIPE, SIG_IGN);
 #endif
+    // Arguments become paths and names, which the library treats as UTF-8; on Windows
+    // argv is in the ANSI code page, where non-ASCII text made the path conversion throw.
+    std::vector<std::string> args_utf8 = dlcore::utf8_args(argc, argv);
+    std::vector<char*> argv_utf8;
+    for (auto& a : args_utf8) argv_utf8.push_back(a.data());
+    argv_utf8.push_back(nullptr);
+    argv = argv_utf8.data();
 
     std::filesystem::path out_dir = ".";
     std::optional<std::string> out_name;

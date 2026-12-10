@@ -691,15 +691,20 @@ bool looks_like_url(std::string_view source) noexcept {
 }
 
 std::filesystem::path default_state_dir() {
-    if (const char* env = std::getenv("DOWNLOADER_STATE_DIR"); env && *env) {
+#ifdef _WIN32
+    // The wide environment: getenv() returns ANSI code page bytes, which the UTF-8 path
+    // conversion rejects (a profile folder with non-ASCII characters crashed the app).
+    if (const wchar_t* env = _wgetenv(L"DOWNLOADER_STATE_DIR"); env && *env) {
         return std::filesystem::path(env);
     }
-#ifdef _WIN32
-    if (const char* appdata = std::getenv("LOCALAPPDATA"); appdata && *appdata) {
+    if (const wchar_t* appdata = _wgetenv(L"LOCALAPPDATA"); appdata && *appdata) {
         return std::filesystem::path(appdata) / "Downloader";
     }
     return std::filesystem::temp_directory_path() / "Downloader";
 #else
+    if (const char* env = std::getenv("DOWNLOADER_STATE_DIR"); env && *env) {
+        return std::filesystem::path(env);
+    }
     if (const char* xdg = std::getenv("XDG_CONFIG_HOME"); xdg && *xdg) {
         return std::filesystem::path(xdg) / "downloader";
     }
@@ -712,7 +717,7 @@ std::filesystem::path default_state_dir() {
 
 std::filesystem::path default_download_dir() {
 #ifdef _WIN32
-    if (const char* profile = std::getenv("USERPROFILE"); profile && *profile) {
+    if (const wchar_t* profile = _wgetenv(L"USERPROFILE"); profile && *profile) {
         return std::filesystem::path(profile) / "Downloads";
     }
     return std::filesystem::current_path();
