@@ -7,6 +7,7 @@
 #include <charconv>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <sstream>
 
 #ifdef _WIN32
@@ -77,7 +78,8 @@ private:
             return {std::nullopt, pos_, "invalid bencode string length"};
         }
         pos_ = colon + 1;
-        if (pos_ + len > in_.size()) return {std::nullopt, pos_, "truncated bencode byte string"};
+        // pos_ <= in_.size() here; `pos_ + len` could wrap for a huge length prefix.
+        if (len > in_.size() - pos_) return {std::nullopt, pos_, "truncated bencode byte string"};
         std::string out(in_.substr(pos_, len));
         pos_ += len;
         return {BValue{std::move(out)}, pos_, {}};
@@ -315,6 +317,10 @@ Result<TorrentMeta> parse_torrent_bytes(std::span<const std::uint8_t> bytes) {
 
     meta.name = sanitize_filename(*name->as_bytes());
     meta.piece_length = static_cast<std::uint64_t>(*plen->as_int());
+    // The peer protocol addresses blocks inside a piece with 32-bit offsets.
+    if (meta.piece_length > 0xFFFFFFFFULL) {
+        return Result<TorrentMeta>::err("torrent piece length is too large");
+    }
     const std::string& pbytes = *pieces->as_bytes();
     const std::size_t num_pieces = pbytes.size() / 20;
     meta.piece_hashes.resize(num_pieces);
@@ -337,6 +343,9 @@ Result<TorrentMeta> parse_torrent_bytes(std::span<const std::uint8_t> bytes) {
                 rel /= sanitize_filename(*seg.as_bytes());
             }
             const auto len = static_cast<std::uint64_t>(*flen->as_int());
+            if (len > std::numeric_limits<std::uint64_t>::max() - meta.total_length) {
+                return Result<TorrentMeta>::err("torrent file lengths overflow");
+            }
             meta.files.push_back(TorrentFileEntry{std::move(rel), len});
             meta.total_length += len;
         }
@@ -345,6 +354,15 @@ Result<TorrentMeta> parse_torrent_bytes(std::span<const std::uint8_t> bytes) {
         meta.files.push_back(TorrentFileEntry{std::filesystem::path(meta.name), meta.total_length});
     } else {
         return Result<TorrentMeta>::err("torrent info missing length/files");
+    }
+
+    // BEP 3: one hash per piece, the last piece possibly short. download_from_peers sizes
+    // its buffer from total_length and copies a piece per hash, so a mismatch would write
+    // past the buffer.
+    const std::uint64_t expected_pieces =
+        meta.total_length / meta.piece_length + (meta.total_length % meta.piece_length != 0 ? 1 : 0);
+    if (expected_pieces != meta.piece_hashes.size()) {
+        return Result<TorrentMeta>::err("torrent piece count does not match its length");
     }
 
     return Result<TorrentMeta>::ok(std::move(meta));
@@ -471,6 +489,20 @@ Result<std::uint64_t> download_from_peers(
     std::stop_token stop) {
     if (peers.empty()) {
         return Result<std::uint64_t>::err("torrent: no peers available");
+    }
+    // TorrentMeta is a plain struct: re-check what the piece loop below relies on (every
+    // piece offset lies inside full_data) instead of trusting the caller.
+    if (meta.piece_length == 0 || meta.piece_length > 0xFFFFFFFFULL ||
+        meta.total_length / meta.piece_length + (meta.total_length % meta.piece_length != 0 ? 1 : 0) !=
+            meta.piece_hashes.size()) {
+        return Result<std::uint64_t>::err("torrent: piece count does not match its length");
+    }
+    std::uint64_t file_sum = 0;
+    for (const auto& f : meta.files) {
+        if (f.length > meta.total_length - file_sum) {
+            return Result<std::uint64_t>::err("torrent: file lengths exceed the total length");
+        }
+        file_sum += f.length;
     }
     ensure_bt_wsa();
 

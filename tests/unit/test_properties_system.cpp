@@ -612,37 +612,39 @@ void test_torrent_parser_total() {
     if (ok.is_ok()) {
         PT_CHECK(ok.value().total_length == 40000 && ok.value().piece_length == 16384 && ok.value().piece_hashes.size() == 3);
     }
-    // Random mutations and arbitrary bytes. Digit runs are capped at 18 so the integer-overflow bug
-    // registered below (which hangs) cannot be hit here.
+    // Random mutations, including huge length prefixes (the digit runs used to be capped
+    // because one of them hung the parser; see test_torrent_length_overflow).
     pt::for_all("parse_torrent_bytes total (mutations)", [](Rng& r) {
         std::string s = pt::mutate(r, make_torrent(r.in(0, 100000), r.in(1, 40000), r.below(8)), 6);
-        std::string out;
-        std::size_t digits = 0;
-        for (char c : s) {
-            digits = std::isdigit(static_cast<unsigned char>(c)) ? digits + 1 : 0;
-            if (digits <= 18) out.push_back(c);
-        }
-        return out;
+        if (r.chance(1, 4)) s.insert(static_cast<std::size_t>(r.below(s.size() + 1)), std::to_string(pt::gen_u64(r)) + ":");
+        return s;
     }, [](const std::string& s) -> std::string {
         (void)parse_torrent_bytes(bytes_of(s));
         return {};
     }, 2.0);
 }
 
-// COUNTEREXAMPLE (torrent.cpp parse_bytes): `pos_ + len > size` wraps for a huge length prefix.
-// "l18446744073709551595:" (22 bytes) makes pos_ + len wrap back below size, so the element is
-// "found" at the same offset again and the list loop never terminates while its vector grows
-// without bound: a hang and then out-of-memory from a 22 byte input. Isolated in a child process.
-void known_torrent_length_overflow() {
+// REGRESSION (was a COUNTEREXAMPLE): `pos_ + len > size` wrapped for a huge length prefix.
+// "l18446744073709551595:" (22 bytes) made pos_ + len wrap back below size, so the element was
+// "found" at the same offset again and the list loop never terminated while its vector grew
+// without bound: a hang and then out-of-memory from a 22 byte input. The check is now
+// `len > size - pos_`. Still run in a child process, so a regression fails instead of hanging.
+void test_torrent_length_overflow() {
     const auto r = parse_torrent_bytes(bytes_of(std::string("l18446744073709551595:")));
     PT_CHECK(r.is_err());
+    for (std::uint64_t k = 0; k < 64; ++k) {
+        const std::string doc = "l" + std::to_string(kU64Max - k) + ":e";
+        PT_CHECK_MSG(parse_torrent_bytes(bytes_of(doc)).is_err(), doc);
+    }
 }
 
-// COUNTEREXAMPLE (torrent.cpp parse_torrent_bytes): total_length is not cross-checked against the
-// pieces. A torrent that declares length 10 with piece length 16384 but carries 2 piece hashes parses
-// "successfully"; the downloader then sizes its buffer from total_length and writes one full piece
-// per hash, so the second piece lands past the end of the buffer (heap overflow, remote input).
-void known_torrent_piece_count_mismatch() {
+// REGRESSION (was a COUNTEREXAMPLE, severity: heap overflow from remote input): total_length was
+// not cross-checked against the pieces. A torrent that declared length 10 with piece length 16384
+// but carried 2 piece hashes parsed "successfully"; download_from_peers sizes its buffer from
+// total_length and copies one piece per hash, so the second piece landed past the end of the
+// buffer. The parser now requires ceil(total / piece_length) hashes and sums file lengths with
+// an overflow check, and download_from_peers repeats the checks for a TorrentMeta built elsewhere.
+void test_torrent_piece_count_mismatch() {
     const auto r = parse_torrent_bytes(bytes_of(make_torrent(10, 16384, 2)));
     PT_CHECK_MSG(r.is_err(), "length 10, piece length 16384, 2 hashes was accepted");
     // The multi-file sum can also wrap: lengths 2^63-1, 2^63-1, 2 add up to 0.
@@ -651,6 +653,21 @@ void known_torrent_piece_count_mismatch() {
         "4:name1:d12:piece lengthi16384e6:pieces0:ee";
     const auto m = parse_torrent_bytes(bytes_of(multi));
     PT_CHECK_MSG(m.is_err() || m.value().total_length >= 9223372036854775807ULL, "file lengths wrapped to " << (m.is_ok() ? m.value().total_length : 0));
+    // EXHAUSTIVE over small shapes: accepted iff hashes == ceil(length / piece_length).
+    for (std::uint64_t len = 0; len <= 70; ++len) {
+        for (std::uint64_t plen = 1; plen <= 24; ++plen) {
+            for (std::size_t h = 0; h <= 8; ++h) {
+                const bool want = h == (len + plen - 1) / plen;
+                if (parse_torrent_bytes(bytes_of(make_torrent(len, plen, h))).is_ok() != want) {
+                    pt::record_counterexample("piece count", std::make_tuple(len, plen, h), want ? "rejected a consistent torrent" : "accepted an inconsistent torrent");
+                    return;
+                }
+            }
+        }
+    }
+    pt::note_check();
+    PT_CHECK(parse_torrent_bytes(bytes_of(make_torrent(1ULL << 33, 1ULL << 32, 2))).is_err());  // piece length above 32 bits
+    PT_CHECK(parse_torrent_bytes(bytes_of(make_torrent((1ULL << 32) - 1, (1ULL << 32) - 1, 1))).is_ok());
 }
 
 }  // namespace
@@ -674,7 +691,7 @@ int main(int argc, char** argv) {
     s.test("sites.github_and_ids", test_github_repo_urls);
     s.test("segments.build_sources_credential_scoping", test_build_sources);
     s.test("torrent.parser_total_on_mutations", test_torrent_parser_total);
-    s.isolated_known_bug("torrent.bencode_length_overflow_hangs", "torrent.cpp parse_bytes pos_ + len wraps", 5000, known_torrent_length_overflow);
-    s.known_bug("torrent.piece_count_and_length_consistency", "torrent.cpp parse_torrent_bytes does not validate pieces vs length", known_torrent_piece_count_mismatch);
+    s.isolated("torrent.bencode_length_overflow_rejected", 5000, test_torrent_length_overflow);
+    s.test("torrent.piece_count_and_length_consistency", test_torrent_piece_count_mismatch);
     return s.run(argc, argv, "properties-system");
 }
