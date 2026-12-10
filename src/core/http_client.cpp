@@ -39,19 +39,6 @@ std::optional<std::uint16_t> ParsedUrl::effective_port() const noexcept {
     return std::nullopt;
 }
 
-std::optional<std::string> ParsedUrl::origin_ascii() const {
-    const auto p = effective_port();
-    if (scheme.empty() || host.empty() || !p) return std::nullopt;
-    std::string out = scheme + "://" + to_lower_ascii(host);
-    const bool is_default = (scheme == "http" && *p == 80) ||
-                            (scheme == "https" && *p == 443) ||
-                            (scheme == "ftp" && *p == 21);
-    if (!is_default) {
-        out += ":" + std::to_string(*p);
-    }
-    return out;
-}
-
 std::string ParsedUrl::to_string() const {
     std::string out = scheme + "://";
     if (!userinfo.empty()) out += userinfo + "@";
@@ -226,97 +213,6 @@ Result<std::string> read_body_limited(
     }
     return Result<std::string>::ok(std::move(out));
 }
-
-// ================= Google Drive helpers =================
-namespace google_drive {
-
-bool is_drive(const ParsedUrl& url) noexcept {
-    return url.host == "drive.google.com" || url.host == "drive.usercontent.google.com" ||
-           url.host == "docs.google.com";
-}
-
-bool is_sign_in(const ParsedUrl& url) noexcept {
-    return url.host == "accounts.google.com";
-}
-
-Result<ParsedUrl> download_url(std::string_view input) {
-    const auto parsed = parse_url(input);
-    if (!parsed) return Result<ParsedUrl>::err("Google Drive: invalid url");
-    if (!is_drive(*parsed)) return Result<ParsedUrl>::ok(*parsed);
-
-    // Reject folder URLs
-    if (parsed->path.find("/folders/") != std::string::npos) {
-        return Result<ParsedUrl>::err(
-            "Google Drive: folder links are not supported; select individual files in your browser");
-    }
-    // /file/d/<ID>/...
-    std::string id;
-    if (const auto pos = parsed->path.find("/file/d/"); pos != std::string::npos) {
-        const auto start = pos + 8;
-        const auto end = parsed->path.find('/', start);
-        id = parsed->path.substr(start, end == std::string::npos ? std::string::npos : end - start);
-    } else if (parsed->query) {
-        // ?id=<ID>
-        std::string_view q = *parsed->query;
-        while (!q.empty()) {
-            const auto amp = q.find('&');
-            const auto part = (amp == std::string_view::npos) ? q : q.substr(0, amp);
-            if (part.starts_with("id=")) {
-                id = std::string(part.substr(3));
-                break;
-            }
-            if (amp == std::string_view::npos) break;
-            q = q.substr(amp + 1);
-        }
-    }
-    if (id.empty()) return Result<ParsedUrl>::ok(*parsed);
-    const std::string direct =
-        "https://drive.usercontent.google.com/download?id=" + id + "&export=download&confirm=t";
-    auto out = parse_url(direct);
-    if (!out) return Result<ParsedUrl>::err("Google Drive: failed to build download url");
-    return Result<ParsedUrl>::ok(*out);
-}
-
-bool is_html_page(const HttpResponse& response) noexcept {
-    if (const auto ct = response.first_header("content-type")) {
-        const std::string lower = to_lower_ascii(*ct);
-        return lower.find("text/html") != std::string::npos ||
-               lower.find("application/xhtml+xml") != std::string::npos;
-    }
-    return false;
-}
-
-Result<void> validate_file_response(const HttpResponse& response, bool drive_download) {
-    if (const auto u = parse_url(response.final_url); u && is_sign_in(*u)) {
-        return Result<void>::err("Google Drive: login required (redirected to accounts.google.com)");
-    }
-    if (drive_download && is_html_page(response)) {
-        return Result<void>::err("Google Drive: server returned an HTML page instead of file content");
-    }
-    return Result<void>::ok();
-}
-
-std::optional<ParsedUrl> parse_confirmation(const ParsedUrl& base, std::string_view html) {
-    // Look for download-form action="..." or confirm=... link
-    const auto form_pos = html.find("id=\"download-form\"");
-    if (form_pos != std::string_view::npos) {
-        const auto action_pos = html.find("action=\"", form_pos);
-        if (action_pos != std::string_view::npos) {
-            const auto end = html.find('"', action_pos + 8);
-            if (end != std::string_view::npos) {
-                std::string action(html.substr(action_pos + 8, end - (action_pos + 8)));
-                // Decode &amp;
-                for (std::size_t p = 0; (p = action.find("&amp;", p)) != std::string::npos;) {
-                    action.replace(p, 5, "&");
-                }
-                return resolve_relative_url(base, action);
-            }
-        }
-    }
-    return std::nullopt;
-}
-
-}  // namespace google_drive
 
 // ================= Platform Native HTTP Client =================
 namespace {

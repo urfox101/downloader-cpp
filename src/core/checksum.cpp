@@ -6,6 +6,7 @@
 #include <cctype>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <mutex>
 #include <sstream>
 
@@ -82,6 +83,60 @@ bool is_hex_string(std::string_view s) noexcept {
     return true;
 }
 
+// Block-buffered update shared by the MD5/SHA families: whole blocks are transformed
+// straight from `data`, the tail waits in `buf`.
+template <std::size_t BlockSize, class Transform>
+void absorb(std::array<std::uint8_t, BlockSize>& buf, std::size_t& buf_len,
+            std::span<const std::uint8_t> data, Transform transform) noexcept {
+    std::size_t offset = 0;
+    if (buf_len > 0) {
+        const std::size_t take = std::min(BlockSize - buf_len, data.size());
+        std::memcpy(buf.data() + buf_len, data.data(), take);
+        buf_len += take;
+        offset += take;
+        if (buf_len == BlockSize) {
+            transform(buf.data());
+            buf_len = 0;
+        }
+    }
+    while (offset + BlockSize <= data.size()) {
+        transform(data.data() + offset);
+        offset += BlockSize;
+    }
+    if (offset < data.size()) {
+        buf_len = data.size() - offset;
+        std::memcpy(buf.data(), data.data() + offset, buf_len);
+    }
+}
+
+// Appends the 0x80 terminator and zero padding, leaving `length_bytes` free at the end of
+// the block for the message length; an extra block is transformed when there is no room.
+template <std::size_t BlockSize, class Transform>
+void pad_for_length(std::array<std::uint8_t, BlockSize>& buf, std::size_t& buf_len,
+                    std::size_t length_bytes, Transform transform) noexcept {
+    const std::size_t limit = BlockSize - length_bytes;
+    buf[buf_len++] = 0x80U;
+    if (buf_len > limit) {
+        std::memset(buf.data() + buf_len, 0, BlockSize - buf_len);
+        transform(buf.data());
+        buf_len = 0;
+    }
+    std::memset(buf.data() + buf_len, 0, limit - buf_len);
+}
+
+// Runs `f` on a fresh portable hasher for `algo`; returns `unknown` for an out-of-range value.
+template <class F, class R = std::invoke_result_t<F, Md5Hasher&>>
+R with_portable_hasher(HashAlgo algo, F&& f, R unknown) {
+    switch (algo) {
+        case HashAlgo::Md5: { Md5Hasher h; return f(h); }
+        case HashAlgo::Sha1: { Sha1Hasher h; return f(h); }
+        case HashAlgo::Sha256: { Sha256Hasher h; return f(h); }
+        case HashAlgo::Sha512: { Sha512Hasher h; return f(h); }
+        case HashAlgo::Blake2b: { Blake2b512Hasher h; return f(h); }
+    }
+    return unknown;
+}
+
 }  // namespace
 
 // ================= MD5 (RFC 1321) =================
@@ -146,36 +201,12 @@ void Md5Hasher::transform(const std::uint8_t block[64]) noexcept {
 
 void Md5Hasher::update(std::span<const std::uint8_t> data) noexcept {
     count_ += data.size();
-    std::size_t offset = 0;
-    if (buf_len_ > 0) {
-        const std::size_t take = std::min(64 - buf_len_, data.size());
-        std::memcpy(buf_.data() + buf_len_, data.data(), take);
-        buf_len_ += take;
-        offset += take;
-        if (buf_len_ == 64) {
-            transform(buf_.data());
-            buf_len_ = 0;
-        }
-    }
-    while (offset + 64 <= data.size()) {
-        transform(data.data() + offset);
-        offset += 64;
-    }
-    if (offset < data.size()) {
-        buf_len_ = data.size() - offset;
-        std::memcpy(buf_.data(), data.data() + offset, buf_len_);
-    }
+    absorb(buf_, buf_len_, data, [this](const std::uint8_t* block) { transform(block); });
 }
 
 std::array<std::uint8_t, 16> Md5Hasher::finalize() noexcept {
     const std::uint64_t bit_len = count_ * 8ULL;
-    buf_[buf_len_++] = 0x80U;
-    if (buf_len_ > 56) {
-        std::memset(buf_.data() + buf_len_, 0, 64 - buf_len_);
-        transform(buf_.data());
-        buf_len_ = 0;
-    }
-    std::memset(buf_.data() + buf_len_, 0, 56 - buf_len_);
+    pad_for_length(buf_, buf_len_, 8, [this](const std::uint8_t* block) { transform(block); });
     store_le64(buf_.data() + 56, bit_len);
     transform(buf_.data());
 
@@ -235,36 +266,12 @@ void Sha1Hasher::transform(const std::uint8_t block[64]) noexcept {
 
 void Sha1Hasher::update(std::span<const std::uint8_t> data) noexcept {
     count_ += data.size();
-    std::size_t offset = 0;
-    if (buf_len_ > 0) {
-        const std::size_t take = std::min(64 - buf_len_, data.size());
-        std::memcpy(buf_.data() + buf_len_, data.data(), take);
-        buf_len_ += take;
-        offset += take;
-        if (buf_len_ == 64) {
-            transform(buf_.data());
-            buf_len_ = 0;
-        }
-    }
-    while (offset + 64 <= data.size()) {
-        transform(data.data() + offset);
-        offset += 64;
-    }
-    if (offset < data.size()) {
-        buf_len_ = data.size() - offset;
-        std::memcpy(buf_.data(), data.data() + offset, buf_len_);
-    }
+    absorb(buf_, buf_len_, data, [this](const std::uint8_t* block) { transform(block); });
 }
 
 std::array<std::uint8_t, 20> Sha1Hasher::finalize() noexcept {
     const std::uint64_t bit_len = count_ * 8ULL;
-    buf_[buf_len_++] = 0x80U;
-    if (buf_len_ > 56) {
-        std::memset(buf_.data() + buf_len_, 0, 64 - buf_len_);
-        transform(buf_.data());
-        buf_len_ = 0;
-    }
-    std::memset(buf_.data() + buf_len_, 0, 56 - buf_len_);
+    pad_for_length(buf_, buf_len_, 8, [this](const std::uint8_t* block) { transform(block); });
     store_be64(buf_.data() + 56, bit_len);
     transform(buf_.data());
 
@@ -327,36 +334,12 @@ void Sha256Hasher::transform(const std::uint8_t block[64]) noexcept {
 
 void Sha256Hasher::update(std::span<const std::uint8_t> data) noexcept {
     count_ += data.size();
-    std::size_t offset = 0;
-    if (buf_len_ > 0) {
-        const std::size_t take = std::min(64 - buf_len_, data.size());
-        std::memcpy(buf_.data() + buf_len_, data.data(), take);
-        buf_len_ += take;
-        offset += take;
-        if (buf_len_ == 64) {
-            transform(buf_.data());
-            buf_len_ = 0;
-        }
-    }
-    while (offset + 64 <= data.size()) {
-        transform(data.data() + offset);
-        offset += 64;
-    }
-    if (offset < data.size()) {
-        buf_len_ = data.size() - offset;
-        std::memcpy(buf_.data(), data.data() + offset, buf_len_);
-    }
+    absorb(buf_, buf_len_, data, [this](const std::uint8_t* block) { transform(block); });
 }
 
 std::array<std::uint8_t, 32> Sha256Hasher::finalize() noexcept {
     const std::uint64_t bit_len = count_ * 8ULL;
-    buf_[buf_len_++] = 0x80U;
-    if (buf_len_ > 56) {
-        std::memset(buf_.data() + buf_len_, 0, 64 - buf_len_);
-        transform(buf_.data());
-        buf_len_ = 0;
-    }
-    std::memset(buf_.data() + buf_len_, 0, 56 - buf_len_);
+    pad_for_length(buf_, buf_len_, 8, [this](const std::uint8_t* block) { transform(block); });
     store_be64(buf_.data() + 56, bit_len);
     transform(buf_.data());
 
@@ -425,38 +408,13 @@ void Sha512Hasher::update(std::span<const std::uint8_t> data) noexcept {
     const std::uint64_t old_low = total_low_;
     total_low_ += data.size();
     if (total_low_ < old_low) ++total_high_;
-
-    std::size_t offset = 0;
-    if (buf_len_ > 0) {
-        const std::size_t take = std::min(128 - buf_len_, data.size());
-        std::memcpy(buf_.data() + buf_len_, data.data(), take);
-        buf_len_ += take;
-        offset += take;
-        if (buf_len_ == 128) {
-            transform(buf_.data());
-            buf_len_ = 0;
-        }
-    }
-    while (offset + 128 <= data.size()) {
-        transform(data.data() + offset);
-        offset += 128;
-    }
-    if (offset < data.size()) {
-        buf_len_ = data.size() - offset;
-        std::memcpy(buf_.data(), data.data() + offset, buf_len_);
-    }
+    absorb(buf_, buf_len_, data, [this](const std::uint8_t* block) { transform(block); });
 }
 
 std::array<std::uint8_t, 64> Sha512Hasher::finalize() noexcept {
     const std::uint64_t bits_high = (total_high_ << 3) | (total_low_ >> 61);
     const std::uint64_t bits_low = total_low_ << 3;
-    buf_[buf_len_++] = 0x80U;
-    if (buf_len_ > 112) {
-        std::memset(buf_.data() + buf_len_, 0, 128 - buf_len_);
-        transform(buf_.data());
-        buf_len_ = 0;
-    }
-    std::memset(buf_.data() + buf_len_, 0, 112 - buf_len_);
+    pad_for_length(buf_, buf_len_, 16, [this](const std::uint8_t* block) { transform(block); });
     store_be64(buf_.data() + 112, bits_high);
     store_be64(buf_.data() + 120, bits_low);
     transform(buf_.data());
@@ -802,39 +760,10 @@ std::string hash_bytes(std::span<const std::uint8_t> data, HashAlgo algo) {
             if (auto hex = native.finalize(algo_hex_len(algo) / 2)) return std::move(*hex);
         }
     }
-    switch (algo) {
-        case HashAlgo::Md5: {
-            Md5Hasher h;
-            h.update(data);
-            const auto d = h.finalize();
-            return to_hex_lower(d);
-        }
-        case HashAlgo::Sha1: {
-            Sha1Hasher h;
-            h.update(data);
-            const auto d = h.finalize();
-            return to_hex_lower(d);
-        }
-        case HashAlgo::Sha256: {
-            Sha256Hasher h;
-            h.update(data);
-            const auto d = h.finalize();
-            return to_hex_lower(d);
-        }
-        case HashAlgo::Sha512: {
-            Sha512Hasher h;
-            h.update(data);
-            const auto d = h.finalize();
-            return to_hex_lower(d);
-        }
-        case HashAlgo::Blake2b: {
-            Blake2b512Hasher h;
-            h.update(data);
-            const auto d = h.finalize();
-            return to_hex_lower(d);
-        }
-    }
-    return {};
+    return with_portable_hasher(algo, [&](auto& h) {
+        h.update(data);
+        return to_hex_lower(h.finalize());
+    }, std::string{});
 }
 
 Result<std::string> hash_file(
@@ -881,14 +810,7 @@ Result<std::string> hash_file(
         const auto digest = hasher.finalize();
         return Result<std::string>::ok(to_hex_lower(digest));
     };
-    switch (algo) {
-        case HashAlgo::Md5: { Md5Hasher h; return run(h); }
-        case HashAlgo::Sha1: { Sha1Hasher h; return run(h); }
-        case HashAlgo::Sha256: { Sha256Hasher h; return run(h); }
-        case HashAlgo::Sha512: { Sha512Hasher h; return run(h); }
-        case HashAlgo::Blake2b: { Blake2b512Hasher h; return run(h); }
-    }
-    return Result<std::string>::err("unknown hash algorithm");
+    return with_portable_hasher(algo, run, Result<std::string>::err("unknown hash algorithm"));
 }
 
 Result<void> verify_file_checksum(const std::filesystem::path& path, const Checksum& expected) {
