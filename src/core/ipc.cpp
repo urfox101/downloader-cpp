@@ -1,6 +1,8 @@
 #include "dlcore/ipc.hpp"
 
+#include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstring>
 #include <fstream>
 #include <sstream>
@@ -176,9 +178,29 @@ Result<IpcEndpoint> IpcServer::start() {
 #else
             if (cs < 0) continue;
 #endif
+            // One thread serves every connection, so a client that connects and sends
+            // nothing (or never finishes its line) must not hold it: the request has to
+            // arrive within kRequestTimeout, and stop() is honoured while waiting.
+            constexpr auto kRequestTimeout = std::chrono::seconds(5);
+            const auto deadline = std::chrono::steady_clock::now() + kRequestTimeout;
             std::string line;
             std::array<char, 4096> buf{};
-            while (line.size() < 8 * 1024 * 1024) {
+            while (line.size() < 8 * 1024 * 1024 && !st.stop_requested()) {
+                const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    deadline - std::chrono::steady_clock::now());
+                if (left.count() <= 0) break;
+                const int wait_ms = static_cast<int>(std::min<std::int64_t>(left.count(), 200));
+#ifdef _WIN32
+                WSAPOLLFD cpfd{};
+                cpfd.fd = cs;
+                cpfd.events = POLLIN;
+                const int ready = WSAPoll(&cpfd, 1, wait_ms);
+#else
+                pollfd cpfd{static_cast<int>(cs), POLLIN, 0};
+                const int ready = ::poll(&cpfd, 1, wait_ms);
+#endif
+                if (ready < 0) break;
+                if (ready == 0) continue;
                 const auto n = ::recv(cs, buf.data(), static_cast<int>(buf.size()), 0);
                 if (n <= 0) break;
                 line.append(buf.data(), static_cast<std::size_t>(n));
