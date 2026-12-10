@@ -543,8 +543,7 @@ void Manager::start(std::uint64_t id) {
         std::lock_guard lock(entries_mu_);
         for (auto& e : entries_) {
             std::lock_guard tl(*e->task_mu);
-            if (e->task->id == id &&
-                (e->task->status == Status::Paused || e->task->status == Status::Error)) {
+            if (e->task->id == id && status_is_startable(e->task->status)) {
                 e->task->status = Status::Queued;
                 e->task->error.reset();
             }
@@ -578,7 +577,7 @@ void Manager::start_all() {
         std::lock_guard lock(entries_mu_);
         for (auto& e : entries_) {
             std::lock_guard tl(*e->task_mu);
-            if (e->task->status == Status::Paused || e->task->status == Status::Error) {
+            if (status_is_startable(e->task->status)) {
                 e->task->status = Status::Queued;
                 e->task->error.reset();
             }
@@ -593,8 +592,7 @@ void Manager::pause_all() {
         std::lock_guard lock(entries_mu_);
         for (auto& e : entries_) {
             std::lock_guard tl(*e->task_mu);
-            if (e->task->status == Status::Queued || e->task->status == Status::Downloading ||
-                e->task->status == Status::Verifying) {
+            if (status_is_active(e->task->status)) {
                 e->cancel.request_stop();
                 e->task->status = Status::Paused;
             }

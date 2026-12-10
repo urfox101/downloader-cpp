@@ -1,7 +1,10 @@
 #pragma once
 
+#include "dlcore/task.hpp"
+
 #include <cstddef>
 #include <iterator>
+#include <optional>
 #include <string_view>
 
 namespace dl::ui {
@@ -716,6 +719,36 @@ private:
     static_assert(std::size(kTable) == static_cast<std::size_t>(StrKey::Count),
                   "kTable needs exactly one row per StrKey");
 };
+
+// Localised display text for a task status and for a verification state ("—" when there is none).
+[[nodiscard]] inline std::wstring_view status_label(dlcore::Status st) noexcept {
+    switch (st) {
+        case dlcore::Status::Queued: return I18n::tr(StrKey::StatusQueued);
+        case dlcore::Status::Downloading: return I18n::tr(StrKey::StatusDownloading);
+        case dlcore::Status::Paused: return I18n::tr(StrKey::StatusPaused);
+        case dlcore::Status::Verifying: return I18n::tr(StrKey::StatusVerifying);
+        case dlcore::Status::Completed: return I18n::tr(StrKey::StatusCompleted);
+        case dlcore::Status::Error: return I18n::tr(StrKey::StatusError);
+    }
+    return L"—";
+}
+
+[[nodiscard]] inline std::wstring_view verify_state_label(dlcore::VerifyState v) noexcept {
+    switch (v) {
+        case dlcore::VerifyState::Verifying: return I18n::tr(StrKey::VerifyRunning);
+        case dlcore::VerifyState::Verified: return I18n::tr(StrKey::VerifyVerified);
+        case dlcore::VerifyState::Failed: return I18n::tr(StrKey::VerifyFailed);
+        case dlcore::VerifyState::NoChecksum: return I18n::tr(StrKey::VerifyNone);
+        case dlcore::VerifyState::Unverified: return I18n::tr(StrKey::VerifyUnverified);
+    }
+    return L"—";
+}
+
+[[nodiscard]] inline std::wstring_view verify_label(
+    const std::optional<dlcore::Verification>& v) noexcept {
+    if (!v) return L"—";
+    return verify_state_label(v->state);
+}
 
 static_assert(I18n::validate_table(), "All I18n StrKey entries must have non-empty ZhTw and En strings");
 

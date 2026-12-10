@@ -262,43 +262,16 @@ struct AboutDialogState {
     }
 };
 
-void ensure_about_class(HINSTANCE hinst) noexcept {
-    WNDCLASSEXW existing{};
-    if (GetClassInfoExW(hinst, kAboutDlgClass, &existing)) return;
-    WNDCLASSEXW wc{};
-    wc.cbSize = sizeof(wc);
-    wc.cbWndExtra = DLGWINDOWEXTRA;
-    wc.lpfnWndProc = &AboutDialogState::wnd_proc;
-    wc.hInstance = hinst;
-    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    wc.hbrBackground = nullptr;
-    wc.lpszClassName = kAboutDlgClass;
-    RegisterClassExW(&wc);
-}
-
-[[nodiscard]] RECT compute_window_rect(int client_w, int client_h, DWORD style, DWORD ex_style, UINT dpi) noexcept {
-    RECT rc{0, 0, client_w, client_h};
-    if (const HMODULE user32 = GetModuleHandleW(L"user32.dll")) {
-        using AdjustFn = BOOL(WINAPI*)(LPRECT, DWORD, BOOL, DWORD, UINT);
-        if (const FARPROC proc = GetProcAddress(user32, "AdjustWindowRectExForDpi")) {
-            const auto fn = std::bit_cast<AdjustFn>(proc);
-            if (fn(&rc, style, FALSE, ex_style, dpi)) return rc;
-        }
-    }
-    AdjustWindowRectEx(&rc, style, FALSE, ex_style);
-    return rc;
-}
-
 }  // namespace
 
 void show_about_dialog(HWND parent, HINSTANCE hinst, SvgIconRegistry& icons) {
-    ensure_about_class(hinst);
+    ensure_window_class(hinst, kAboutDlgClass, &AboutDialogState::wnd_proc, DLGWINDOWEXTRA);
     AboutDialogState state(hinst, icons);
 
     const UINT dpi = query_dpi(parent);
     constexpr DWORD kStyle = WS_POPUP | WS_CAPTION | WS_SYSMENU;
     constexpr DWORD kExStyle = WS_EX_DLGMODALFRAME;
-    const RECT wrc = compute_window_rect(
+    const RECT wrc = window_rect_for_client(
         scale_px(480, dpi), scale_px(346, dpi), kStyle, kExStyle, dpi);
 
     HWND dlg = CreateWindowExW(
@@ -306,32 +279,7 @@ void show_about_dialog(HWND parent, HINSTANCE hinst, SvgIconRegistry& icons) {
         CW_USEDEFAULT, wrc.right - wrc.left, wrc.bottom - wrc.top, parent, nullptr, hinst, &state);
     if (!dlg) return;
 
-    center_window_on_parent(dlg, parent);
-    if (parent && IsWindow(parent)) EnableWindow(parent, FALSE);
-    ShowWindow(dlg, SW_SHOW);
-    UpdateWindow(dlg);
-    SetFocus(state.hwnd_close);
-
-    MSG msg{};
-    while (!state.done && IsWindow(dlg)) {
-        const BOOL gm = GetMessageW(&msg, nullptr, 0, 0);
-        if (gm <= 0) {
-            if (gm == 0) PostQuitMessage(static_cast<int>(msg.wParam));
-            break;
-        }
-        if (!IsDialogMessageW(dlg, &msg)) {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-    }
-
-    if (parent && IsWindow(parent)) {
-        EnableWindow(parent, TRUE);
-        SetActiveWindow(parent);
-    }
-    if (IsWindow(dlg)) {
-        DestroyWindow(dlg);
-    }
+    run_modal_dialog(dlg, parent, state.hwnd_close, state.done);
 }
 
 }  // namespace dl::ui

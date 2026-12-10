@@ -10,8 +10,6 @@
 
 #include <algorithm>
 #include <array>
-#include <bit>
-#include <charconv>
 #include <cstdint>
 #include <filesystem>
 #include <sstream>
@@ -42,29 +40,6 @@ constexpr int kIdBrowseDir = 3301;
     return out;
 }
 
-[[nodiscard]] std::wstring get_window_text(HWND hwnd) {
-    if (!hwnd) return {};
-    const int len = GetWindowTextLengthW(hwnd);
-    if (len <= 0) return {};
-    std::wstring buf(static_cast<std::size_t>(len) + 1, L'\0');
-    const int copied = GetWindowTextW(hwnd, buf.data(), len + 1);
-    buf.resize(copied > 0 ? static_cast<std::size_t>(copied) : 0U);
-    return buf;
-}
-
-[[nodiscard]] std::optional<std::uint32_t> parse_uint_range(
-    std::string_view raw, std::uint32_t min_v, std::uint32_t max_v) noexcept {
-    const std::string trimmed = dlcore::trim_ascii(raw);
-    if (trimmed.empty()) return std::nullopt;
-    std::uint32_t val = 0;
-    const auto* begin = trimmed.data();
-    const auto* end = trimmed.data() + trimmed.size();
-    const auto [ptr, ec] = std::from_chars(begin, end, val);
-    if (ec != std::errc() || ptr != end) return std::nullopt;
-    if (val < min_v || val > max_v) return std::nullopt;
-    return val;
-}
-
 [[nodiscard]] std::vector<std::string> split_nonempty_lines(std::string_view text) {
     std::vector<std::string> out;
     std::size_t pos = 0;
@@ -80,20 +55,6 @@ constexpr int kIdBrowseDir = 3301;
         }
     }
     return out;
-}
-
-[[nodiscard]] RECT compute_dlg_rect(
-    int client_w, int client_h, DWORD style, DWORD ex_style, UINT dpi) noexcept {
-    RECT rc{0, 0, client_w, client_h};
-    if (const HMODULE user32 = GetModuleHandleW(L"user32.dll")) {
-        using AdjustFn = BOOL(WINAPI*)(LPRECT, DWORD, BOOL, DWORD, UINT);
-        if (const FARPROC proc = GetProcAddress(user32, "AdjustWindowRectExForDpi")) {
-            const auto fn = std::bit_cast<AdjustFn>(proc);
-            if (fn(&rc, style, FALSE, ex_style, dpi)) return rc;
-        }
-    }
-    AdjustWindowRectEx(&rc, style, FALSE, ex_style);
-    return rc;
 }
 
 struct AddDialogState {
@@ -558,20 +519,6 @@ struct AddDialogState {
     }
 };
 
-void ensure_add_class(HINSTANCE hinst) noexcept {
-    WNDCLASSEXW existing{};
-    if (GetClassInfoExW(hinst, kAddDlgClass, &existing)) return;
-    WNDCLASSEXW wc{};
-    wc.cbSize = sizeof(wc);
-    wc.cbWndExtra = DLGWINDOWEXTRA;
-    wc.lpfnWndProc = &AddDialogState::wnd_proc;
-    wc.hInstance = hinst;
-    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    wc.hbrBackground = nullptr;
-    wc.lpszClassName = kAddDlgClass;
-    RegisterClassExW(&wc);
-}
-
 }  // namespace
 
 std::optional<AddDownloadBatch> show_add_download_dialog(
@@ -580,13 +527,13 @@ std::optional<AddDownloadBatch> show_add_download_dialog(
     SvgIconRegistry& icons,
     const dlcore::Settings& current_settings,
     const std::wstring& prefill_urls) {
-    ensure_add_class(hinst);
+    ensure_window_class(hinst, kAddDlgClass, &AddDialogState::wnd_proc, DLGWINDOWEXTRA);
     AddDialogState state(hinst, icons, current_settings, prefill_urls);
 
     const UINT dpi = query_dpi(parent);
     constexpr DWORD kStyle = WS_POPUP | WS_CAPTION | WS_SYSMENU;
     constexpr DWORD kExStyle = WS_EX_DLGMODALFRAME;
-    const RECT wrc = compute_dlg_rect(
+    const RECT wrc = window_rect_for_client(
         scale_px(560, dpi), scale_px(622, dpi), kStyle, kExStyle, dpi);
 
     HWND dlg = CreateWindowExW(
@@ -594,32 +541,7 @@ std::optional<AddDownloadBatch> show_add_download_dialog(
         CW_USEDEFAULT, wrc.right - wrc.left, wrc.bottom - wrc.top, parent, nullptr, hinst, &state);
     if (!dlg) return std::nullopt;
 
-    center_window_on_parent(dlg, parent);
-    if (parent && IsWindow(parent)) EnableWindow(parent, FALSE);
-    ShowWindow(dlg, SW_SHOW);
-    UpdateWindow(dlg);
-    SetFocus(state.edit_urls);
-
-    MSG msg{};
-    while (!state.done && IsWindow(dlg)) {
-        const BOOL gm = GetMessageW(&msg, nullptr, 0, 0);
-        if (gm <= 0) {
-            if (gm == 0) PostQuitMessage(static_cast<int>(msg.wParam));
-            break;
-        }
-        if (!IsDialogMessageW(dlg, &msg)) {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-    }
-
-    if (parent && IsWindow(parent)) {
-        EnableWindow(parent, TRUE);
-        SetActiveWindow(parent);
-    }
-    if (IsWindow(dlg)) {
-        DestroyWindow(dlg);
-    }
+    run_modal_dialog(dlg, parent, state.edit_urls, state.done);
     return std::move(state.result);
 }
 

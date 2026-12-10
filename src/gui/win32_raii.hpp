@@ -13,6 +13,8 @@
 #define NOMINMAX
 #endif
 
+#include "dlcore/util.hpp"
+
 #include <windows.h>
 #include <commctrl.h>
 #include <shellapi.h>
@@ -21,6 +23,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <charconv>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -601,6 +604,94 @@ inline void center_window_on_parent(HWND hwnd, HWND parent) noexcept {
     }
 
     SetWindowPos(hwnd, nullptr, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+[[nodiscard]] inline std::wstring get_window_text(HWND hwnd) {
+    if (!hwnd) return {};
+    const int len = GetWindowTextLengthW(hwnd);
+    if (len <= 0) return {};
+    std::wstring buf(static_cast<std::size_t>(len) + 1, L'\0');
+    const int copied = GetWindowTextW(hwnd, buf.data(), len + 1);
+    buf.resize(copied > 0 ? static_cast<std::size_t>(copied) : 0U);
+    return buf;
+}
+
+// Parses a base-10 unsigned integer (surrounding ASCII whitespace allowed) within [min_v, max_v].
+[[nodiscard]] inline std::optional<std::uint32_t> parse_uint_range(
+    std::string_view raw, std::uint32_t min_v, std::uint32_t max_v) noexcept {
+    const std::string trimmed = dlcore::trim_ascii(raw);
+    if (trimmed.empty()) return std::nullopt;
+    std::uint32_t val = 0;
+    const auto* begin = trimmed.data();
+    const auto* end = trimmed.data() + trimmed.size();
+    const auto [ptr, ec] = std::from_chars(begin, end, val);
+    if (ec != std::errc() || ptr != end) return std::nullopt;
+    if (val < min_v || val > max_v) return std::nullopt;
+    return val;
+}
+
+// Outer window rectangle that gives a client area of client_w x client_h at `dpi`.
+[[nodiscard]] inline RECT window_rect_for_client(
+    int client_w, int client_h, DWORD style, DWORD ex_style, UINT dpi) noexcept {
+    RECT rc{0, 0, client_w, client_h};
+    if (const HMODULE user32 = GetModuleHandleW(L"user32.dll")) {
+        using AdjustFn = BOOL(WINAPI*)(LPRECT, DWORD, BOOL, DWORD, UINT);
+        if (const FARPROC proc = GetProcAddress(user32, "AdjustWindowRectExForDpi")) {
+            const auto fn = std::bit_cast<AdjustFn>(proc);
+            if (fn(&rc, style, FALSE, ex_style, dpi)) return rc;
+        }
+    }
+    AdjustWindowRectEx(&rc, style, FALSE, ex_style);
+    return rc;
+}
+
+// Registers a window class once per process. Classes whose proc ends in DefDlgProcW pass
+// DLGWINDOWEXTRA as `extra_bytes`.
+inline void ensure_window_class(
+    HINSTANCE hinst, const wchar_t* name, WNDPROC proc, int extra_bytes = 0, UINT style = 0) noexcept {
+    WNDCLASSEXW existing{};
+    if (GetClassInfoExW(hinst, name, &existing)) return;
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.style = style;
+    wc.cbWndExtra = extra_bytes;
+    wc.lpfnWndProc = proc;
+    wc.hInstance = hinst;
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.hbrBackground = nullptr;
+    wc.lpszClassName = name;
+    RegisterClassExW(&wc);
+}
+
+// Shows the created dialog `dlg` over `parent` (disabled meanwhile), pumps messages until the
+// dialog sets `done` or goes away, then re-enables the parent and destroys the dialog.
+inline void run_modal_dialog(HWND dlg, HWND parent, HWND initial_focus, const bool& done) {
+    center_window_on_parent(dlg, parent);
+    if (parent && IsWindow(parent)) EnableWindow(parent, FALSE);
+    ShowWindow(dlg, SW_SHOW);
+    UpdateWindow(dlg);
+    SetFocus(initial_focus);
+
+    MSG msg{};
+    while (!done && IsWindow(dlg)) {
+        const BOOL gm = GetMessageW(&msg, nullptr, 0, 0);
+        if (gm <= 0) {
+            if (gm == 0) PostQuitMessage(static_cast<int>(msg.wParam));
+            break;
+        }
+        if (!IsDialogMessageW(dlg, &msg)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+
+    if (parent && IsWindow(parent)) {
+        EnableWindow(parent, TRUE);
+        SetActiveWindow(parent);
+    }
+    if (IsWindow(dlg)) {
+        DestroyWindow(dlg);
+    }
 }
 
 }  // namespace dl::ui

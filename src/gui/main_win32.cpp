@@ -187,38 +187,15 @@ constexpr std::array<TextButtonSpec, 3> kStatusButtonSpecs = {{
     return UniqueFont(CreateFontIndirectW(&lf));
 }
 
-[[nodiscard]] std::wstring_view status_label(dlcore::Status st) noexcept {
-    switch (st) {
-        case dlcore::Status::Queued: return I18n::tr(StrKey::StatusQueued);
-        case dlcore::Status::Downloading: return I18n::tr(StrKey::StatusDownloading);
-        case dlcore::Status::Paused: return I18n::tr(StrKey::StatusPaused);
-        case dlcore::Status::Verifying: return I18n::tr(StrKey::StatusVerifying);
-        case dlcore::Status::Completed: return I18n::tr(StrKey::StatusCompleted);
-        case dlcore::Status::Error: return I18n::tr(StrKey::StatusError);
-    }
-    return {};
-}
-
 // -1 = no verification, otherwise the VerifyState value.
-[[nodiscard]] std::wstring_view verify_label(int verify_rank) noexcept {
+[[nodiscard]] std::wstring_view verify_rank_label(int verify_rank) noexcept {
     if (verify_rank < 0) return L"—";
-    switch (static_cast<dlcore::VerifyState>(verify_rank)) {
-        case dlcore::VerifyState::Verifying: return I18n::tr(StrKey::VerifyRunning);
-        case dlcore::VerifyState::Verified: return I18n::tr(StrKey::VerifyVerified);
-        case dlcore::VerifyState::Failed: return I18n::tr(StrKey::VerifyFailed);
-        case dlcore::VerifyState::NoChecksum: return I18n::tr(StrKey::VerifyNone);
-        case dlcore::VerifyState::Unverified: return I18n::tr(StrKey::VerifyUnverified);
-    }
-    return L"—";
+    return verify_state_label(static_cast<dlcore::VerifyState>(verify_rank));
 }
 
 [[nodiscard]] int verify_sort_rank(const std::optional<dlcore::Verification>& v) noexcept {
     if (!v) return -1;
     return static_cast<int>(v->state);
-}
-
-[[nodiscard]] std::wstring_view verify_label(const std::optional<dlcore::Verification>& v) noexcept {
-    return verify_label(verify_sort_rank(v));
 }
 
 // human_size() output is plain ASCII, so widening needs no UTF-8 decoding.
@@ -772,13 +749,8 @@ private:
         if (!menu) return;
         const auto* sel = selected_snapshot();
         const bool has_sel = (sel != nullptr);
-        const bool can_start = has_sel &&
-                               (sel->status == dlcore::Status::Paused ||
-                                sel->status == dlcore::Status::Error);
-        const bool can_pause = has_sel &&
-                               (sel->status == dlcore::Status::Queued ||
-                                sel->status == dlcore::Status::Downloading ||
-                                sel->status == dlcore::Status::Verifying);
+        const bool can_start = has_sel && dlcore::status_is_startable(sel->status);
+        const bool can_pause = has_sel && dlcore::status_is_active(sel->status);
         const bool can_toggle = can_start || can_pause;
         std::error_code ec;
         const bool can_open_file = has_sel &&
@@ -789,11 +761,10 @@ private:
         bool any_pausable = false;
         bool any_completed = false;
         for (const auto& s : all_snaps_) {
-            if (s.status == dlcore::Status::Paused || s.status == dlcore::Status::Error) {
+            if (dlcore::status_is_startable(s.status)) {
                 any_startable = true;
             }
-            if (s.status == dlcore::Status::Queued || s.status == dlcore::Status::Downloading ||
-                s.status == dlcore::Status::Verifying) {
+            if (dlcore::status_is_active(s.status)) {
                 any_pausable = true;
             }
             if (s.status == dlcore::Status::Completed) {
@@ -1543,10 +1514,7 @@ private:
         for (std::size_t i = 0; i < all_snaps_.size(); ++i) {
             const auto& s = all_snaps_[i];
             total_speed += s.speed;
-            const bool is_active =
-                (s.status == dlcore::Status::Queued ||
-                 s.status == dlcore::Status::Downloading ||
-                 s.status == dlcore::Status::Verifying);
+            const bool is_active = dlcore::status_is_active(s.status);
             if (is_active) {
                 ++active_count;
                 ++next_counts[FILTER_ACTIVE];
@@ -1712,13 +1680,8 @@ private:
     void update_button_states() {
         const auto* sel = selected_snapshot();
         const bool has_sel = (sel != nullptr);
-        const bool can_start = has_sel &&
-                               (sel->status == dlcore::Status::Paused ||
-                                sel->status == dlcore::Status::Error);
-        const bool can_pause = has_sel &&
-                               (sel->status == dlcore::Status::Queued ||
-                                sel->status == dlcore::Status::Downloading ||
-                                sel->status == dlcore::Status::Verifying);
+        const bool can_start = has_sel && dlcore::status_is_startable(sel->status);
+        const bool can_pause = has_sel && dlcore::status_is_active(sel->status);
 
         // A disk probe per refresh is wasted work: re-check when the selection changes and
         // otherwise at most once a second (the file can be moved or deleted outside).
@@ -2168,12 +2131,9 @@ private:
                 break;
             case IDM_TOGGLE_START:
                 if (const auto* s = selected_snapshot()) {
-                    if (s->status == dlcore::Status::Downloading ||
-                        s->status == dlcore::Status::Queued ||
-                        s->status == dlcore::Status::Verifying) {
+                    if (dlcore::status_is_active(s->status)) {
                         manager_.pause(s->id);
-                    } else if (s->status == dlcore::Status::Paused ||
-                               s->status == dlcore::Status::Error) {
+                    } else if (dlcore::status_is_startable(s->status)) {
                         manager_.start(s->id);
                     }
                     refresh_ui();
@@ -2590,7 +2550,7 @@ private:
                 COLORREF color = theme::kTextMuted;
                 if (v.verify_rank == static_cast<int>(dlcore::VerifyState::Verified)) color = theme::kSuccess;
                 if (v.verify_rank == static_cast<int>(dlcore::VerifyState::Failed)) color = theme::kDanger;
-                draw_text(verify_label(v.verify_rank), color, font_small_.get(), DT_LEFT);
+                draw_text(verify_rank_label(v.verify_rank), color, font_small_.get(), DT_LEFT);
                 break;
             }
         }
@@ -2617,7 +2577,7 @@ private:
                 case COL_SPEED: text = v.speed_text; break;
                 case COL_ETA: text = v.eta_text; break;
                 case COL_STATUS: text = status_label(v.progress_in.status); break;
-                case COL_INTEGRITY: text = verify_label(v.verify_rank); break;
+                case COL_INTEGRITY: text = verify_rank_label(v.verify_rank); break;
             }
             const std::size_t n = std::min(text.size(), static_cast<std::size_t>(di->item.cchTextMax - 1));
             std::copy_n(text.data(), n, di->item.pszText);
