@@ -43,8 +43,6 @@ struct Value {
     Value(Object v) : data(std::move(v)) {}
 
     [[nodiscard]] bool is_null() const noexcept { return std::holds_alternative<std::nullptr_t>(data); }
-    [[nodiscard]] bool is_bool() const noexcept { return std::holds_alternative<bool>(data); }
-    [[nodiscard]] bool is_string() const noexcept { return std::holds_alternative<std::string>(data); }
     [[nodiscard]] bool is_array() const noexcept { return std::holds_alternative<Array>(data); }
     [[nodiscard]] bool is_object() const noexcept { return std::holds_alternative<Object>(data); }
 

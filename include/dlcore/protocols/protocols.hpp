@@ -23,11 +23,6 @@ struct Capability {
 [[nodiscard]] std::vector<Capability> capabilities();
 
 // Native FTP client (PASV/EPSV/SIZE/MDTM/RETR/NLST)
-struct FtpEntry {
-    std::string name;
-    bool is_dir{false};
-};
-
 [[nodiscard]] Result<std::vector<std::string>> list_ftp(
     std::string_view ftp_url, std::stop_token stop = {});
 

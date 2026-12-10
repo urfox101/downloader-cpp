@@ -33,11 +33,6 @@ struct ProbeResult {
 [[nodiscard]] Result<void> verify_segment_coverage(
     const std::vector<Seg>& segs, std::uint64_t total);
 
-enum class FailKind : std::uint8_t {
-    Source = 0,
-    Local = 1,
-};
-
 struct Source {
     std::string url;
     std::optional<std::string> referer;

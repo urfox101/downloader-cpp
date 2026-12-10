@@ -47,8 +47,7 @@
     "installer_banner": "Built-in GPT Image generated the blue backplate behind the shared app emblem."
   },
   "ico_artifacts": [
-    "installer/downloader.ico",
-    "assets/icons/downloader.ico"
+    "installer/downloader.ico"
   ],
   "ico_resolutions": [
     16,

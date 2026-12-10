@@ -26,14 +26,8 @@ public:
     static inline constexpr const wchar_t* kClassName = L"DL_SegmentBar";
 
     static void register_class(HINSTANCE hinst) noexcept {
-        WNDCLASSEXW wc{};
-        wc.cbSize = sizeof(wc);
-        wc.style = CS_HREDRAW | CS_VREDRAW;
-        wc.lpfnWndProc = &SegmentBarControl::wnd_proc;
-        wc.hInstance = hinst;
-        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-        wc.lpszClassName = kClassName;
-        RegisterClassExW(&wc);
+        ensure_window_class(
+            hinst, kClassName, &SegmentBarControl::wnd_proc, 0, CS_HREDRAW | CS_VREDRAW);
     }
 
     void set_data(

@@ -4,6 +4,8 @@
 #include "../../src/gui/svg_parser.hpp"
 #endif
 
+#include "expect.hpp"
+
 #include <array>
 #include <cmath>
 #include <cstdlib>
@@ -17,17 +19,6 @@
 #include <vector>
 
 namespace {
-
-int g_failures = 0;
-
-void expect(bool cond, const char* expr, int line) {
-    if (!cond) {
-        std::cerr << "FAIL at line " << line << ": " << expr << '\n';
-        ++g_failures;
-    }
-}
-
-#define EXPECT(x) expect((x), #x, __LINE__)
 
 bool near_f(float a, float b, float eps = 1e-3f) noexcept {
     return std::abs(a - b) <= eps;

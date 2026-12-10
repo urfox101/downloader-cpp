@@ -84,6 +84,12 @@ inline constexpr std::size_t kMaxFileNameBytes = 200;
 
 [[nodiscard]] std::optional<std::uint64_t> free_space(const std::filesystem::path& dir);
 
+#ifdef _WIN32
+// UTF-8 <-> UTF-16 for the Win32 API; input that cannot be converted gives an empty string.
+[[nodiscard]] std::wstring utf8_to_wide(std::string_view s);
+[[nodiscard]] std::string wide_to_utf8(std::wstring_view ws);
+#endif
+
 [[nodiscard]] std::string_view error_code(std::string_view msg) noexcept;
 [[nodiscard]] int exit_code_for_error(std::string_view code) noexcept;
 [[nodiscard]] Result<void> validate_source(std::string_view source);

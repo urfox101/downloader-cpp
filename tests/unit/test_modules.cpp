@@ -7,6 +7,7 @@
 #include "dlcore/settings.hpp"
 #include "dlcore/task.hpp"
 #include "dlcore/util.hpp"
+#include "expect.hpp"
 
 #include <cctype>
 #include <chrono>
@@ -29,17 +30,6 @@ namespace fs = std::filesystem;
 using namespace dlcore;
 
 namespace {
-
-int g_failures = 0;
-
-void expect(bool cond, const char* expr, int line) {
-    if (!cond) {
-        std::cerr << "FAIL at line " << line << ": " << expr << '\n';
-        ++g_failures;
-    }
-}
-
-#define EXPECT(x) expect((x), #x, __LINE__)
 
 fs::path g_example;
 fs::path g_dlx;

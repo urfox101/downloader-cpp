@@ -1,17 +1,6 @@
 #pragma once
 
-#ifndef UNICODE
-#define UNICODE
-#endif
-#ifndef _UNICODE
-#define _UNICODE
-#endif
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
+#include "dlcore/util.hpp"
 
 #include <windows.h>
 #include <commctrl.h>
@@ -21,6 +10,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <charconv>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -54,6 +44,7 @@ public:
     }
 
     [[nodiscard]] HandleT get() const noexcept { return handle_; }
+    [[nodiscard]] HandleT operator->() const noexcept { return handle_; }
     [[nodiscard]] explicit operator bool() const noexcept { return handle_ != Traits::invalid(); }
 
     [[nodiscard]] HandleT release() noexcept {
@@ -69,45 +60,37 @@ public:
         handle_ = next;
     }
 
+    // For out-parameters (COM factories, CoTaskMem strings): releases the current handle first.
+    [[nodiscard]] HandleT* put() noexcept {
+        reset();
+        return &handle_;
+    }
+
 private:
     HandleT handle_{Traits::invalid()};
 };
 
-struct IconTraits {
-    static constexpr HICON invalid() noexcept { return nullptr; }
-    static void close(HICON h) noexcept { DestroyIcon(h); }
+// Handles whose "none" value is nullptr and that are released by calling `Close`.
+template <typename HandleT, auto Close>
+struct NullHandleTraits {
+    static constexpr HandleT invalid() noexcept { return nullptr; }
+    static void close(HandleT h) noexcept { Close(h); }
 };
 
-template <typename GdiT>
-struct GdiObjTraits {
-    static constexpr GdiT invalid() noexcept { return nullptr; }
-    static void close(GdiT h) noexcept { DeleteObject(h); }
+template <typename T>
+struct ComTraits {
+    static constexpr T* invalid() noexcept { return nullptr; }
+    static void close(T* p) noexcept { p->Release(); }
 };
 
-struct DcTraits {
-    static constexpr HDC invalid() noexcept { return nullptr; }
-    static void close(HDC h) noexcept { DeleteDC(h); }
-};
-
-struct MenuTraits {
-    static constexpr HMENU invalid() noexcept { return nullptr; }
-    static void close(HMENU h) noexcept { DestroyMenu(h); }
-};
-
-struct ImageListTraits {
-    static constexpr HIMAGELIST invalid() noexcept { return nullptr; }
-    static void close(HIMAGELIST h) noexcept { ImageList_Destroy(h); }
-};
-
-using UniqueIcon = UniqueHandle<HICON, IconTraits>;
-using UniqueBitmap = UniqueHandle<HBITMAP, GdiObjTraits<HBITMAP>>;
-using UniqueFont = UniqueHandle<HFONT, GdiObjTraits<HFONT>>;
-using UniqueBrush = UniqueHandle<HBRUSH, GdiObjTraits<HBRUSH>>;
-using UniquePen = UniqueHandle<HPEN, GdiObjTraits<HPEN>>;
-using UniqueRegion = UniqueHandle<HRGN, GdiObjTraits<HRGN>>;
-using UniqueDc = UniqueHandle<HDC, DcTraits>;
-using UniqueMenu = UniqueHandle<HMENU, MenuTraits>;
-using UniqueImageList = UniqueHandle<HIMAGELIST, ImageListTraits>;
+using UniqueIcon = UniqueHandle<HICON, NullHandleTraits<HICON, DestroyIcon>>;
+using UniqueBitmap = UniqueHandle<HBITMAP, NullHandleTraits<HBITMAP, DeleteObject>>;
+using UniqueFont = UniqueHandle<HFONT, NullHandleTraits<HFONT, DeleteObject>>;
+using UniqueBrush = UniqueHandle<HBRUSH, NullHandleTraits<HBRUSH, DeleteObject>>;
+using UniqueRegion = UniqueHandle<HRGN, NullHandleTraits<HRGN, DeleteObject>>;
+using UniqueDc = UniqueHandle<HDC, NullHandleTraits<HDC, DeleteDC>>;
+using UniqueMenu = UniqueHandle<HMENU, NullHandleTraits<HMENU, DestroyMenu>>;
+using UniqueImageList = UniqueHandle<HIMAGELIST, NullHandleTraits<HIMAGELIST, ImageList_Destroy>>;
 
 // RAII GDI+ startup/shutdown scope; implemented in svg_icons.cpp to keep <gdiplus.h> out of headers.
 class GdiplusScope final {
@@ -131,41 +114,7 @@ private:
 namespace detail {
 
 template <typename T>
-class ComPtr final {
-public:
-    ComPtr() noexcept = default;
-    ~ComPtr() noexcept { reset(); }
-
-    ComPtr(const ComPtr&) = delete;
-    ComPtr& operator=(const ComPtr&) = delete;
-
-    ComPtr(ComPtr&& other) noexcept : ptr_(std::exchange(other.ptr_, nullptr)) {}
-    ComPtr& operator=(ComPtr&& other) noexcept {
-        if (this != &other) {
-            reset();
-            ptr_ = std::exchange(other.ptr_, nullptr);
-        }
-        return *this;
-    }
-
-    [[nodiscard]] T* get() const noexcept { return ptr_; }
-    [[nodiscard]] T* operator->() const noexcept { return ptr_; }
-    [[nodiscard]] T** put() noexcept {
-        reset();
-        return &ptr_;
-    }
-    [[nodiscard]] explicit operator bool() const noexcept { return ptr_ != nullptr; }
-
-    void reset() noexcept {
-        if (ptr_) {
-            ptr_->Release();
-            ptr_ = nullptr;
-        }
-    }
-
-private:
-    T* ptr_{nullptr};
-};
+using ComPtr = UniqueHandle<T*, ComTraits<T>>;
 
 class ComScope final {
 public:
@@ -187,30 +136,7 @@ private:
 };
 
 template <typename T>
-class CoTaskMemPtr final {
-public:
-    CoTaskMemPtr() noexcept = default;
-    ~CoTaskMemPtr() noexcept { reset(); }
-    CoTaskMemPtr(const CoTaskMemPtr&) = delete;
-    CoTaskMemPtr& operator=(const CoTaskMemPtr&) = delete;
-
-    [[nodiscard]] T* get() const noexcept { return ptr_; }
-    [[nodiscard]] T** put() noexcept {
-        reset();
-        return &ptr_;
-    }
-    [[nodiscard]] explicit operator bool() const noexcept { return ptr_ != nullptr; }
-
-    void reset() noexcept {
-        if (ptr_) {
-            CoTaskMemFree(ptr_);
-            ptr_ = nullptr;
-        }
-    }
-
-private:
-    T* ptr_{nullptr};
-};
+using CoTaskMemPtr = UniqueHandle<T*, NullHandleTraits<T*, CoTaskMemFree>>;
 
 inline void parse_pipe_filters(
     std::wstring_view pipe_filter,
@@ -273,25 +199,8 @@ inline void configure_file_dialog(
 
 }  // namespace detail
 
-[[nodiscard]] inline std::wstring utf8_to_wide(std::string_view s) {
-    if (s.empty()) return {};
-    const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
-    if (n <= 0) return {};
-    std::wstring out(static_cast<std::size_t>(n), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), n);
-    return out;
-}
-
-[[nodiscard]] inline std::string wide_to_utf8(std::wstring_view ws) {
-    if (ws.empty()) return {};
-    const int n = WideCharToMultiByte(
-        CP_UTF8, 0, ws.data(), static_cast<int>(ws.size()), nullptr, 0, nullptr, nullptr);
-    if (n <= 0) return {};
-    std::string out(static_cast<std::size_t>(n), '\0');
-    WideCharToMultiByte(
-        CP_UTF8, 0, ws.data(), static_cast<int>(ws.size()), out.data(), n, nullptr, nullptr);
-    return out;
-}
+using dlcore::utf8_to_wide;
+using dlcore::wide_to_utf8;
 
 inline void enable_per_monitor_dpi() noexcept {
     if (const HMODULE user32 = GetModuleHandleW(L"user32.dll")) {
@@ -602,6 +511,94 @@ inline void center_window_on_parent(HWND hwnd, HWND parent) noexcept {
     }
 
     SetWindowPos(hwnd, nullptr, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+[[nodiscard]] inline std::wstring get_window_text(HWND hwnd) {
+    if (!hwnd) return {};
+    const int len = GetWindowTextLengthW(hwnd);
+    if (len <= 0) return {};
+    std::wstring buf(static_cast<std::size_t>(len) + 1, L'\0');
+    const int copied = GetWindowTextW(hwnd, buf.data(), len + 1);
+    buf.resize(copied > 0 ? static_cast<std::size_t>(copied) : 0U);
+    return buf;
+}
+
+// Parses a base-10 unsigned integer (surrounding ASCII whitespace allowed) within [min_v, max_v].
+[[nodiscard]] inline std::optional<std::uint32_t> parse_uint_range(
+    std::string_view raw, std::uint32_t min_v, std::uint32_t max_v) noexcept {
+    const std::string trimmed = dlcore::trim_ascii(raw);
+    if (trimmed.empty()) return std::nullopt;
+    std::uint32_t val = 0;
+    const auto* begin = trimmed.data();
+    const auto* end = trimmed.data() + trimmed.size();
+    const auto [ptr, ec] = std::from_chars(begin, end, val);
+    if (ec != std::errc() || ptr != end) return std::nullopt;
+    if (val < min_v || val > max_v) return std::nullopt;
+    return val;
+}
+
+// Outer window rectangle that gives a client area of client_w x client_h at `dpi`.
+[[nodiscard]] inline RECT window_rect_for_client(
+    int client_w, int client_h, DWORD style, DWORD ex_style, UINT dpi) noexcept {
+    RECT rc{0, 0, client_w, client_h};
+    if (const HMODULE user32 = GetModuleHandleW(L"user32.dll")) {
+        using AdjustFn = BOOL(WINAPI*)(LPRECT, DWORD, BOOL, DWORD, UINT);
+        if (const FARPROC proc = GetProcAddress(user32, "AdjustWindowRectExForDpi")) {
+            const auto fn = std::bit_cast<AdjustFn>(proc);
+            if (fn(&rc, style, FALSE, ex_style, dpi)) return rc;
+        }
+    }
+    AdjustWindowRectEx(&rc, style, FALSE, ex_style);
+    return rc;
+}
+
+// Registers a window class once per process. Classes whose proc ends in DefDlgProcW pass
+// DLGWINDOWEXTRA as `extra_bytes`.
+inline void ensure_window_class(
+    HINSTANCE hinst, const wchar_t* name, WNDPROC proc, int extra_bytes = 0, UINT style = 0) noexcept {
+    WNDCLASSEXW existing{};
+    if (GetClassInfoExW(hinst, name, &existing)) return;
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.style = style;
+    wc.cbWndExtra = extra_bytes;
+    wc.lpfnWndProc = proc;
+    wc.hInstance = hinst;
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.hbrBackground = nullptr;
+    wc.lpszClassName = name;
+    RegisterClassExW(&wc);
+}
+
+// Shows the created dialog `dlg` over `parent` (disabled meanwhile), pumps messages until the
+// dialog sets `done` or goes away, then re-enables the parent and destroys the dialog.
+inline void run_modal_dialog(HWND dlg, HWND parent, HWND initial_focus, const bool& done) {
+    center_window_on_parent(dlg, parent);
+    if (parent && IsWindow(parent)) EnableWindow(parent, FALSE);
+    ShowWindow(dlg, SW_SHOW);
+    UpdateWindow(dlg);
+    SetFocus(initial_focus);
+
+    MSG msg{};
+    while (!done && IsWindow(dlg)) {
+        const BOOL gm = GetMessageW(&msg, nullptr, 0, 0);
+        if (gm <= 0) {
+            if (gm == 0) PostQuitMessage(static_cast<int>(msg.wParam));
+            break;
+        }
+        if (!IsDialogMessageW(dlg, &msg)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+
+    if (parent && IsWindow(parent)) {
+        EnableWindow(parent, TRUE);
+        SetActiveWindow(parent);
+    }
+    if (IsWindow(dlg)) {
+        DestroyWindow(dlg);
+    }
 }
 
 }  // namespace dl::ui
