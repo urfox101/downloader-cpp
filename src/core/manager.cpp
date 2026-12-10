@@ -2,6 +2,7 @@
 #include "dlcore/protocols/sites.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <fstream>
 #include <sstream>
@@ -67,6 +68,139 @@ json::Value task_to_json(const Task& t, bool for_export) {
         obj["segments"] = std::move(segs);
     }
     return json::Value(std::move(obj));
+}
+
+namespace {
+
+template <typename Int>
+void append_int(std::string& out, Int v) {
+    char buf[24];
+    const auto res = std::to_chars(buf, buf + sizeof(buf), v);
+    out.append(buf, static_cast<std::size_t>(res.ptr - buf));
+}
+
+}  // namespace
+
+// Writes exactly json::dump_compact(task_to_json(t, false)) without building the
+// json::Value tree (about 50 heap nodes per task). Keys must stay in the sorted order
+// std::map gives task_to_json, with the same value types: a field added to one must
+// be added to the other.
+void append_task_state_json(std::string& out, const Task& t) {
+    bool first = true;
+    auto key = [&](std::string_view k) {
+        if (!first) out.push_back(',');
+        first = false;
+        out.push_back('"');
+        out.append(k);
+        out.append("\":");
+    };
+    auto str = [&](std::string_view s) { json::append_quoted(out, s); };
+    auto boolean = [&](bool b) { out.append(b ? "true" : "false"); };
+
+    out.push_back('{');
+    key("added");
+    append_int(out, t.added);
+    key("category");
+    append_int(out, static_cast<std::int64_t>(t.category));
+    if (t.checksum) {
+        key("checksum");
+        out.append("{\"algo\":");
+        str(algo_name(t.checksum->algo));
+        out.append(",\"expected\":");
+        str(t.checksum->expected);
+        out.append(",\"source\":");
+        str(t.checksum->source);
+        out.push_back('}');
+    }
+    key("conflict");
+    append_int(out, static_cast<std::uint64_t>(t.conflict));
+    key("connections");
+    append_int(out, static_cast<std::uint64_t>(t.connections));
+    key("dir");
+    str(t.dir.string());
+    if (t.error) {
+        key("error");
+        str(*t.error);
+    }
+    if (t.etag) {
+        key("etag");
+        str(*t.etag);
+    }
+    key("file_name");
+    str(t.file_name);
+    key("had_cookie");
+    boolean(t.had_cookie);
+    if (!t.headers.empty()) {
+        key("headers");
+        out.push_back('[');
+        for (std::size_t i = 0; i < t.headers.size(); ++i) {
+            if (i > 0) out.push_back(',');
+            out.push_back('[');
+            str(t.headers[i].first);
+            out.push_back(',');
+            str(t.headers[i].second);
+            out.push_back(']');
+        }
+        out.push_back(']');
+    }
+    key("id");
+    append_int(out, t.id);
+    key("kind");
+    append_int(out, static_cast<std::uint64_t>(t.kind));
+    if (t.last_modified) {
+        key("last_modified");
+        str(*t.last_modified);
+    }
+    if (!t.mirrors.empty()) {
+        key("mirrors");
+        out.push_back('[');
+        for (std::size_t i = 0; i < t.mirrors.size(); ++i) {
+            if (i > 0) out.push_back(',');
+            str(t.mirrors[i]);
+        }
+        out.push_back(']');
+    }
+    key("priority");
+    append_int(out, static_cast<std::int64_t>(t.priority));
+    if (t.referer) {
+        key("referer");
+        str(*t.referer);
+    }
+    key("resumable");
+    boolean(t.resumable);
+    key("segments");
+    out.push_back('[');
+    for (std::size_t i = 0; i < t.segments.size(); ++i) {
+        const Seg& s = t.segments[i];
+        if (i > 0) out.push_back(',');
+        out.append("{\"end\":");
+        append_int(out, s.end);
+        out.append(",\"pos\":");
+        append_int(out, s.pos);
+        out.append(",\"start\":");
+        append_int(out, s.start);
+        out.push_back('}');
+    }
+    out.push_back(']');
+    key("speed_limit");
+    append_int(out, t.speed_limit);
+    key("status");
+    append_int(out, static_cast<std::uint64_t>(t.status));
+    if (t.suggested_name) {
+        key("suggested_name");
+        str(*t.suggested_name);
+    }
+    if (t.total) {
+        key("total");
+        append_int(out, *t.total);
+    }
+    key("url");
+    str(t.url);
+    if (t.user_agent) {
+        key("user_agent");
+        str(*t.user_agent);
+    }
+    out.push_back('}');
 }
 
 Task task_from_json(const json::Value& v) {
@@ -317,7 +451,24 @@ Result<void> Manager::set_modules_enabled(bool enabled) {
     return Result<void>::ok();
 }
 
+bool Manager::has_unfinished_url_locked(const std::string& url) const {
+    for (const auto& e : entries_) {
+        std::lock_guard tl(*e->task_mu);
+        if (e->task->url == url && e->task->status != Status::Completed) return true;
+    }
+    return false;
+}
+
 Result<std::uint64_t> Manager::try_add(NewDownload d) {
+    auto added = add_entry(std::move(d), settings(), nullptr);
+    if (!added) return added;
+    dispatch();
+    save_now();
+    notify_change();
+    return added;
+}
+
+Result<std::uint64_t> Manager::add_entry(NewDownload d, const Settings& cfg, UrlIndex* index) {
     if (auto v = validate_source(d.url); !v) {
         return Result<std::uint64_t>::err(v.error());
     }
@@ -325,18 +476,31 @@ Result<std::uint64_t> Manager::try_add(NewDownload d) {
         return Result<std::uint64_t>::err(h.error());
     }
 
-    const Settings cfg = settings();
     const auto github_repo = protocols::sites::github_repo_ref(d.url);
     {
         std::lock_guard lock(entries_mu_);
         if (d.unique) {
-            for (const auto& e : entries_) {
-                std::lock_guard tl(*e->task_mu);
-                if (e->task->url == d.url && e->task->status != Status::Completed) {
-                    return Result<std::uint64_t>::err("duplicate: download already exists for " + d.url);
+            bool duplicate = false;
+            if (index) {
+                // Rebuild when another thread added or removed tasks since the last call.
+                if (index->entry_count != entries_.size()) {
+                    index->urls.clear();
+                    for (const auto& e : entries_) {
+                        std::lock_guard tl(*e->task_mu);
+                        if (e->task->status != Status::Completed) index->urls.insert(e->task->url);
+                    }
+                    index->entry_count = entries_.size();
                 }
+                // A hit is confirmed by the exact scan: the task may have completed since.
+                duplicate = index->urls.contains(d.url) && has_unfinished_url_locked(d.url);
+            } else {
+                duplicate = has_unfinished_url_locked(d.url);
+            }
+            if (duplicate) {
+                return Result<std::uint64_t>::err("duplicate: download already exists for " + d.url);
             }
         }
+        if (index) index->urls.insert(d.url);
 
         auto t = std::make_shared<Task>();
         t->id = next_id_.fetch_add(1, std::memory_order_relaxed);
@@ -369,18 +533,9 @@ Result<std::uint64_t> Manager::try_add(NewDownload d) {
         e->task = std::move(t);
         e->task_mu = std::make_shared<std::mutex>();
         entries_.push_back(std::move(e));
-
-        if (d.start) {
-            // dispatch outside lock below
-        }
-        (void)id;
+        if (index) index->entry_count = entries_.size();
+        return Result<std::uint64_t>::ok(id);
     }
-
-    const std::uint64_t created_id = next_id_.load(std::memory_order_relaxed) - 1;
-    dispatch();
-    save_now();
-    notify_change();
-    return Result<std::uint64_t>::ok(created_id);
 }
 
 void Manager::start(std::uint64_t id) {
@@ -543,52 +698,71 @@ void Manager::set_connections(std::uint64_t id, std::uint32_t count) {
     notify_change();
 }
 
+namespace {
+
+// Caller holds entries_mu_ and the task's mutex. `cache` is the entry's PathCache
+// (a template only because the type is private to Manager).
+template <typename PathCache>
+Snapshot make_snapshot(const Task& t, double speed, PathCache& cache) {
+    Snapshot s;
+    s.id = t.id;
+    s.url = t.url;
+    s.name = t.display_name();
+    if (cache.name != s.name || cache.dir != t.dir.native()) {
+        cache.dir = t.dir.native();
+        cache.name = s.name;
+        cache.path = t.dir / s.name;  // == t.final_path()
+    }
+    s.path = cache.path;
+    s.total = t.total;
+    s.downloaded = t.downloaded();
+    s.speed = (t.status == Status::Downloading) ? speed : 0.0;
+    if (s.total && s.speed > 1.0 && *s.total > s.downloaded) {
+        s.eta = static_cast<std::uint64_t>(
+            static_cast<double>(*s.total - s.downloaded) / s.speed);
+    }
+    s.status = t.status;
+    s.category = t.category;
+    s.error = t.error;
+    s.segments.reserve(t.segments.size());
+    for (const auto& seg : t.segments) {
+        s.segments.emplace_back(seg.start, seg.pos, seg.end);
+        if (seg.busy) ++s.active_connections;
+    }
+    s.connections = t.connections;
+    s.speed_limit = t.speed_limit;
+    s.priority = t.priority;
+    s.resumable = t.resumable;
+    s.verification = t.verification;
+    if (t.total && *t.total > 0 && t.verify_done) {
+        s.verify_progress = static_cast<float>(
+            static_cast<double>(t.verify_done->load(std::memory_order_relaxed)) /
+            static_cast<double>(*t.total));
+    }
+    s.kind = t.kind;
+    s.log = t.log;
+    return s;
+}
+
+}  // namespace
+
 std::vector<Snapshot> Manager::snapshots() const {
     std::vector<Snapshot> out;
     std::lock_guard lock(entries_mu_);
     out.reserve(entries_.size());
     for (const auto& e : entries_) {
         std::lock_guard tl(*e->task_mu);
-        const Task& t = *e->task;
-        Snapshot s;
-        s.id = t.id;
-        s.url = t.url;
-        s.name = t.display_name();
-        s.path = t.final_path();
-        s.total = t.total;
-        s.downloaded = t.downloaded();
-        s.speed = (t.status == Status::Downloading) ? e->speed : 0.0;
-        if (s.total && s.speed > 1.0 && *s.total > s.downloaded) {
-            s.eta = static_cast<std::uint64_t>(
-                static_cast<double>(*s.total - s.downloaded) / s.speed);
-        }
-        s.status = t.status;
-        s.category = t.category;
-        s.error = t.error;
-        for (const auto& seg : t.segments) {
-            s.segments.emplace_back(seg.start, seg.pos, seg.end);
-            if (seg.busy) ++s.active_connections;
-        }
-        s.connections = t.connections;
-        s.speed_limit = t.speed_limit;
-        s.priority = t.priority;
-        s.resumable = t.resumable;
-        s.verification = t.verification;
-        if (t.total && *t.total > 0 && t.verify_done) {
-            s.verify_progress = static_cast<float>(
-                static_cast<double>(t.verify_done->load(std::memory_order_relaxed)) /
-                static_cast<double>(*t.total));
-        }
-        s.kind = t.kind;
-        s.log = t.log;
-        out.push_back(std::move(s));
+        out.push_back(make_snapshot(*e->task, e->speed, e->path_cache));
     }
     return out;
 }
 
 std::optional<Snapshot> Manager::snapshot(std::uint64_t id) const {
-    for (auto& s : snapshots()) {
-        if (s.id == id) return s;
+    // Builds only the requested snapshot instead of copying the whole queue.
+    std::lock_guard lock(entries_mu_);
+    for (const auto& e : entries_) {
+        std::lock_guard tl(*e->task_mu);
+        if (e->task->id == id) return make_snapshot(*e->task, e->speed, e->path_cache);
     }
     return std::nullopt;
 }
@@ -626,6 +800,11 @@ Result<ImportReport> Manager::import_queue(std::string_view json_text, bool star
     if (dls->as_array()->size() > 10000) {
         return Result<ImportReport>::err("import exceeds 10,000 items limit");
     }
+    // Each item used to go through try_add, which rewrote downloads.json and scanned the
+    // whole queue for duplicates per item: quadratic in the queue size. The queue is now
+    // saved once, after the last item, before this returns.
+    const Settings cfg = settings();
+    UrlIndex index;
     ImportReport rep;
     for (const auto& item : *dls->as_array()) {
         Task t = task_from_json(item);
@@ -645,27 +824,36 @@ Result<ImportReport> Manager::import_queue(std::string_view json_text, bool star
         nd.conflict = t.conflict;
         nd.start = start;
         nd.unique = true;
-        auto added = try_add(std::move(nd));
+        auto added = add_entry(std::move(nd), cfg, &index);
         if (added) {
             rep.added.push_back(added.value());
+            // Started items are dispatched as they arrive, in the same order as before.
+            if (start) dispatch();
         } else {
             rep.skipped.emplace_back(t.url, added.error());
         }
+    }
+    if (!rep.added.empty()) {
+        save_now();
+        notify_change();
     }
     return Result<ImportReport>::ok(std::move(rep));
 }
 
 void Manager::save_now() {
     std::lock_guard sl(save_mu_);
-    json::Array arr;
+    std::string bytes;
     {
         std::lock_guard lock(entries_mu_);
-        for (const auto& e : entries_) {
-            std::lock_guard tl(*e->task_mu);
-            arr.push_back(task_to_json(*e->task, false));
+        bytes.reserve(last_saved_bytes_.size() + 1024);
+        bytes.push_back('[');
+        for (std::size_t i = 0; i < entries_.size(); ++i) {
+            if (i > 0) bytes.push_back(',');
+            std::lock_guard tl(*entries_[i]->task_mu);
+            append_task_state_json(bytes, *entries_[i]->task);
         }
+        bytes.push_back(']');
     }
-    const std::string bytes = json::dump_compact(json::Value(std::move(arr)));
     if (bytes == last_saved_bytes_) return;
 
     const auto path = state_dir_ / "downloads.json";
