@@ -20,7 +20,9 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <shellapi.h>
 #include <shlobj.h>
+#include <cwchar>
 #else
 #include <sys/statvfs.h>
 #endif
@@ -144,16 +146,136 @@ int hex_val(char c) noexcept {
 }
 
 bool is_reserved_windows_name(std::string_view stem) {
+    // Windows also ignores trailing spaces in the stem: "NUL .txt" is the device.
+    while (!stem.empty() && stem.back() == ' ') stem.remove_suffix(1);
+    if (stem.size() < 3 || stem.size() > 7) return false;  // the names below are 3-7 bytes
     const std::string lower = to_lower_ascii(stem);
-    static constexpr std::array<std::string_view, 22> kReserved{
-        "con", "prn", "aux", "nul",
-        "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9",
-        "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+    // COM/LPT with a superscript digit (UTF-8 C2 B9, C2 B2, C2 B3) are devices too.
+    static constexpr std::array<std::string_view, 32> kReserved{
+        "con", "prn", "aux", "nul", "conin$", "conout$",
+        "com0", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9",
+        "lpt0", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+        "com\xC2\xB9", "com\xC2\xB2", "com\xC2\xB3", "lpt\xC2\xB9", "lpt\xC2\xB2", "lpt\xC2\xB3",
     };
     return std::find(kReserved.begin(), kReserved.end(), lower) != kReserved.end();
 }
 
+bool is_utf8_continuation(char c) noexcept {
+    return (static_cast<unsigned char>(c) & 0xC0) == 0x80;
+}
+
+void strip_trailing_dots_and_spaces(std::string& s) {
+    while (!s.empty() && (s.back() == ' ' || s.back() == '.')) s.pop_back();
+}
+
+// Cuts `name` (valid UTF-8) to at most `limit` bytes on a character boundary, keeping a
+// short extension (up to 16 bytes, dot included) when there is one.
+void truncate_file_name(std::string& name, std::size_t limit) {
+    if (name.size() <= limit) return;
+    std::string ext;
+    if (const auto dot = name.rfind('.'); dot != std::string::npos && dot > 0 && name.size() - dot <= 16) {
+        ext = name.substr(dot);
+    }
+    std::size_t cut = limit - ext.size();
+    while (cut > 0 && is_utf8_continuation(name[cut])) --cut;
+    name.resize(cut);
+    name += ext;
+    strip_trailing_dots_and_spaces(name);
+}
+
 }  // namespace
+
+std::size_t utf8_sequence_length(std::string_view s, std::size_t i) noexcept {
+    if (i >= s.size()) return 0;
+    const auto b0 = static_cast<unsigned char>(s[i]);
+    if (b0 < 0x80) return 1;
+    std::size_t len = 0;
+    std::uint32_t cp = 0;
+    std::uint32_t min = 0;
+    if (b0 >= 0xC2 && b0 <= 0xDF) {
+        len = 2; cp = b0 & 0x1FU; min = 0x80;
+    } else if ((b0 & 0xF0) == 0xE0) {
+        len = 3; cp = b0 & 0x0FU; min = 0x800;
+    } else if (b0 >= 0xF0 && b0 <= 0xF4) {
+        len = 4; cp = b0 & 0x07U; min = 0x10000;
+    } else {
+        return 0;
+    }
+    if (len > s.size() - i) return 0;
+    for (std::size_t k = 1; k < len; ++k) {
+        const auto b = static_cast<unsigned char>(s[i + k]);
+        if ((b & 0xC0) != 0x80) return 0;
+        cp = (cp << 6) | (b & 0x3FU);
+    }
+    if (cp < min || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) return 0;
+    return len;
+}
+
+bool is_valid_utf8(std::string_view s) noexcept {
+    std::size_t i = 0;
+    while (i < s.size()) {
+        if (static_cast<unsigned char>(s[i]) < 0x80) {
+            ++i;
+            continue;
+        }
+        const std::size_t len = utf8_sequence_length(s, i);
+        if (len == 0) return false;
+        i += len;
+    }
+    return true;
+}
+
+std::string to_valid_utf8(std::string_view s) {
+    std::string out;
+    out.reserve(s.size());
+    std::size_t i = 0;
+    while (i < s.size()) {
+        const std::size_t len = utf8_sequence_length(s, i);
+        if (len == 0) {
+            out += "\xEF\xBF\xBD";
+            ++i;
+        } else {
+            out.append(s.substr(i, len));
+            i += len;
+        }
+    }
+    return out;
+}
+
+std::filesystem::path path_from_utf8(std::string_view s) {
+#ifdef _WIN32
+    const std::string valid = is_valid_utf8(s) ? std::string(s) : to_valid_utf8(s);
+    return std::filesystem::path(std::u8string(valid.begin(), valid.end()));
+#else
+    return std::filesystem::path(std::string(s));
+#endif
+}
+
+std::vector<std::string> utf8_args(int argc, char** argv) {
+    std::vector<std::string> out;
+#ifdef _WIN32
+    int wargc = 0;
+    LPWSTR* wargv = CommandLineToArgvW(GetCommandLineW(), &wargc);
+    if (wargv != nullptr && wargc == argc) {
+        for (int i = 0; i < wargc; ++i) {
+            const int wlen = static_cast<int>(std::wcslen(wargv[i]));
+            // Without WC_ERR_INVALID_CHARS a lone surrogate becomes U+FFFD, so the
+            // result is always valid UTF-8.
+            const int n = WideCharToMultiByte(CP_UTF8, 0, wargv[i], wlen, nullptr, 0, nullptr, nullptr);
+            std::string arg(static_cast<std::size_t>(std::max(n, 0)), '\0');
+            if (n > 0) {
+                WideCharToMultiByte(CP_UTF8, 0, wargv[i], wlen, arg.data(), n, nullptr, nullptr);
+            }
+            out.push_back(std::move(arg));
+        }
+        LocalFree(wargv);
+        return out;
+    }
+    if (wargv != nullptr) LocalFree(wargv);
+#endif
+    for (int i = 0; i < argc; ++i) out.emplace_back(argv[i] ? argv[i] : "");
+    return out;
+}
 
 std::string percent_decode(std::string_view input) {
     std::string out;
@@ -197,38 +319,60 @@ std::string sanitize_filename(std::string_view name) {
         name = name.substr(slash + 1);
     }
     std::string out;
-    out.reserve(std::min(name.size(), kMaxFileNameBytes));
-    for (unsigned char c : name) {
+    out.reserve(name.size());
+    for (std::size_t i = 0; i < name.size();) {
+        // Copy the run of characters that need no change in one append (Task::display_name
+        // sanitises on every snapshot, so the common already-clean name must be cheap).
+        std::size_t j = i;
+        while (j < name.size()) {
+            const auto b = static_cast<unsigned char>(name[j]);
+            if (b < 0x20 || b >= 0x7F || b == '<' || b == '>' || b == ':' || b == '"' || b == '/' ||
+                b == '\\' || b == '|' || b == '?' || b == '*') {
+                break;
+            }
+            ++j;
+        }
+        out.append(name.substr(i, j - i));
+        i = j;
+        if (i == name.size()) break;
+        const auto c = static_cast<unsigned char>(name[i]);
+        if (c >= 0x80) {
+            // Ill-formed UTF-8 (a legacy code page, a cut sequence) cannot be converted to
+            // a Windows path and is not valid JSON text either.
+            const std::size_t len = utf8_sequence_length(name, i);
+            if (len == 0) {
+                out.push_back('_');
+                ++i;
+            } else {
+                out.append(name.substr(i, len));
+                i += len;
+            }
+            continue;
+        }
         if (c < 0x20 || c == 0x7F || c == '<' || c == '>' || c == ':' || c == '"' ||
             c == '/' || c == '\\' || c == '|' || c == '?' || c == '*') {
             out.push_back('_');
         } else {
             out.push_back(static_cast<char>(c));
         }
+        ++i;
     }
-    while (!out.empty() && (out.back() == ' ' || out.back() == '.')) {
-        out.pop_back();
-    }
-    while (!out.empty() && out.front() == ' ') {
-        out.erase(out.begin());
-    }
+    strip_trailing_dots_and_spaces(out);
+    const auto first = out.find_first_not_of(' ');
+    out.erase(0, first == std::string::npos ? out.size() : first);
+    // Truncation runs after the strip and strips again, so it can never leave a trailing
+    // dot or space behind, and it cuts on a character boundary.
+    truncate_file_name(out, kMaxFileNameBytes);
     if (out.empty() || out == "." || out == "..") {
         return "download";
-    }
-    if (out.size() > kMaxFileNameBytes) {
-        const auto dot = out.rfind('.');
-        if (dot != std::string::npos && dot > 0 && out.size() - dot <= 16) {
-            const std::string ext = out.substr(dot);
-            out = out.substr(0, kMaxFileNameBytes - ext.size()) + ext;
-        } else {
-            out.resize(kMaxFileNameBytes);
-        }
     }
     const auto dot = out.find('.');
     const std::string_view stem =
         (dot == std::string::npos) ? std::string_view(out) : std::string_view(out).substr(0, dot);
     if (is_reserved_windows_name(stem)) {
-        out = "_" + out;
+        // Make room first, so the prefixed name still fits the limit.
+        truncate_file_name(out, kMaxFileNameBytes - 1);
+        out.insert(out.begin(), '_');
     }
     return out;
 }
@@ -307,13 +451,32 @@ std::string unique_name(const std::filesystem::path& dir, std::string_view name)
         stem = clean.substr(0, dot);
         ext = clean.substr(dot);
     }
+    // Candidates stay within kMaxFileNameBytes (the stem is shortened on a character
+    // boundary), so each is its own sanitize_filename() image: Task::display_name()
+    // sanitises again and must name the file that was checked here.
+    auto make = [&](const std::string& suffix) {
+        std::string head = stem;
+        std::string tail = ext;
+        if (head.size() + suffix.size() + tail.size() > kMaxFileNameBytes) {
+            if (suffix.size() + tail.size() >= kMaxFileNameBytes / 2) {
+                head = clean;  // an implausibly long "extension": treat it as part of the stem
+                tail.clear();
+            }
+            std::size_t cut = kMaxFileNameBytes - suffix.size() - tail.size();
+            if (cut < head.size()) {
+                while (cut > 0 && (static_cast<unsigned char>(head[cut]) & 0xC0) == 0x80) --cut;
+                head.resize(cut);
+            }
+        }
+        return head + suffix + tail;
+    };
     for (int i = 1; i < 100000; ++i) {
-        std::string candidate = stem + " (" + std::to_string(i) + ")" + ext;
+        std::string candidate = make(" (" + std::to_string(i) + ")");
         if (!exists_any(candidate)) {
             return candidate;
         }
     }
-    return stem + "_" + generate_random_hex(4) + ext;
+    return make("_" + generate_random_hex(4));
 }
 
 Result<std::string> resolve_conflict(

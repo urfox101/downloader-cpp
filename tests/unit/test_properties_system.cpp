@@ -121,12 +121,14 @@ void test_task_basics() {
     }, 0.5);
 }
 
-// COUNTEREXAMPLE (task.cpp display_name()/final_path()): while file_name is empty the name comes
-// from suggested_name verbatim, and final_path()/part_path() join it to `dir`. suggested_name is
+// REGRESSION (was a COUNTEREXAMPLE, severity: data loss): while file_name was empty the name came
+// from suggested_name verbatim, and final_path()/part_path() joined it to `dir`. suggested_name is
 // filled from the remote API ("name"), the browser extension ("filename") and queue imports, none of
-// which sanitise it. "../../victim.txt" or an absolute path escapes `dir`; Manager::remove(id, true)
-// deletes final_path(), i.e. an arbitrary file the user account can write. Severity: data loss.
-void known_task_path_escape() {
+// which sanitised it. "../../victim.txt" or an absolute path escaped `dir`; Manager::remove(id, true)
+// deleted final_path(), i.e. an arbitrary file the user account can write. display_name() now
+// sanitises file_name and suggested_name, so the same holds for a hostile name loaded from a
+// queue file (task_from_json) as for one set directly.
+void test_task_path_containment() {
     namespace fs = std::filesystem;
     Task t;
     t.dir = fs::path("base") / "dl";
@@ -143,6 +145,30 @@ void known_task_path_escape() {
         }
         return {};
     });
+    pt::for_all("queue-file names stay inside dir", [](Rng& r) { return pt::gen_hostile_name(r); }, [](const std::string& name) -> std::string {
+        // A downloads.json entry as an attacker (or an imported queue) could write it.
+        json::Object o;
+        o["id"] = std::uint64_t{7};
+        o["url"] = std::string("http://h/x");
+        o["dir"] = std::string("base/dl");
+        o["file_name"] = name;
+        o["suggested_name"] = name;
+        Task t = task_from_json(json::Value(std::move(o)));
+        for (int pass = 0; pass < 2; ++pass) {
+            for (const auto& p : {t.final_path(), t.part_path()}) {
+                if (p.parent_path().lexically_normal() != t.dir.lexically_normal()) return "escapes to " + p.string();
+            }
+            t.file_name.clear();  // second pass: the name comes from suggested_name
+        }
+        return {};
+    });
+    for (const char* hostile : {"C:\\Windows\\win.ini", "\\\\server\\share\\x", "/etc/passwd", "a.txt:stream", "D:x", "..", "CON"}) {
+        Task t;
+        t.dir = std::filesystem::path("base") / "dl";
+        t.url = "http://h/x";
+        t.file_name = hostile;
+        PT_CHECK_MSG(t.final_path().parent_path().lexically_normal() == t.dir.lexically_normal(), hostile << " -> " << t.final_path().string());
+    }
 }
 
 struct TaskCase {
@@ -616,7 +642,7 @@ int main(int argc, char** argv) {
     pt::Suite s;
     s.test("task.validate_headers_oracle", test_validate_headers);
     s.test("task.basics", test_task_basics);
-    s.known_bug("task.final_path_stays_in_dir", "task.cpp display_name() returns suggested_name unsanitised", known_task_path_escape);
+    s.test("task.final_path_stays_in_dir", test_task_path_containment);
     s.test("task.json_round_trip_and_no_secrets", test_task_json_roundtrip);
     s.test("settings.round_trip", [&] { test_settings_roundtrip(tmp.path()); });
     s.known_bug("settings.no_field_dropped_on_save", "settings.cpp from_json ignores traffic_mode", [&] { known_settings_fields_dropped(tmp.path()); });

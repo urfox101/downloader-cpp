@@ -72,12 +72,22 @@ std::span<const std::uint8_t> bytes_of(std::string_view s) {
     return {reinterpret_cast<const std::uint8_t*>(s.data()), s.size()};
 }
 
+// The device names of the Win32 "Naming Files, Paths, and Namespaces" page: CON, PRN, AUX, NUL,
+// COM0-9, LPT0-9, COM/LPT with a superscript 1-3, plus CONIN$ and CONOUT$. Windows ignores
+// trailing spaces of the stem ("NUL .txt" opens NUL). The oracle used to list only the
+// classic 22 names; the product now rejects all of them, so the oracle checks all of them.
 bool is_reserved_device(std::string_view name) {
     const auto dot = name.find('.');
-    const std::string stem = to_lower_ascii(name.substr(0, dot));
-    static const std::set<std::string> kRes{"con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5",
-                                            "com6", "com7", "com8", "com9", "lpt1", "lpt2", "lpt3", "lpt4",
-                                            "lpt5", "lpt6", "lpt7", "lpt8", "lpt9"};
+    std::string stem = to_lower_ascii(name.substr(0, dot));
+    while (!stem.empty() && stem.back() == ' ') stem.pop_back();
+    static const std::set<std::string> kRes = [] {
+        std::set<std::string> s{"con", "prn", "aux", "nul", "conin$", "conout$"};
+        for (const char* p : {"com", "lpt"}) {
+            for (char d = '0'; d <= '9'; ++d) s.insert(std::string(p) + d);
+            for (const char* sup : {"\xC2\xB9", "\xC2\xB2", "\xC2\xB3"}) s.insert(std::string(p) + sup);
+        }
+        return s;
+    }();
     return kRes.count(stem) != 0;
 }
 
@@ -225,7 +235,7 @@ void test_sanitize_dir_containment() {
     const fs::path dir = fs::path("base") / "downloads";
     pt::for_all("dir/sanitize(x) is a child of dir", gen_any_name, [&](const std::string& in) -> std::string {
         const std::string clean = sanitize_filename(in);
-        if (!valid_utf8(clean)) return {};  // not convertible to a native path on Windows; see known bug
+        if (!valid_utf8(clean)) return "output is not valid UTF-8";
         const fs::path p = dir / clean;
         if (p.parent_path().lexically_normal() != dir.lexically_normal()) return "escapes: " + p.string();
         if (p.is_absolute() || p.has_root_name() || p.has_root_directory()) return "rooted path";
@@ -240,11 +250,11 @@ void test_sanitize_dir_containment() {
     }
 }
 
-// COUNTEREXAMPLE (src/core/util.cpp:218-225): when a name is longer than 200 bytes and has no
-// short extension, out.resize(200) can leave a trailing '.' or ' ' (the trailing-dot strip at
-// line 209 ran BEFORE the truncation). Windows removes trailing dots/spaces, so the file that
-// is created is not the file whose name was recorded.
-void known_trailing_dot_after_truncation() {
+// REGRESSION (was a COUNTEREXAMPLE): when a name was longer than 200 bytes and had no short
+// extension, out.resize(200) could leave a trailing '.' or ' ' (the trailing-dot strip ran
+// BEFORE the truncation). Windows removes trailing dots/spaces, so the file that was created
+// was not the file whose name was recorded. truncate_file_name() now strips after cutting.
+void test_trailing_dot_after_truncation() {
     const std::string example = std::string(199, 'a') + "." + std::string(100, 'b');
     const std::string out = sanitize_filename(example);
     PT_CHECK_MSG(out.empty() || (out.back() != '.' && out.back() != ' '), "example -> ..." << pt::escape(out.substr(190)));
@@ -255,9 +265,10 @@ void known_trailing_dot_after_truncation() {
     }, 1.0);
 }
 
-// COUNTEREXAMPLE (src/core/util.cpp:230-232): the '_' prefix for device names is added after the
-// length cut, so a 200-byte reserved-name result grows to 201 bytes > kMaxFileNameBytes.
-void known_length_after_device_prefix() {
+// REGRESSION (was a COUNTEREXAMPLE): the '_' prefix for device names was added after the length
+// cut, so a 200-byte reserved-name result grew to 201 bytes > kMaxFileNameBytes. Such a name is
+// now cut to kMaxFileNameBytes - 1 before the prefix.
+void test_length_after_device_prefix() {
     const std::string example = "con." + std::string(300, 'a');
     PT_CHECK_MSG(sanitize_filename(example).size() <= kMaxFileNameBytes, "size " << sanitize_filename(example).size());
     pt::for_all("bounded length", gen_any_name, [](const std::string& in) -> std::string {
@@ -266,10 +277,11 @@ void known_length_after_device_prefix() {
     }, 2.0);
 }
 
-// COUNTEREXAMPLE (src/core/util.cpp:224): out.resize(kMaxFileNameBytes) and the extension
-// splice at line 222 cut at a byte offset, so a multi-byte UTF-8 character can be split and the
-// resulting file name is not valid UTF-8 (it cannot be converted to a Windows wide path).
-void known_truncation_splits_utf8() {
+// REGRESSION (was a COUNTEREXAMPLE): out.resize(kMaxFileNameBytes) and the extension splice cut
+// at a byte offset, so a multi-byte UTF-8 character could be split and the resulting file name
+// was not valid UTF-8 (it cannot be converted to a Windows wide path). Cuts are now made on a
+// character boundary.
+void test_truncation_keeps_utf8() {
     std::string example = "a";
     for (int i = 0; i < 150; ++i) example += "\xC3\xA9";  // 301 bytes
     PT_CHECK_MSG(valid_utf8(sanitize_filename(example)), "example not valid UTF-8 after truncation");
@@ -283,25 +295,34 @@ void known_truncation_splits_utf8() {
     }, 1.0);
 }
 
-// COUNTEREXAMPLE (Windows only; util.cpp:193-234): sanitize_filename passes bytes >= 0x80 through
-// unchanged, so a name such as "\xE3" (a server header in a legacy code page) comes back as invalid
-// UTF-8. Converting it to std::filesystem::path throws std::filesystem::filesystem_error on
-// Windows ("Cannot convert character sequence"), from code paths that assume sanitising makes a
-// name safe to use (final_path(), part_path(), the engine's open of the part file).
-void known_sanitize_output_not_path_convertible() {
-    const std::string out = sanitize_filename("\xE3");
-    bool threw = false;
-    try {
-        const std::filesystem::path p = std::filesystem::path("dl") / out;
-        (void)p;
-    } catch (const std::exception&) {
-        threw = true;
-    }
-    PT_CHECK_MSG(!threw, "path(sanitize_filename(\"\\xE3\")) throws");
+// REGRESSION (was a COUNTEREXAMPLE on Windows): sanitize_filename passed bytes >= 0x80 through
+// unchanged, so a name such as "\xE3" (a server header in a legacy code page) came back as
+// invalid UTF-8, and converting it to std::filesystem::path threw filesystem_error on Windows
+// ("Cannot convert character sequence") from final_path(), part_path() and the engine's open of
+// the part file. Each byte that is not part of well-formed UTF-8 now becomes '_'.
+void test_sanitize_output_path_convertible() {
+    auto converts = [](const std::string& out) {
+        try {
+            const std::filesystem::path p = std::filesystem::path("dl") / out;
+            (void)p;
+            return true;
+        } catch (const std::exception&) {
+            return false;
+        }
+    };
+    PT_CHECK_MSG(converts(sanitize_filename("\xE3")), "path(sanitize_filename(\"\\xE3\")) throws");
+    PT_CHECK(sanitize_filename("a\xE3.txt") == "a_.txt");
+    PT_CHECK(sanitize_filename("\xC3\xA9t\xC3\xA9.txt") == "\xC3\xA9t\xC3\xA9.txt");  // valid UTF-8 kept
+    pt::for_all("output valid UTF-8 and convertible", [](Rng& r) { return r.coin() ? pt::gen_invalid_utf8(r, 30) : gen_any_name(r); },
+                [&](const std::string& in) -> std::string {
+                    const std::string out = sanitize_filename(in);
+                    if (!valid_utf8(out)) return "output is not valid UTF-8";
+                    return converts(out) ? std::string() : "path conversion throws";
+                }, 2.0);
 }
 
-// Idempotence. COUNTEREXAMPLE for the same three reasons as above (truncation + device prefix).
-void known_sanitize_not_idempotent() {
+// Idempotence. REGRESSION for the same three reasons as above (truncation + device prefix).
+void test_sanitize_idempotent() {
     const std::string example = std::string(199, 'a') + "." + std::string(100, 'b');
     PT_CHECK(sanitize_filename(sanitize_filename(example)) == sanitize_filename(example));
     pt::for_all("sanitize idempotent", gen_any_name, [](const std::string& in) -> std::string {
@@ -1612,13 +1633,11 @@ int main(int argc, char** argv) {
     s.test("util.sanitize_filename.examples", test_sanitize_known_examples);
     s.test("util.sanitize_filename.good_names_unchanged", test_sanitize_preserves_good_names);
     s.test("util.sanitize_filename.idempotent_short_names", test_sanitize_idempotent_for_ordinary_names);
-    s.known_bug("util.sanitize_filename.no_trailing_dot_after_truncation", "util.cpp:218-225 truncation after the trailing-dot strip", known_trailing_dot_after_truncation);
-    s.known_bug("util.sanitize_filename.bounded_length_with_device_prefix", "util.cpp:230-232 '_' prefix added after the length cut", known_length_after_device_prefix);
-    s.known_bug("util.sanitize_filename.utf8_preserved_by_truncation", "util.cpp:222-224 byte-wise truncation splits UTF-8", known_truncation_splits_utf8);
-#ifdef _WIN32
-    s.known_bug("util.sanitize_filename.output_convertible_to_path", "util.cpp:193-234 invalid UTF-8 passes through; fs::path throws on Windows", known_sanitize_output_not_path_convertible);
-#endif
-    s.known_bug("util.sanitize_filename.idempotent","util.cpp:218-232 (same root causes)", known_sanitize_not_idempotent);
+    s.test("util.sanitize_filename.no_trailing_dot_after_truncation", test_trailing_dot_after_truncation);
+    s.test("util.sanitize_filename.bounded_length_with_device_prefix", test_length_after_device_prefix);
+    s.test("util.sanitize_filename.utf8_preserved_by_truncation", test_truncation_keeps_utf8);
+    s.test("util.sanitize_filename.output_convertible_to_path", test_sanitize_output_path_convertible);
+    s.test("util.sanitize_filename.idempotent", test_sanitize_idempotent);
     s.test("util.percent.round_trip", test_percent_roundtrip);
     s.test("util.name_from_url", test_name_from_url);
     s.test("util.name_from_disposition.safety_and_round_trip", test_disposition_safety);
