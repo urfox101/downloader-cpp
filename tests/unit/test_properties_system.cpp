@@ -572,10 +572,11 @@ void test_content_range() {
     PT_CHECK(!parse_content_range("items 0-1/2"));
 }
 
-// COUNTEREXAMPLE (http_client.cpp parse_content_range): the complete length is not compared to the
-// range, so "bytes 5-9/7" (last byte 9 of a 7 byte representation) is accepted. RFC 9110 14.4
-// requires last-pos < complete-length. Low severity: the engine compares totals elsewhere.
-void known_content_range_total_below_end() {
+// REGRESSION (was a COUNTEREXAMPLE): the complete length was not compared to the range, so
+// "bytes 5-9/7" (last byte 9 of a 7 byte representation) was accepted. RFC 9110 14.4 requires
+// last-pos < complete-length. (The engine now also checks each ranged response's Content-Range
+// against the requested range and the probed size; see test_properties_engine.)
+void test_content_range_total_above_last_pos() {
     for (const char* h : {"bytes 5-9/7", "bytes 0-0/0", "bytes 0-1000/10"}) {
         const auto p = parse_content_range(h);
         PT_CHECK_MSG(!p || !p->total || p->end < *p->total, h << " accepted with total <= last-pos");
@@ -782,7 +783,7 @@ int main(int argc, char** argv) {
     s.test("settings.schedule_exhaustive", test_schedule_exhaustive);
     s.test("http.parse_url_and_same_origin", test_parse_url_and_origin);
     s.test("http.content_range", test_content_range);
-    s.known_bug("http.content_range_total_above_last_pos", "http_client.cpp parse_content_range", known_content_range_total_below_end);
+    s.test("http.content_range_total_above_last_pos", test_content_range_total_above_last_pos);
     s.test("sites.github_and_ids", test_github_repo_urls);
     s.test("segments.build_sources_credential_scoping", test_build_sources);
     s.test("torrent.parser_total_on_mutations", test_torrent_parser_total);

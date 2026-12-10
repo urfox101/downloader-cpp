@@ -475,6 +475,15 @@ Result<std::uint64_t> Manager::add_entry(NewDownload d, const Settings& cfg, Url
     if (auto h = validate_headers(d.headers); !h) {
         return Result<std::uint64_t>::err(h.error());
     }
+    // These four become request header lines verbatim ("Referer: <value>\r\n"), so a CR
+    // or LF would inject headers of the caller's choosing (IPC and the remote API pass
+    // them through from their clients).
+    for (const auto& [field, value] : {std::pair{"referer", &d.referer}, std::pair{"user agent", &d.user_agent},
+                                       std::pair{"cookie", &d.cookie}, std::pair{"authorization", &d.authorization}}) {
+        if (value->has_value() && (*value)->find_first_of(std::string_view("\r\n\0", 3)) != std::string::npos) {
+            return Result<std::uint64_t>::err(std::string("invalid header value: control character in ") + field);
+        }
+    }
 
     const auto github_repo = protocols::sites::github_repo_ref(d.url);
     {
