@@ -1291,9 +1291,12 @@ private:
         }
 
         suppress_sel_notify_ = true;
-        ListView_SetItemCountEx(
-            list_view_, static_cast<int>(visible_.size()),
-            LVSICF_NOINVALIDATEALL | LVSICF_NOSCROLL);
+        const int count = static_cast<int>(visible_.size());
+        // Re-sending an unchanged count still invalidates (and erases) the space below the
+        // last row, so only tell the list when the count really changed.
+        if (count != ListView_GetItemCount(list_view_)) {
+            ListView_SetItemCountEx(list_view_, count, LVSICF_NOINVALIDATEALL | LVSICF_NOSCROLL);
+        }
 
         int new_sel_row = -1;
         if (prev_sel_id) {
@@ -1324,6 +1327,16 @@ private:
         if (compact_window_.is_visible()) {
             compact_window_.update_from_snapshots(all_snaps_);
         }
+    }
+
+    void invalidate_list_row(int row) const {
+        RECT rc{};
+        if (row < 0 || !ListView_GetItemRect(list_view_, row, &rc, LVIR_BOUNDS)) return;
+        RECT client{};
+        GetClientRect(list_view_, &client);
+        rc.left = client.left;
+        rc.right = std::max(rc.right, client.right);
+        InvalidateRect(list_view_, &rc, FALSE);
     }
 
     [[nodiscard]] const dlcore::Snapshot* selected_snapshot() const noexcept {
@@ -2263,6 +2276,12 @@ private:
 
         if (hdr->code == NM_CUSTOMDRAW) {
             auto* lvcd = reinterpret_cast<NMLVCUSTOMDRAW*>(hdr);
+            // After keyboard focus moves to a row with a truncated name, the list's label-tip
+            // timer runs custom draw for that row on a plain window DC, outside WM_PAINT, to
+            // measure the label. Painting the row background there blanked every cell of the
+            // focused row except the name, directly on screen, until the cells were next
+            // repainted. Only paint when the list is actually rendering.
+            if (!list_rendering_) return CDRF_DODEFAULT;
             switch (lvcd->nmcd.dwDrawStage) {
                 case CDDS_PREPAINT:
                     return CDRF_NOTIFYITEMDRAW | CDRF_NOTIFYPOSTPAINT;
@@ -2491,11 +2510,22 @@ private:
         }
         if (self) {
             if (msg == WM_ERASEBKGND) {
-                // Plain white below the rows (the themed default draws column lines there).
-                RECT rc{};
-                GetClientRect(hwnd, &rc);
-                FillRect(reinterpret_cast<HDC>(wp), &rc, self->bg_surface_brush_.get());
+                // Never erase on screen. With LVS_EX_DOUBLEBUFFER the list's WM_PAINT renders
+                // every pixel of the update region (rows and the empty space below them, in
+                // the list's background colour) off screen and copies it out in one blit.
+                // Filling here drew straight onto the screen first, so every row - text
+                // included - blinked to blank before the buffered paint covered it again.
+                // That happened on each refresh: re-sending the item count invalidates the
+                // space below the last row with erase, and the erase flag is per window, so
+                // the whole pending update region was cleared.
                 return 1;
+            }
+            if (msg == WM_PAINT || msg == WM_PRINTCLIENT || msg == WM_PRINT) {
+                const bool outer = self->list_rendering_;
+                self->list_rendering_ = true;
+                const LRESULT r = DefSubclassProc(hwnd, msg, wp, lp);
+                self->list_rendering_ = outer;
+                return r;
             }
             if (msg == WM_MOUSEMOVE) {
                 LVHITTESTINFO ht{};
@@ -2508,13 +2538,14 @@ private:
                     self->hovered_list_row_ = next_row;
                     TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd, 0};
                     TrackMouseEvent(&tme);
-                    if (old_row >= 0) ListView_RedrawItems(hwnd, old_row, old_row);
-                    if (next_row >= 0) ListView_RedrawItems(hwnd, next_row, next_row);
+                    // Not ListView_RedrawItems: it invalidates with erase.
+                    self->invalidate_list_row(old_row);
+                    self->invalidate_list_row(next_row);
                 }
             } else if (msg == WM_MOUSELEAVE && self->hovered_list_row_ != -1) {
                 const int old_row = self->hovered_list_row_;
                 self->hovered_list_row_ = -1;
-                ListView_RedrawItems(hwnd, old_row, old_row);
+                self->invalidate_list_row(old_row);
             }
         }
         return DefSubclassProc(hwnd, msg, wp, lp);
@@ -2848,6 +2879,9 @@ private:
     int active_filter_{FILTER_ALL};
     int hovered_sidebar_idx_{-1};
     int hovered_list_row_{-1};
+    // True while the list itself renders (WM_PAINT / WM_PRINTCLIENT); custom draw outside
+    // that is comctl32 measuring a label on a screen DC and must not paint.
+    bool list_rendering_{false};
     int sort_col_{-1};
     bool sort_asc_{true};
 
