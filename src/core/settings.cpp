@@ -160,7 +160,24 @@ json::Value Settings::to_json() const {
     obj["launch_at_login"] = launch_at_login;
     obj["auto_verify"] = auto_verify;
     obj["traffic_mode"] = static_cast<std::uint64_t>(traffic_mode);
+    json::Array presets;
+    for (const auto p : traffic_presets) presets.emplace_back(p);
+    obj["traffic_presets"] = std::move(presets);
     obj["conflict"] = static_cast<std::uint64_t>(conflict);
+    // Written only when set, so settings files stay as they were for everyone else.
+    // site_rules is not persisted: nothing reads or sets it yet.
+    if (!folder_rules.empty()) {
+        json::Array rules;
+        for (const auto& rule : folder_rules) {
+            json::Object r;
+            json::Array exts;
+            for (const auto& e : rule.extensions) exts.emplace_back(e);
+            r["extensions"] = std::move(exts);
+            r["folder"] = rule.folder.string();
+            rules.emplace_back(std::move(r));
+        }
+        obj["folder_rules"] = std::move(rules);
+    }
 
     json::Object sch;
     sch["enabled"] = schedule.enabled;
@@ -188,8 +205,11 @@ Settings Settings::from_json(const json::Value& v) {
     Settings s = Settings::defaults();
     if (!v.is_object()) return s;
     if (const auto* x = v.get("language"); x && x->as_string()) s.language = std::string(*x->as_string());
-    if (const auto* x = v.get("download_dir"); x && x->as_string() && !x->as_string()->empty()) {
-        s.download_dir = std::filesystem::path(*x->as_string());
+    // A directory whose text is not valid UTF-8 (only a hand-edited or damaged file can
+    // hold one) keeps the default instead of throwing from the path conversion.
+    if (const auto* x = v.get("download_dir");
+        x && x->as_string() && !x->as_string()->empty() && is_valid_utf8(*x->as_string())) {
+        s.download_dir = path_from_utf8(*x->as_string());
     }
     if (const auto* x = v.get("category_folders"); x && x->as_bool()) s.category_folders = *x->as_bool();
     if (const auto* x = v.get("max_concurrent"); x && x->as_u64()) {
@@ -210,6 +230,32 @@ Settings Settings::from_json(const json::Value& v) {
     if (const auto* x = v.get("auto_verify"); x && x->as_bool()) s.auto_verify = *x->as_bool();
     if (const auto* x = v.get("conflict"); x && x->as_u64() && *x->as_u64() <= 2) {
         s.conflict = static_cast<ConflictPolicy>(*x->as_u64());
+    }
+    if (const auto* x = v.get("traffic_mode"); x && x->as_u64() && *x->as_u64() <= 3) {
+        s.traffic_mode = static_cast<TrafficMode>(*x->as_u64());
+    }
+    // All three presets or none: a partial list keeps the defaults.
+    if (const auto* x = v.get("traffic_presets"); x && x->as_array() && x->as_array()->size() == 3) {
+        const auto& arr = *x->as_array();
+        if (arr[0].as_u64() && arr[1].as_u64() && arr[2].as_u64()) {
+            s.traffic_presets = {*arr[0].as_u64(), *arr[1].as_u64(), *arr[2].as_u64()};
+        }
+    }
+    if (const auto* x = v.get("folder_rules"); x && x->as_array()) {
+        for (const auto& item : *x->as_array()) {
+            const auto* folder = item.get("folder");
+            const auto* exts = item.get("extensions");
+            if (!folder || !folder->as_string() || folder->as_string()->empty() ||
+                !is_valid_utf8(*folder->as_string()) || !exts || !exts->as_array()) {
+                continue;
+            }
+            FolderRule rule;
+            rule.folder = path_from_utf8(*folder->as_string());
+            for (const auto& e : *exts->as_array()) {
+                if (e.as_string()) rule.extensions.emplace_back(*e.as_string());
+            }
+            s.folder_rules.push_back(std::move(rule));
+        }
     }
     if (const auto* sch = v.get("schedule"); sch && sch->is_object()) {
         if (const auto* e = sch->get("enabled"); e && e->as_bool()) s.schedule.enabled = *e->as_bool();
@@ -238,13 +284,29 @@ Settings Settings::from_json(const json::Value& v) {
 }
 
 Settings Settings::load(const std::filesystem::path& path) {
-    std::ifstream in(path);
+    std::ifstream in(path, std::ios::binary);
     if (!in) return Settings::defaults();
     std::ostringstream oss;
     oss << in.rdbuf();
+    in.close();
     const auto parsed = json::parse(oss.str());
-    if (!parsed) return Settings::defaults();
-    return Settings::from_json(*parsed.value);
+    if (!parsed || !parsed.value->is_object()) {
+        // A damaged file degrades to the defaults. The file itself is left in place (the
+        // module commands refuse to overwrite a settings.json that does not parse) and a
+        // copy is kept beside it, because the next save from the app replaces it.
+        std::error_code ec;
+        auto backup = path;
+        backup += ".corrupt";
+        std::filesystem::copy_file(path, backup, std::filesystem::copy_options::overwrite_existing, ec);
+        return Settings::defaults();
+    }
+    try {
+        return Settings::from_json(*parsed.value);
+    } catch (const std::exception&) {
+        // from_json does not throw for any input it is known to receive; this keeps a
+        // start-up from ending in std::terminate if that ever changes.
+        return Settings::defaults();
+    }
 }
 
 Result<void> Settings::save(const std::filesystem::path& path) const {

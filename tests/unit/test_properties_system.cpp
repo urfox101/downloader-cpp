@@ -289,6 +289,25 @@ Settings gen_settings(Rng& r) {
     s.conflict = static_cast<ConflictPolicy>(r.below(3));
     s.remote.enabled = r.coin();
     s.remote.token = pt::gen_alnum(r, 40);
+    s.remote.bind = "127.0.0.1:" + std::to_string(r.in(1024, 65535));
+    s.retries = static_cast<std::uint32_t>(r.in(0, 20));
+    s.category_folders = r.coin();
+    s.watch_clipboard = r.coin();
+    s.clipboard_auto_download = r.coin();
+    s.launch_at_login = r.coin();
+    s.auto_verify = r.coin();
+    if (r.coin()) s.language = pt::gen_utf8(r, 6, false);
+    if (r.coin()) s.download_dir = path_from_utf8("dl/\xC3\xA9t\xC3\xA9-" + pt::gen_alnum(r, 4) + "x");
+    s.traffic_mode = static_cast<TrafficMode>(r.below(4));
+    s.traffic_presets = {pt::gen_u64(r), pt::gen_u64(r), pt::gen_u64(r)};
+    for (std::size_t n = r.below(3); n > 0; --n) {
+        FolderRule fr;
+        for (std::size_t k = r.below(4); k > 0; --k) fr.extensions.push_back(pt::gen_alnum(r, 4) + "x");
+        fr.folder = path_from_utf8("rules/" + pt::gen_utf8(r, 6, false) + "f");
+        s.folder_rules.push_back(std::move(fr));
+    }
+    s.modules.enabled = r.coin();
+    if (r.coin()) s.modules.approved["mod-" + pt::gen_from(r, "abcxyz019-", 5)] = std::string(64, 'a');
     return s;
 }
 
@@ -305,7 +324,19 @@ std::string diff_settings(const Settings& a, const Settings& b) {
     if (a.proxy != b.proxy) return "proxy";
     if (a.schedule.enabled != b.schedule.enabled || a.schedule.start != b.schedule.start || a.schedule.stop != b.schedule.stop) return "schedule";
     if (a.conflict != b.conflict) return "conflict";
-    if (a.remote.enabled != b.remote.enabled || a.remote.token != b.remote.token) return "remote";
+    if (a.remote.enabled != b.remote.enabled || a.remote.token != b.remote.token || a.remote.bind != b.remote.bind) return "remote";
+    if (a.retries != b.retries) return "retries";
+    if (a.category_folders != b.category_folders || a.watch_clipboard != b.watch_clipboard ||
+        a.clipboard_auto_download != b.clipboard_auto_download || a.launch_at_login != b.launch_at_login ||
+        a.auto_verify != b.auto_verify) return "flags";
+    if (a.traffic_mode != b.traffic_mode) return "traffic_mode";
+    if (a.traffic_presets != b.traffic_presets) return "traffic_presets";
+    if (a.folder_rules.size() != b.folder_rules.size()) return "folder_rules count";
+    for (std::size_t i = 0; i < a.folder_rules.size(); ++i) {
+        if (a.folder_rules[i].extensions != b.folder_rules[i].extensions || a.folder_rules[i].folder != b.folder_rules[i].folder) return "folder_rules";
+    }
+    // site_rules is in-memory only by design (nothing sets or reads it yet), so it is not compared.
+    if (!(a.modules == b.modules)) return "modules";
     return {};
 }
 
@@ -318,33 +349,83 @@ void test_settings_roundtrip(const std::filesystem::path& tmp) {
     }, 0.25);
     pt::for_all("settings load total and clamped", [](Rng& r) { return pt::mutate(r, json::dump_compact(Settings::defaults().to_json()), 5); },
                 [&](const std::string& text) -> std::string {
-                    if (!valid_utf8(text)) return {};  // see known_settings_load_throws_on_invalid_utf8
                     const auto f = tmp / "junk.json";
                     { std::ofstream(f, std::ios::binary | std::ios::trunc).write(text.data(), static_cast<std::streamsize>(text.size())); }
-                    const Settings s = Settings::load(f);
+                    Settings s;
+                    try {
+                        s = Settings::load(f);
+                    } catch (const std::exception& e) {
+                        return std::string("load threw: ") + e.what();
+                    }
                     if (s.max_concurrent < 1 || s.max_concurrent > 64 || s.max_connections < 1 || s.max_connections > 32) return "limits outside clamps";
                     return {};
                 }, 0.25);
 }
 
-// COUNTEREXAMPLE (settings.cpp to_json/from_json): to_json writes traffic_mode but from_json never
-// reads it, and traffic_presets / folder_rules / site_rules are not serialised at all, so the
-// user's traffic mode, presets and per-extension folder rules are silently lost on every restart.
-void known_settings_fields_dropped(const std::filesystem::path& tmp) {
+// REGRESSION (was a COUNTEREXAMPLE): to_json wrote traffic_mode but from_json never read it, and
+// traffic_presets / folder_rules were not serialised at all, so the user's traffic mode and
+// presets (both set in the settings dialog) were silently lost on every restart. site_rules is
+// still not persisted, by design: nothing in the app sets or reads it yet. folder_rules is
+// written only when non-empty, so ordinary settings files gain only the traffic_presets key, and
+// a file from an older version (no such keys) loads exactly as before.
+void test_settings_fields_kept(const std::filesystem::path& tmp) {
     Settings s = Settings::defaults();
     s.traffic_mode = TrafficMode::Low;
     const auto f = tmp / "settings2.json";
     PT_CHECK(s.save(f).is_ok());
     const Settings back = Settings::load(f);
     PT_CHECK_MSG(back.traffic_mode == TrafficMode::Low, "traffic_mode lost on save/load");
+    // Old files: no traffic_presets / folder_rules, out-of-range or partial values.
+    const auto old = tmp / "old.json";
+    { std::ofstream(old, std::ios::binary | std::ios::trunc) << R"({"language":"en","traffic_mode":9,"traffic_presets":[1,2],"max_concurrent":4})"; }
+    const Settings o = Settings::load(old);
+    PT_CHECK(o.language == "en" && o.max_concurrent == 4);
+    PT_CHECK(o.traffic_mode == Settings::defaults().traffic_mode);
+    PT_CHECK(o.traffic_presets == Settings::defaults().traffic_presets);
+    PT_CHECK(o.folder_rules.empty());
+    // A rule set round trips, and to_json(load(save(s))) == to_json(s).
+    Settings r = Settings::defaults();
+    r.folder_rules.push_back(FolderRule{{"mp4", "mkv"}, std::filesystem::path("D:/Videos")});
+    r.traffic_presets = {1, 2, 3};
+    PT_CHECK(r.save(f).is_ok());
+    PT_CHECK(json::dump_compact(Settings::load(f).to_json()) == json::dump_compact(r.to_json()));
 }
 
-// COUNTEREXAMPLE (Windows only; settings.cpp from_json builds std::filesystem::path from the raw JSON
-// string): a settings.json whose download_dir holds bytes that are not valid in the active code page,
-// e.g. {"download_dir":"\xD6"}, makes Settings::load throw std::filesystem::filesystem_error
-// ("Cannot convert character sequence"), which nothing catches: the application dies at startup
-// (and the same call is reachable through the remote settings API). Severity: crash.
-void known_settings_load_throws_on_invalid_utf8(const std::filesystem::path& tmp) {
+// A settings file that does not parse degrades to the defaults; the file is left in place
+// (modules.cpp refuses to overwrite such a file) and a copy is kept as settings.json.corrupt.
+void test_settings_corrupt_file_preserved(const std::filesystem::path& tmp) {
+    const auto dir = tmp / "corrupt";
+    std::filesystem::create_directories(dir);
+    const auto f = dir / "settings.json";
+    const std::string junk = "{\"language\":\"en\", oops";
+    { std::ofstream(f, std::ios::binary | std::ios::trunc) << junk; }
+    const Settings s = Settings::load(f);
+    PT_CHECK(s.language == Settings::defaults().language);
+    auto read = [](const std::filesystem::path& p) {
+        std::ifstream in(p, std::ios::binary);
+        return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    };
+    PT_CHECK_MSG(read(f) == junk, "the damaged settings file was changed");
+    auto backup = f;
+    backup += ".corrupt";
+    PT_CHECK_MSG(read(backup) == junk, "no .corrupt copy of the damaged settings file");
+    // A file that is not a JSON object is treated the same way.
+    { std::ofstream(f, std::ios::binary | std::ios::trunc) << "[1,2]"; }
+    PT_CHECK(Settings::load(f).language == Settings::defaults().language);
+    PT_CHECK(read(backup) == "[1,2]");
+    // Invalid UTF-8 inside a string is not corruption: it reads as U+FFFD (json.hpp).
+    { std::ofstream(f, std::ios::binary | std::ios::trunc) << "{\"language\":\"\xFF\"}"; }
+    PT_CHECK(Settings::load(f).language == "\xEF\xBF\xBD");
+}
+
+// REGRESSION (was a COUNTEREXAMPLE on Windows, severity: crash): from_json built
+// std::filesystem::path from the raw JSON string, so a settings.json whose download_dir held
+// bytes that are not UTF-8, e.g. {"download_dir":"\xD6"}, made Settings::load throw
+// std::filesystem::filesystem_error ("Cannot convert character sequence"), which nothing caught:
+// the application died at startup. The parser now reads such bytes as U+FFFD (json.hpp), and
+// from_json checks the text before converting it through path_from_utf8, so a Value built in
+// memory with such text keeps the default directory.
+void test_settings_load_does_not_throw(const std::filesystem::path& tmp) {
     const auto f = tmp / "bad_dir.json";
     { std::ofstream(f, std::ios::binary | std::ios::trunc) << "{\"download_dir\":\"\xD6\"}"; }
     bool threw = false;
@@ -354,6 +435,21 @@ void known_settings_load_throws_on_invalid_utf8(const std::filesystem::path& tmp
         threw = true;
     }
     PT_CHECK_MSG(!threw, "Settings::load threw on a settings file with an unconvertible download_dir");
+    // from_json on a Value built in memory (no parser in between) is safe as well.
+    json::Object rule;
+    rule["folder"] = std::string("\xE3");
+    rule["extensions"] = json::Array{};
+    json::Object o;
+    o["download_dir"] = std::string("\xD6");
+    o["folder_rules"] = json::Array{json::Value(std::move(rule))};
+    threw = false;
+    try {
+        const Settings s = Settings::from_json(json::Value(std::move(o)));
+        PT_CHECK(s.download_dir == Settings::defaults().download_dir && s.folder_rules.empty());
+    } catch (const std::exception&) {
+        threw = true;
+    }
+    PT_CHECK_MSG(!threw, "Settings::from_json threw on an unconvertible directory");
 }
 
 // EXHAUSTIVE: Schedule::parse_hm over every 5-character string on the alphabet {0-9 : space + -}
@@ -680,10 +776,9 @@ int main(int argc, char** argv) {
     s.test("task.final_path_stays_in_dir", test_task_path_containment);
     s.test("task.json_round_trip_and_no_secrets", test_task_json_roundtrip);
     s.test("settings.round_trip", [&] { test_settings_roundtrip(tmp.path()); });
-    s.known_bug("settings.no_field_dropped_on_save", "settings.cpp from_json ignores traffic_mode", [&] { known_settings_fields_dropped(tmp.path()); });
-#ifdef _WIN32
-    s.test("settings.load_does_not_throw_on_unconvertible_path", [&] { known_settings_load_throws_on_invalid_utf8(tmp.path()); });
-#endif
+    s.test("settings.no_field_dropped_on_save", [&] { test_settings_fields_kept(tmp.path()); });
+    s.test("settings.corrupt_file_preserved", [&] { test_settings_corrupt_file_preserved(tmp.path()); });
+    s.test("settings.load_does_not_throw_on_unconvertible_path", [&] { test_settings_load_does_not_throw(tmp.path()); });
     s.test("settings.schedule_exhaustive", test_schedule_exhaustive);
     s.test("http.parse_url_and_same_origin", test_parse_url_and_origin);
     s.test("http.content_range", test_content_range);
