@@ -1,0 +1,636 @@
+// Property tests for the stateful and parsing layers of dlcore: task persistence and path safety,
+// settings, schedule, URL helpers, credential scoping (build_sources) and the bencode / torrent
+// parser. See test_properties.cpp for the verdict vocabulary (PROVED / EXHAUSTIVE / RANDOM /
+// COUNTEREXAMPLE) and proptest.hpp for the runner.
+#include "proptest.hpp"
+
+#include "dlcore/checksum.hpp"
+#include "dlcore/http_client.hpp"
+#include "dlcore/json.hpp"
+#include "dlcore/manager.hpp"
+#include "dlcore/protocols/sites.hpp"
+#include "dlcore/protocols/torrent.hpp"
+#include "dlcore/segments.hpp"
+#include "dlcore/settings.hpp"
+#include "dlcore/task.hpp"
+#include "dlcore/util.hpp"
+
+#include <fstream>
+#include <set>
+
+using namespace dlcore;
+using pt::Rng;
+using dlcore::protocols::torrent::parse_torrent_bytes;
+
+namespace {
+
+constexpr std::uint64_t kU64Max = std::numeric_limits<std::uint64_t>::max();
+
+bool valid_utf8(std::string_view s) {
+    std::size_t i = 0;
+    while (i < s.size()) {
+        const auto b0 = static_cast<unsigned char>(s[i]);
+        std::size_t len = b0 < 0x80 ? 1 : (b0 & 0xE0) == 0xC0 ? 2 : (b0 & 0xF0) == 0xE0 ? 3 : (b0 & 0xF8) == 0xF0 ? 4 : 0;
+        if (len == 0 || i + len > s.size()) return false;
+        for (std::size_t k = 1; k < len; ++k) {
+            if ((static_cast<unsigned char>(s[i + k]) & 0xC0) != 0x80) return false;
+        }
+        i += len;
+    }
+    return true;
+}
+
+// ------------------------------------------------------------------------- task ---
+
+void test_validate_headers() {
+    struct Case {
+        HeaderList h;
+        [[nodiscard]] std::string describe() const {
+            std::string s = std::to_string(h.size()) + " headers";
+            for (const auto& [k, v] : h) s += " [" + pt::escape(k) + ": " + pt::escape(v.substr(0, 20)) + "]";
+            return s;
+        }
+    };
+    auto oracle = [](const HeaderList& h) {
+        if (h.size() > 16) return false;
+        std::size_t bytes = 0;
+        static const std::set<std::string> kForbidden{"cookie", "authorization", "host", "range", "if-range", "content-length"};
+        for (const auto& [k, v] : h) {
+            if (k.empty()) return false;
+            for (unsigned char c : k) {
+                if (!(std::isalnum(c) || std::strchr("!#$%&'*+-.^_`|~", c))) return false;
+            }
+            for (unsigned char c : v) {
+                if (c == '\r' || c == '\n' || c == 0) return false;
+            }
+            if (kForbidden.count(to_lower_ascii(k))) return false;
+            bytes += k.size() + v.size();
+            if (bytes > 4096) return false;
+        }
+        return true;
+    };
+    pt::for_all("validate_headers == oracle", [](Rng& r) {
+        Case c;
+        static const std::vector<std::string> kNames{"X-Api-Key", "Accept", "x-custom", "Cookie", "AUTHORIZATION", "Host", "Range",
+                                                     "If-Range", "Content-Length", "X Bad", "X:Bad", "", "User-Agent"};
+        for (std::size_t n = r.below(r.chance(1, 20) ? 20 : 5); n > 0; --n) {
+            std::string name = r.chance(2, 3) ? kNames[r.below(kNames.size())] : pt::gen_from(r, "abcXYZ-_.!#$%&'*+^`|~09", 8);
+            std::string value = r.chance(1, 10) ? pt::gen_bytes(r, 10) : pt::gen_ascii(r, r.chance(1, 30) ? 3000 : 20);
+            if (r.chance(1, 15)) value += "\r\nInjected: 1";
+            c.h.emplace_back(std::move(name), std::move(value));
+        }
+        return c;
+    }, [&](const Case& c) -> std::string {
+        const bool got = validate_headers(c.h).is_ok();
+        const bool want = oracle(c.h);
+        if (got == want) return {};
+        return std::string("validate_headers ") + (got ? "accepted" : "rejected") + " a list the oracle " + (want ? "accepts" : "rejects");
+    }, 3.0);
+    PT_CHECK(validate_headers({{"X-Custom", "123"}}).is_ok());
+    PT_CHECK(validate_headers({{"Cookie", "a=b"}}).is_err());
+    PT_CHECK(validate_headers({{"X-Bad", "val\r\nInjected: 1"}}).is_err());
+}
+
+void test_task_basics() {
+    pt::for_all("append_log bounded", [](Rng& r) { return r.in(0, 400); }, [](const std::uint64_t& n) -> std::string {
+        Task t;
+        for (std::uint64_t i = 0; i < n; ++i) {
+            t.append_log(std::to_string(i));
+            if (t.log.size() > 100) return "log exceeded the bound of 100";
+        }
+        if (n > 0 && t.log.back() != std::to_string(n - 1)) return "newest entry missing";
+        return {};
+    }, 0.2);
+    pt::for_all("downloaded == sum for consistent segments", [](Rng& r) {
+        std::vector<Seg> segs;
+        std::uint64_t cursor = 0;
+        for (std::size_t n = r.below(8); n > 0; --n) {
+            const std::uint64_t len = r.in(0, 1ULL << 40);
+            Seg s = Seg::make(cursor, cursor + len);
+            s.pos = s.start + r.in(0, len);
+            segs.push_back(s);
+            cursor += len;
+        }
+        return segs;
+    }, [](const std::vector<Seg>& segs) -> std::string {
+        Task t;
+        t.segments = segs;
+        std::uint64_t sum = 0;
+        for (const auto& s : segs) sum += s.pos - s.start;
+        return t.downloaded() == sum ? std::string() : "downloaded() != sum";
+    }, 0.5);
+}
+
+// COUNTEREXAMPLE (task.cpp display_name()/final_path()): while file_name is empty the name comes
+// from suggested_name verbatim, and final_path()/part_path() join it to `dir`. suggested_name is
+// filled from the remote API ("name"), the browser extension ("filename") and queue imports, none of
+// which sanitise it. "../../victim.txt" or an absolute path escapes `dir`; Manager::remove(id, true)
+// deletes final_path(), i.e. an arbitrary file the user account can write. Severity: data loss.
+void known_task_path_escape() {
+    namespace fs = std::filesystem;
+    Task t;
+    t.dir = fs::path("base") / "dl";
+    t.url = "http://h/x";
+    t.suggested_name = "../../victim.txt";
+    PT_CHECK_MSG(t.final_path().parent_path().lexically_normal() == t.dir.lexically_normal(), "final_path = " << t.final_path().string());
+    pt::for_all("final_path inside dir", [](Rng& r) { return pt::gen_hostile_name(r); }, [](const std::string& name) -> std::string {
+        Task t;
+        t.dir = std::filesystem::path("base") / "dl";
+        t.url = "http://h/x";
+        t.suggested_name = name;
+        for (const auto& p : {t.final_path(), t.part_path()}) {
+            if (p.parent_path().lexically_normal() != t.dir.lexically_normal()) return "escapes to " + p.string();
+        }
+        return {};
+    });
+}
+
+struct TaskCase {
+    Task t;
+    [[nodiscard]] std::string describe() const { return "task id=" + std::to_string(t.id) + " url=" + pt::escape(t.url); }
+};
+
+TaskCase gen_task(Rng& r) {
+    TaskCase c;
+    Task& t = c.t;
+    t.id = r.in(1, 1ULL << 40);
+    t.url = pt::gen_text(r, 30);
+    t.kind = static_cast<DownloadKind>(r.below(3));
+    t.dir = std::filesystem::path("dl") / pt::gen_alnum(r, 8);
+    t.file_name = pt::gen_text(r, 12);
+    if (r.coin()) t.total = pt::gen_u64(r);
+    if (r.coin()) t.etag = pt::gen_text(r, 10);
+    t.resumable = r.coin();
+    t.status = static_cast<Status>(r.below(6));
+    t.connections = static_cast<std::uint32_t>(r.in(1, 32));
+    t.speed_limit = pt::gen_u64(r);
+    t.priority = static_cast<std::int32_t>(r.in(0, 100));
+    t.category = static_cast<Category>(r.below(7));
+    t.added = static_cast<std::int64_t>(r.in(0, 1ULL << 40));
+    t.conflict = static_cast<ConflictPolicy>(r.below(3));
+    if (r.coin()) t.referer = pt::gen_text(r, 20);
+    if (r.coin()) t.suggested_name = pt::gen_text(r, 20);
+    for (std::size_t n = r.below(4); n > 0; --n) t.mirrors.push_back(pt::gen_text(r, 20));
+    std::uint64_t cur = 0;
+    for (std::size_t n = r.below(5); n > 0; --n) {
+        const std::uint64_t len = r.in(0, 1ULL << 33);
+        Seg s{cur, cur + r.in(0, len), cur + len, false};
+        t.segments.push_back(s);
+        cur += len;
+    }
+    return c;
+}
+
+std::string diff_tasks(const Task& a, const Task& b) {
+    if (a.id != b.id) return "id";
+    if (a.url != b.url) return "url";
+    if (a.kind != b.kind) return "kind";
+    if (a.dir != b.dir) return "dir";
+    if (a.file_name != b.file_name) return "file_name";
+    if (a.total != b.total || a.etag != b.etag) return "total/etag";
+    if (a.resumable != b.resumable || a.status != b.status || a.connections != b.connections) return "resumable/status/connections";
+    if (a.speed_limit != b.speed_limit || a.priority != b.priority || a.category != b.category) return "speed_limit/priority/category";
+    if (a.added != b.added || a.conflict != b.conflict) return "added/conflict";
+    if (a.referer != b.referer || a.suggested_name != b.suggested_name) return "referer/suggested_name";
+    if (a.mirrors != b.mirrors) return "mirrors";
+    if (a.segments.size() != b.segments.size()) return "segment count";
+    for (std::size_t i = 0; i < a.segments.size(); ++i) {
+        const auto& x = a.segments[i];
+        const auto& y = b.segments[i];
+        if (x.start != y.start || x.pos != y.pos || x.end != y.end) return "segment " + std::to_string(i);
+    }
+    return {};
+}
+
+// RANDOM(400): task_from_json(parse(dump(task_to_json(t)))) == t for the persisted state, and no
+// secret (cookie, authorization, module data) ever reaches the JSON (verified through the same path).
+void test_task_json_roundtrip() {
+    pt::for_all("task json round trip", [](Rng& r) { return gen_task(r); }, [](const TaskCase& c) -> std::string {
+        const std::string text = json::dump_compact(task_to_json(c.t, false));
+        const auto parsed = json::parse(text);
+        if (!parsed) return "dump not parseable";
+        const Task back = task_from_json(*parsed.value);
+        if (const auto d = diff_tasks(c.t, back); !d.empty()) return "state: " + d;
+        return {};
+    }, 2.0);
+    pt::for_all("secrets not persisted", [](Rng& r) { return gen_task(r); }, [](const TaskCase& c) -> std::string {
+        Task t = c.t;
+        t.cookie = "SECRETCOOKIE";
+        t.authorization = "SECRETAUTH";
+        t.resolved_url = "http://SECRETRESOLVED/";
+        t.module_headers.emplace_back("X-Mod", "SECRETMODULE");
+        t.module_mirrors.push_back("http://SECRETMIRROR/");
+        for (const bool for_export : {false, true}) {
+            const std::string text = json::dump_compact(task_to_json(t, for_export));
+            if (text.find("SECRET") != std::string::npos) return "a secret leaked into the JSON";
+        }
+        return {};
+    }, 0.5);
+}
+
+// ---------------------------------------------------------------------- settings ---
+
+Settings gen_settings(Rng& r) {
+    Settings s = Settings::defaults();
+    s.language = r.coin() ? "zh-TW" : "en";
+    s.download_dir = std::filesystem::path("dl") / pt::gen_alnum(r, 8);
+    s.max_concurrent = static_cast<std::uint32_t>(r.in(1, 64));
+    s.max_connections = static_cast<std::uint32_t>(r.in(1, 32));
+    s.global_limit = pt::gen_u64(r);
+    s.per_download_limit = pt::gen_u64(r);
+    s.proxy = r.coin() ? "" : "http://" + pt::gen_alnum(r, 8) + ":3128";
+    s.schedule.enabled = r.coin();
+    s.schedule.start = "02:00";
+    s.schedule.stop = "07:30";
+    s.conflict = static_cast<ConflictPolicy>(r.below(3));
+    s.remote.enabled = r.coin();
+    s.remote.token = pt::gen_alnum(r, 40);
+    return s;
+}
+
+struct SettingsCase {
+    Settings s;
+    [[nodiscard]] std::string describe() const { return "settings(conc=" + std::to_string(s.max_concurrent) + ")"; }
+};
+
+std::string diff_settings(const Settings& a, const Settings& b) {
+    if (a.language != b.language) return "language";
+    if (a.download_dir != b.download_dir) return "download_dir";
+    if (a.max_concurrent != b.max_concurrent || a.max_connections != b.max_connections) return "concurrency";
+    if (a.global_limit != b.global_limit || a.per_download_limit != b.per_download_limit) return "limits";
+    if (a.proxy != b.proxy) return "proxy";
+    if (a.schedule.enabled != b.schedule.enabled || a.schedule.start != b.schedule.start || a.schedule.stop != b.schedule.stop) return "schedule";
+    if (a.conflict != b.conflict) return "conflict";
+    if (a.remote.enabled != b.remote.enabled || a.remote.token != b.remote.token) return "remote";
+    return {};
+}
+
+void test_settings_roundtrip(const std::filesystem::path& tmp) {
+    pt::for_all("settings round trip through a file", [](Rng& r) { return SettingsCase{gen_settings(r)}; }, [&](const SettingsCase& c) -> std::string {
+        const auto f = tmp / "settings.json";
+        if (!c.s.save(f).is_ok()) return "save failed";
+        const auto d = diff_settings(c.s, Settings::load(f));
+        return d.empty() ? std::string() : "load(save(s)) differs in " + d;
+    }, 0.25);
+    pt::for_all("settings load total and clamped", [](Rng& r) { return pt::mutate(r, json::dump_compact(Settings::defaults().to_json()), 5); },
+                [&](const std::string& text) -> std::string {
+                    if (!valid_utf8(text)) return {};  // see known_settings_load_throws_on_invalid_utf8
+                    const auto f = tmp / "junk.json";
+                    { std::ofstream(f, std::ios::binary | std::ios::trunc).write(text.data(), static_cast<std::streamsize>(text.size())); }
+                    const Settings s = Settings::load(f);
+                    if (s.max_concurrent < 1 || s.max_concurrent > 64 || s.max_connections < 1 || s.max_connections > 32) return "limits outside clamps";
+                    return {};
+                }, 0.25);
+}
+
+// COUNTEREXAMPLE (settings.cpp to_json/from_json): to_json writes traffic_mode but from_json never
+// reads it, and traffic_presets / folder_rules / site_rules are not serialised at all, so the
+// user's traffic mode, presets and per-extension folder rules are silently lost on every restart.
+void known_settings_fields_dropped(const std::filesystem::path& tmp) {
+    Settings s = Settings::defaults();
+    s.traffic_mode = TrafficMode::Low;
+    const auto f = tmp / "settings2.json";
+    PT_CHECK(s.save(f).is_ok());
+    const Settings back = Settings::load(f);
+    PT_CHECK_MSG(back.traffic_mode == TrafficMode::Low, "traffic_mode lost on save/load");
+}
+
+// COUNTEREXAMPLE (Windows only; settings.cpp from_json builds std::filesystem::path from the raw JSON
+// string): a settings.json whose download_dir holds bytes that are not valid in the active code page,
+// e.g. {"download_dir":"\xD6"}, makes Settings::load throw std::filesystem::filesystem_error
+// ("Cannot convert character sequence"), which nothing catches: the application dies at startup
+// (and the same call is reachable through the remote settings API). Severity: crash.
+void known_settings_load_throws_on_invalid_utf8(const std::filesystem::path& tmp) {
+    const auto f = tmp / "bad_dir.json";
+    { std::ofstream(f, std::ios::binary | std::ios::trunc) << "{\"download_dir\":\"\xD6\"}"; }
+    bool threw = false;
+    try {
+        (void)Settings::load(f);
+    } catch (const std::exception&) {
+        threw = true;
+    }
+    PT_CHECK_MSG(!threw, "Settings::load threw on a settings file with an unconvertible download_dir");
+}
+
+// EXHAUSTIVE: Schedule::parse_hm over every 5-character string on the alphabet {0-9 : space + -}
+// (14^5 = 537,824) against the grammar HH:MM with h < 24, m < 60; Schedule::allows over all
+// 1440 x 1440 (start, stop) pairs at the four boundary minutes against the half-open cyclic window.
+void test_schedule_exhaustive() {
+    const std::string alphabet = "0123456789: +-";
+    std::string s(5, '0');
+    std::size_t count = 0;
+    std::vector<std::size_t> idx(5, 0);
+    while (true) {
+        for (std::size_t i = 0; i < 5; ++i) s[i] = alphabet[idx[i]];
+        const bool shape = std::isdigit(static_cast<unsigned char>(s[0])) && std::isdigit(static_cast<unsigned char>(s[1])) && s[2] == ':' &&
+                           std::isdigit(static_cast<unsigned char>(s[3])) && std::isdigit(static_cast<unsigned char>(s[4]));
+        std::optional<std::uint32_t> want;
+        if (shape) {
+            const std::uint32_t h = static_cast<std::uint32_t>((s[0] - '0') * 10 + (s[1] - '0'));
+            const std::uint32_t m = static_cast<std::uint32_t>((s[3] - '0') * 10 + (s[4] - '0'));
+            if (h < 24 && m < 60) want = h * 60 + m;
+        }
+        if (Schedule::parse_hm(s) != want) {
+            pt::record_counterexample("parse_hm", s, "parse_hm disagrees with the HH:MM grammar");
+            return;
+        }
+        ++count;
+        std::size_t k = 0;
+        while (k < 5 && ++idx[k] == alphabet.size()) idx[k++] = 0;
+        if (k == 5) break;
+    }
+    PT_CHECK(count == 537824);
+    std::vector<std::string> text(1440);
+    for (std::uint32_t m = 0; m < 1440; ++m) {
+        char b[8];
+        std::snprintf(b, sizeof b, "%02u:%02u", m / 60, m % 60);
+        text[m] = b;
+    }
+    Schedule sch;
+    sch.enabled = true;
+    for (std::uint32_t a = 0; a < 1440; ++a) {
+        for (std::uint32_t b = 0; b < 1440; ++b) {
+            sch.start = text[a];
+            sch.stop = text[b];
+            for (const std::uint32_t m : {(a + 1439) % 1440, a, (b + 1439) % 1440, b}) {
+                const bool want = a == b ? true : (a < b ? (m >= a && m < b) : (m >= a || m < b));
+                if (sch.allows(m) != want) {
+                    pt::record_counterexample("allows", std::make_tuple(a, b, m), "disagrees with the cyclic window");
+                    return;
+                }
+            }
+        }
+    }
+    pt::note_check();
+}
+
+// ----------------------------------------------------------------------- urls ---
+
+struct UrlCase {
+    std::string text;
+    std::string scheme, host, path;
+    std::optional<std::uint16_t> port;
+    [[nodiscard]] std::string describe() const { return pt::escape(text); }
+};
+
+UrlCase gen_url(Rng& r) {
+    UrlCase u;
+    static const std::vector<std::string> kSchemes{"http", "https", "ftp", "HTTP", "Https"};
+    const std::string raw_scheme = kSchemes[r.below(kSchemes.size())];
+    u.scheme = to_lower_ascii(raw_scheme);
+    u.host = to_lower_ascii(pt::gen_from(r, "abcdefghijklmnopqrstuvwxyz0123456789-", 8)) + "x." + pt::gen_from(r, "abcdefghijklmnopqrstuvwxyz", 3) + "y";
+    if (r.coin()) u.port = static_cast<std::uint16_t>(r.in(1, 65535));
+    u.path = "/";
+    for (std::size_t n = r.below(4); n > 0; --n) u.path += pt::gen_from(r, "abcXYZ019-._~%=", 6) + (r.coin() ? "/" : "");
+    u.text = raw_scheme + "://" + u.host + (u.port ? ":" + std::to_string(*u.port) : "") + u.path;
+    return u;
+}
+
+void test_parse_url_and_origin() {
+    pt::for_all("parse_url fields", gen_url, [](const UrlCase& c) -> std::string {
+        const auto p = parse_url(c.text);
+        if (!p) return "rejected a well-formed URL";
+        if (p->scheme != c.scheme || p->host != c.host || p->port != c.port || p->path != c.path) return "field mismatch";
+        const auto q = parse_url(p->to_string());
+        if (!q || q->scheme != p->scheme || q->host != p->host || q->port != p->port || q->path != p->path) return "parse(to_string(u)) != u";
+        if (!same_origin(*p, *q)) return "same_origin not reflexive";
+        return {};
+    }, 2.0);
+    pt::for_all("parse_url total", [](Rng& r) { return pt::mutate(r, gen_url(r).text, 4); }, [](const std::string& s) -> std::string {
+        const auto p = parse_url(s);
+        if (p && (p->host.empty() || p->scheme.empty())) return "accepted an empty host or scheme";
+        return {};
+    }, 3.0);
+    PT_CHECK(same_origin(*parse_url("http://Example.COM/a"), *parse_url("http://example.com:80/b")));
+    PT_CHECK(same_origin(*parse_url("https://h"), *parse_url("https://h:443/")));
+    PT_CHECK(!same_origin(*parse_url("https://h"), *parse_url("http://h")));
+    PT_CHECK(!same_origin(*parse_url("http://h:8080"), *parse_url("http://h")));
+}
+
+void test_content_range() {
+    pt::for_all("Content-Range round trip", [](Rng& r) {
+        std::array<std::uint64_t, 3> v{pt::gen_u64(r), pt::gen_u64(r), pt::gen_u64(r)};
+        std::sort(v.begin(), v.end());
+        if (v[2] == v[1]) {
+            if (v[2] == kU64Max) --v[1]; else ++v[2];
+        }
+        return std::make_tuple(v[0], v[1], v[2]);
+    }, [](const std::tuple<std::uint64_t, std::uint64_t, std::uint64_t>& t) -> std::string {
+        const auto [s, e, total] = t;
+        const auto a = parse_content_range("bytes " + std::to_string(s) + "-" + std::to_string(e) + "/" + std::to_string(total));
+        if (!a || a->start != s || a->end != e || a->total != total) return "mismatch with total";
+        const auto b = parse_content_range("bytes " + std::to_string(s) + "-" + std::to_string(e) + "/*");
+        if (!b || b->start != s || b->end != e || b->total) return "mismatch with '*' total";
+        return {};
+    });
+    pt::for_all("Content-Range total on junk", [](Rng& r) { return pt::mutate(r, "bytes 0-99/1000", 3) + pt::gen_text(r, 4); }, [](const std::string& h) -> std::string {
+        const auto p = parse_content_range(h);
+        return (p && p->start > p->end) ? "start > end accepted" : std::string();
+    }, 2.0);
+    PT_CHECK(!parse_content_range("bytes */1000"));
+    PT_CHECK(!parse_content_range("bytes 9-1/20"));
+    PT_CHECK(!parse_content_range("items 0-1/2"));
+}
+
+// COUNTEREXAMPLE (http_client.cpp parse_content_range): the complete length is not compared to the
+// range, so "bytes 5-9/7" (last byte 9 of a 7 byte representation) is accepted. RFC 9110 14.4
+// requires last-pos < complete-length. Low severity: the engine compares totals elsewhere.
+void known_content_range_total_below_end() {
+    for (const char* h : {"bytes 5-9/7", "bytes 0-0/0", "bytes 0-1000/10"}) {
+        const auto p = parse_content_range(h);
+        PT_CHECK_MSG(!p || !p->total || p->end < *p->total, h << " accepted with total <= last-pos");
+    }
+}
+
+// ------------------------------------------------------------------ github / sites ---
+
+void test_github_repo_urls() {
+    using namespace protocols::sites;
+    // Original examples from the feature (c9a4a21).
+    PT_CHECK(github_repo_ref("https://github.com/octo/repo/tree/refs/heads/main")->ref_namespace == "refs/heads/");
+    PT_CHECK(github_repo_ref("https://github.com/octo/repo/releases/tag/v1%2Brc")->ref == "v1+rc");
+    PT_CHECK(!github_repo_ref("https://github.com/octo/repo/tree/release%2F..%2Fmain"));
+    pt::for_all("github_repo_ref never accepts hostile forms", [](Rng& r) {
+        static const std::vector<std::string> kBad{
+            "http://github.com/o/r", "https://github.com.evil.com/o/r", "https://evil.com/github.com/o/r", "https://who@github.com/o/r",
+            "https://github.com:8443/o/r", "https://github.com/o/r/tree/../x", "https://github.com/o/../r",
+            "https://github.com/o/r/tree/a%2F..%2Fb", "https://github.com/o/r/tree/bad%0Aref", "https://github.com//o/r",
+            "https://github.com/o/r/tree/a b", "https://github.com/o/r/tree/x.lock", "https://github.com/o/r/tree/a@{b",
+            "https://github.com/o/r/tree/a~b", "https://github.com/o/r/tree/a:b", "https://github.com/issues/r"};
+        return r.coin() ? kBad[r.below(kBad.size())] : pt::mutate(r, "https://github.com/octo/repo/tree/main", 3);
+    }, [](const std::string& url) -> std::string {
+        const auto g = github_repo_ref(url);
+        if (!g) return {};
+        if (g->owner.empty() || g->repo.empty() || g->owner == ".." || g->repo == ".." || g->owner == "." || g->repo == ".") return "dot owner/repo accepted";
+        for (const std::string* s : {&g->owner, &g->repo}) {
+            for (unsigned char c : *s) {
+                if (!(std::isalnum(c) || c == '.' || c == '_' || c == '-')) return "unsafe character in owner/repo";
+            }
+        }
+        if (g->ref) {
+            const std::string& ref = *g->ref;
+            if (ref.empty() || ref.find("..") != std::string::npos) return "unsafe ref " + ref;
+            for (unsigned char c : ref) {
+                if (c <= 0x20 || c == 0x7F || std::strchr("~^:?*[\\", c)) return "illegal ref character";
+            }
+        }
+        const auto parsed = parse_url(url);
+        if (!parsed || parsed->host != "github.com" || parsed->scheme != "https" || !parsed->userinfo.empty()) return "accepted a non-github.com origin";
+        return {};
+    }, 3.0);
+    pt::for_all("site id parsers total", [](Rng& r) { return pt::mutate(r, "https://www.youtube.com/watch?v=dQw4w9WgXcQ", 4); }, [](const std::string& u) -> std::string {
+        (void)youtube_video_id(u);
+        (void)x_status_id(u);
+        (void)facebook_reel_id(u);
+        (void)github_repo_ref(u);
+        return {};
+    }, 2.0);
+    pt::for_all("youtube ids", [](Rng& r) { return pt::gen_from(r, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_", 11); }, [](const std::string& id) -> std::string {
+        if (id.size() != 11) return {};
+        for (const std::string& url : {"https://www.youtube.com/watch?v=" + id + "&t=5", "https://youtu.be/" + id + "?si=x"}) {
+            if (youtube_video_id(url) != id) return "not recognised: " + url;
+        }
+        if (youtube_video_id("https://evil.example/watch?v=" + id)) return "foreign host accepted";
+        return {};
+    });
+}
+
+// build_sources credential scoping (54cef54 and earlier). RANDOM(400): cookie and authorization only
+// on sources whose origin equals the ORIGINAL url's origin; module headers/mirrors never used without a
+// resolved URL; at most 1 + kMaxMirrors distinct sources; mirrors are plain http(s) without userinfo.
+void test_build_sources() {
+    struct Case {
+        Task t;
+        [[nodiscard]] std::string describe() const { return "url=" + t.url + " resolved=" + t.resolved_url.value_or("-") + " mirrors=" + std::to_string(t.mirrors.size()); }
+    };
+    pt::for_all("build_sources scoping", [](Rng& r) {
+        Case c;
+        static const std::vector<std::string> kHosts{"a.example", "A.EXAMPLE", "b.example", "cdn.a.example", "a.example:8443", "evil.test"};
+        auto url = [&] {
+            std::string u = (r.chance(1, 5) ? "http://" : "https://") + kHosts[r.below(kHosts.size())] + "/" + pt::gen_alnum(r, 4);
+            if (r.chance(1, 12)) u = "https://user@" + u.substr(u.find("//") + 2);
+            if (r.chance(1, 12)) u = "ftp://a.example/x";
+            return u;
+        };
+        c.t.url = "https://a.example/start";
+        if (r.coin()) c.t.resolved_url = url();
+        c.t.cookie = "SESSION=secret";
+        c.t.authorization = "Bearer secret";
+        c.t.module_headers = {{"X-Mod", "m"}};
+        for (std::size_t n = r.below(12); n > 0; --n) c.t.mirrors.push_back(url());
+        for (std::size_t n = r.below(12); n > 0; --n) c.t.module_mirrors.push_back(url());
+        return c;
+    }, [](const Case& c) -> std::string {
+        const auto sources = build_sources(c.t);
+        if (sources.empty() || sources.size() > 1 + kMaxMirrors) return "wrong number of sources";
+        const std::string primary = c.t.resolved_url.value_or(c.t.url);
+        if (sources[0].url != primary) return "primary source wrong";
+        const auto orig = parse_url(c.t.url);
+        std::set<std::string> seen;
+        for (std::size_t i = 0; i < sources.size(); ++i) {
+            const Source& s = sources[i];
+            if (!seen.insert(s.url).second) return "duplicate source";
+            const auto u = parse_url(s.url);
+            if (!u) return "unparsable source " + s.url;
+            if (i > 0 && u->scheme != "http" && u->scheme != "https") return "non-http mirror";
+            if (i > 0 && !u->userinfo.empty()) return "mirror with credentials";
+            if ((s.cookie || s.authorization) && !(orig && same_origin(*orig, *u))) return "credentials sent to a different origin: " + s.url;
+            if (!c.t.resolved_url) {
+                for (const auto& h : s.headers) {
+                    if (h.first == "X-Mod") return "module headers used without a resolved URL";
+                }
+            }
+        }
+        return {};
+    }, 2.0);
+    for (const char* e : {"HTTP 401", "http 403", "http 407", "file exists: x", "not enough disk space", "verification failed", "google drive: x", "cancelled"}) {
+        PT_CHECK_MSG(!mirror_worthy(e), e);
+    }
+    PT_CHECK(mirror_worthy("network error: timeout"));
+}
+
+// -------------------------------------------------------------------- torrent ---
+
+std::span<const std::uint8_t> bytes_of(const std::string& s) {
+    return {reinterpret_cast<const std::uint8_t*>(s.data()), s.size()};
+}
+
+// A minimal single-file metainfo: d4:infod6:lengthi<L>e4:name1:a12:piece lengthi<P>e6:pieces<N>:<N bytes>ee
+std::string make_torrent(std::uint64_t length, std::uint64_t piece_len, std::size_t hashes) {
+    return "d4:infod6:lengthi" + std::to_string(length) + "e4:name1:a12:piece lengthi" + std::to_string(piece_len) + "e6:pieces" +
+           std::to_string(hashes * 20) + ":" + std::string(hashes * 20, 'x') + "ee";
+}
+
+void test_torrent_parser_total() {
+    // The well-formed document parses and reports what it was given.
+    const auto ok = parse_torrent_bytes(bytes_of(make_torrent(40000, 16384, 3)));
+    PT_CHECK(ok.is_ok());
+    if (ok.is_ok()) {
+        PT_CHECK(ok.value().total_length == 40000 && ok.value().piece_length == 16384 && ok.value().piece_hashes.size() == 3);
+    }
+    // Random mutations and arbitrary bytes. Digit runs are capped at 18 so the integer-overflow bug
+    // registered below (which hangs) cannot be hit here.
+    pt::for_all("parse_torrent_bytes total (mutations)", [](Rng& r) {
+        std::string s = pt::mutate(r, make_torrent(r.in(0, 100000), r.in(1, 40000), r.below(8)), 6);
+        std::string out;
+        std::size_t digits = 0;
+        for (char c : s) {
+            digits = std::isdigit(static_cast<unsigned char>(c)) ? digits + 1 : 0;
+            if (digits <= 18) out.push_back(c);
+        }
+        return out;
+    }, [](const std::string& s) -> std::string {
+        (void)parse_torrent_bytes(bytes_of(s));
+        return {};
+    }, 2.0);
+}
+
+// COUNTEREXAMPLE (torrent.cpp parse_bytes): `pos_ + len > size` wraps for a huge length prefix.
+// "l18446744073709551595:" (22 bytes) makes pos_ + len wrap back below size, so the element is
+// "found" at the same offset again and the list loop never terminates while its vector grows
+// without bound: a hang and then out-of-memory from a 22 byte input. Isolated in a child process.
+void known_torrent_length_overflow() {
+    const auto r = parse_torrent_bytes(bytes_of(std::string("l18446744073709551595:")));
+    PT_CHECK(r.is_err());
+}
+
+// COUNTEREXAMPLE (torrent.cpp parse_torrent_bytes): total_length is not cross-checked against the
+// pieces. A torrent that declares length 10 with piece length 16384 but carries 2 piece hashes parses
+// "successfully"; the downloader then sizes its buffer from total_length and writes one full piece
+// per hash, so the second piece lands past the end of the buffer (heap overflow, remote input).
+void known_torrent_piece_count_mismatch() {
+    const auto r = parse_torrent_bytes(bytes_of(make_torrent(10, 16384, 2)));
+    PT_CHECK_MSG(r.is_err(), "length 10, piece length 16384, 2 hashes was accepted");
+    // The multi-file sum can also wrap: lengths 2^63-1, 2^63-1, 2 add up to 0.
+    const std::string multi =
+        "d4:infod5:filesld6:lengthi9223372036854775807e4:pathl1:aeed6:lengthi9223372036854775807e4:pathl1:beed6:lengthi2e4:pathl1:ceee"
+        "4:name1:d12:piece lengthi16384e6:pieces0:ee";
+    const auto m = parse_torrent_bytes(bytes_of(multi));
+    PT_CHECK_MSG(m.is_err() || m.value().total_length >= 9223372036854775807ULL, "file lengths wrapped to " << (m.is_ok() ? m.value().total_length : 0));
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    pt::TempDir tmp("system");
+    pt::Suite s;
+    s.test("task.validate_headers_oracle", test_validate_headers);
+    s.test("task.basics", test_task_basics);
+    s.known_bug("task.final_path_stays_in_dir", "task.cpp display_name() returns suggested_name unsanitised", known_task_path_escape);
+    s.test("task.json_round_trip_and_no_secrets", test_task_json_roundtrip);
+    s.test("settings.round_trip", [&] { test_settings_roundtrip(tmp.path()); });
+    s.known_bug("settings.no_field_dropped_on_save", "settings.cpp from_json ignores traffic_mode", [&] { known_settings_fields_dropped(tmp.path()); });
+#ifdef _WIN32
+    s.known_bug("settings.load_does_not_throw_on_unconvertible_path", "settings.cpp from_json path(string) throws on Windows", [&] { known_settings_load_throws_on_invalid_utf8(tmp.path()); });
+#endif
+    s.test("settings.schedule_exhaustive", test_schedule_exhaustive);
+    s.test("http.parse_url_and_same_origin", test_parse_url_and_origin);
+    s.test("http.content_range", test_content_range);
+    s.known_bug("http.content_range_total_above_last_pos", "http_client.cpp parse_content_range", known_content_range_total_below_end);
+    s.test("sites.github_and_ids", test_github_repo_urls);
+    s.test("segments.build_sources_credential_scoping", test_build_sources);
+    s.test("torrent.parser_total_on_mutations", test_torrent_parser_total);
+    s.isolated_known_bug("torrent.bencode_length_overflow_hangs", "torrent.cpp parse_bytes pos_ + len wraps", 5000, known_torrent_length_overflow);
+    s.known_bug("torrent.piece_count_and_length_consistency", "torrent.cpp parse_torrent_bytes does not validate pieces vs length", known_torrent_piece_count_mismatch);
+    return s.run(argc, argv, "properties-system");
+}
