@@ -18,6 +18,7 @@
 #include <thread>
 #include <tuple>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -132,7 +133,25 @@ private:
         std::shared_ptr<std::atomic<bool>> finished{std::make_shared<std::atomic<bool>>(true)};
         double speed{0.0};
         std::uint64_t last_bytes{0};
+        // Snapshot::path for the (dir, display name) it was built from: building a
+        // std::filesystem::path costs more than the rest of a snapshot together.
+        // Guarded by entries_mu_ (snapshots run under it).
+        struct PathCache {
+            std::filesystem::path::string_type dir;
+            std::string name;
+            std::filesystem::path path;
+        } path_cache;
     };
+
+    // URLs of the unfinished tasks, so a bulk import checks duplicates in O(1).
+    struct UrlIndex {
+        std::unordered_set<std::string> urls;
+        std::size_t entry_count{static_cast<std::size_t>(-1)};
+    };
+
+    // Validates and queues one download without saving, dispatching or notifying.
+    [[nodiscard]] Result<std::uint64_t> add_entry(NewDownload d, const Settings& cfg, UrlIndex* index);
+    [[nodiscard]] bool has_unfinished_url_locked(const std::string& url) const;
 
     void load_tasks();
     void tick_loop(std::stop_token st);
@@ -164,6 +183,8 @@ private:
 };
 
 [[nodiscard]] json::Value task_to_json(const Task& t, bool for_export = false);
+// Appends exactly json::dump_compact(task_to_json(t, false)), without building a tree.
+void append_task_state_json(std::string& out, const Task& t);
 [[nodiscard]] Task task_from_json(const json::Value& v);
 [[nodiscard]] json::Value snapshot_to_json(const Snapshot& s);
 

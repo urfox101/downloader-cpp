@@ -12,8 +12,6 @@
 
 #include <algorithm>
 #include <array>
-#include <bit>
-#include <charconv>
 #include <cstdint>
 #include <iomanip>
 #include <optional>
@@ -31,41 +29,6 @@ constexpr int kIdCopyUrl = 3501;
 constexpr int kIdRevealFile = 3502;
 constexpr int kIdCopyLog = 3503;
 
-[[nodiscard]] std::wstring get_window_text(HWND hwnd) {
-    if (!hwnd) return {};
-    const int len = GetWindowTextLengthW(hwnd);
-    if (len <= 0) return {};
-    std::wstring buf(static_cast<std::size_t>(len) + 1, L'\0');
-    const int copied = GetWindowTextW(hwnd, buf.data(), len + 1);
-    buf.resize(copied > 0 ? static_cast<std::size_t>(copied) : 0U);
-    return buf;
-}
-
-[[nodiscard]] std::optional<std::uint32_t> parse_uint_range(
-    std::string_view raw, std::uint32_t min_v, std::uint32_t max_v) noexcept {
-    const std::string trimmed = dlcore::trim_ascii(raw);
-    if (trimmed.empty()) return std::nullopt;
-    std::uint32_t val = 0;
-    const auto* begin = trimmed.data();
-    const auto* end = trimmed.data() + trimmed.size();
-    const auto [ptr, ec] = std::from_chars(begin, end, val);
-    if (ec != std::errc() || ptr != end) return std::nullopt;
-    if (val < min_v || val > max_v) return std::nullopt;
-    return val;
-}
-
-[[nodiscard]] std::wstring_view status_text(dlcore::Status st) noexcept {
-    switch (st) {
-        case dlcore::Status::Queued: return I18n::tr(StrKey::StatusQueued);
-        case dlcore::Status::Downloading: return I18n::tr(StrKey::StatusDownloading);
-        case dlcore::Status::Paused: return I18n::tr(StrKey::StatusPaused);
-        case dlcore::Status::Verifying: return I18n::tr(StrKey::StatusVerifying);
-        case dlcore::Status::Completed: return I18n::tr(StrKey::StatusCompleted);
-        case dlcore::Status::Error: return I18n::tr(StrKey::StatusError);
-    }
-    return L"—";
-}
-
 [[nodiscard]] std::wstring_view category_text(dlcore::Category cat) noexcept {
     switch (cat) {
         case dlcore::Category::Video: return I18n::tr(StrKey::CatVideo);
@@ -79,19 +42,6 @@ constexpr int kIdCopyLog = 3503;
     return I18n::tr(StrKey::CatOther);
 }
 
-[[nodiscard]] std::wstring_view verify_text(
-    const std::optional<dlcore::Verification>& v) noexcept {
-    if (!v) return L"—";
-    switch (v->state) {
-        case dlcore::VerifyState::Verifying: return I18n::tr(StrKey::VerifyRunning);
-        case dlcore::VerifyState::Verified: return I18n::tr(StrKey::VerifyVerified);
-        case dlcore::VerifyState::Failed: return I18n::tr(StrKey::VerifyFailed);
-        case dlcore::VerifyState::NoChecksum: return I18n::tr(StrKey::VerifyNone);
-        case dlcore::VerifyState::Unverified: return I18n::tr(StrKey::VerifyUnverified);
-    }
-    return L"—";
-}
-
 [[nodiscard]] std::wstring format_progress_text(const dlcore::Snapshot& s) {
     std::wostringstream oss;
     oss << utf8_to_wide(dlcore::human_size(s.downloaded));
@@ -103,20 +53,6 @@ constexpr int kIdCopyLog = 3503;
             << std::setprecision(1) << pct << L"%)";
     }
     return oss.str();
-}
-
-[[nodiscard]] RECT compute_dlg_rect(
-    int client_w, int client_h, DWORD style, DWORD ex_style, UINT dpi) noexcept {
-    RECT rc{0, 0, client_w, client_h};
-    if (const HMODULE user32 = GetModuleHandleW(L"user32.dll")) {
-        using AdjustFn = BOOL(WINAPI*)(LPRECT, DWORD, BOOL, DWORD, UINT);
-        if (const FARPROC proc = GetProcAddress(user32, "AdjustWindowRectExForDpi")) {
-            const auto fn = std::bit_cast<AdjustFn>(proc);
-            if (fn(&rc, style, FALSE, ex_style, dpi)) return rc;
-        }
-    }
-    AdjustWindowRectEx(&rc, style, FALSE, ex_style);
-    return rc;
 }
 
 struct TaskDialogState {
@@ -387,7 +323,7 @@ struct TaskDialogState {
         btn_reveal = make_btn(StrKey::TaskBtnReveal, kIdRevealFile);
 
         lbl_status = make_lbl(StrKey::TaskLblStatus);
-        val_status = make_val(status_text(snap.status));
+        val_status = make_val(status_label(snap.status));
 
         lbl_cat = make_lbl(StrKey::TaskLblCategory);
         val_cat = make_val(category_text(snap.category));
@@ -399,7 +335,7 @@ struct TaskDialogState {
         val_progress = make_val(format_progress_text(snap));
 
         lbl_integrity = make_lbl(StrKey::TaskLblIntegrity);
-        val_integrity = make_val(verify_text(snap.verification));
+        val_integrity = make_val(verify_label(snap.verification));
 
         lbl_algo = make_lbl(StrKey::TaskLblAlgo);
         const std::wstring algo_w =
@@ -654,20 +590,6 @@ struct TaskDialogState {
     }
 };
 
-void ensure_task_class(HINSTANCE hinst) noexcept {
-    WNDCLASSEXW existing{};
-    if (GetClassInfoExW(hinst, kTaskDlgClass, &existing)) return;
-    WNDCLASSEXW wc{};
-    wc.cbSize = sizeof(wc);
-    wc.cbWndExtra = DLGWINDOWEXTRA;
-    wc.lpfnWndProc = &TaskDialogState::wnd_proc;
-    wc.hInstance = hinst;
-    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    wc.hbrBackground = nullptr;
-    wc.lpszClassName = kTaskDlgClass;
-    RegisterClassExW(&wc);
-}
-
 }  // namespace
 
 bool show_task_properties_dialog(
@@ -679,13 +601,13 @@ bool show_task_properties_dialog(
     auto snap = manager.snapshot(task_id);
     if (!snap) return false;
 
-    ensure_task_class(hinst);
+    ensure_window_class(hinst, kTaskDlgClass, &TaskDialogState::wnd_proc, DLGWINDOWEXTRA);
     TaskDialogState state(hinst, icons, manager, task_id, std::move(*snap));
 
     const UINT dpi = query_dpi(parent);
     constexpr DWORD kStyle = WS_POPUP | WS_CAPTION | WS_SYSMENU;
     constexpr DWORD kExStyle = WS_EX_DLGMODALFRAME;
-    const RECT wrc = compute_dlg_rect(
+    const RECT wrc = window_rect_for_client(
         scale_px(676, dpi), scale_px(594, dpi), kStyle, kExStyle, dpi);
 
     HWND dlg = CreateWindowExW(
@@ -693,32 +615,7 @@ bool show_task_properties_dialog(
         CW_USEDEFAULT, wrc.right - wrc.left, wrc.bottom - wrc.top, parent, nullptr, hinst, &state);
     if (!dlg) return false;
 
-    center_window_on_parent(dlg, parent);
-    if (parent && IsWindow(parent)) EnableWindow(parent, FALSE);
-    ShowWindow(dlg, SW_SHOW);
-    UpdateWindow(dlg);
-    SetFocus(state.btn_apply);
-
-    MSG msg{};
-    while (!state.done && IsWindow(dlg)) {
-        const BOOL gm = GetMessageW(&msg, nullptr, 0, 0);
-        if (gm <= 0) {
-            if (gm == 0) PostQuitMessage(static_cast<int>(msg.wParam));
-            break;
-        }
-        if (!IsDialogMessageW(dlg, &msg)) {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-    }
-
-    if (parent && IsWindow(parent)) {
-        EnableWindow(parent, TRUE);
-        SetActiveWindow(parent);
-    }
-    if (IsWindow(dlg)) {
-        DestroyWindow(dlg);
-    }
+    run_modal_dialog(dlg, parent, state.btn_apply, state.done);
     return state.applied;
 }
 

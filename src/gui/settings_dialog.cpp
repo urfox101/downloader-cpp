@@ -16,8 +16,6 @@
 
 #include <algorithm>
 #include <array>
-#include <bit>
-#include <charconv>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -51,29 +49,6 @@ struct RegKeyGuard final {
     RegKeyGuard& operator=(const RegKeyGuard&) = delete;
 };
 
-[[nodiscard]] std::wstring get_window_text(HWND hwnd) {
-    if (!hwnd) return {};
-    const int len = GetWindowTextLengthW(hwnd);
-    if (len <= 0) return {};
-    std::wstring buf(static_cast<std::size_t>(len) + 1, L'\0');
-    const int copied = GetWindowTextW(hwnd, buf.data(), len + 1);
-    buf.resize(copied > 0 ? static_cast<std::size_t>(copied) : 0U);
-    return buf;
-}
-
-[[nodiscard]] std::optional<std::uint32_t> parse_uint_range(
-    std::string_view raw, std::uint32_t min_v, std::uint32_t max_v) noexcept {
-    const std::string trimmed = dlcore::trim_ascii(raw);
-    if (trimmed.empty()) return std::nullopt;
-    std::uint32_t val = 0;
-    const auto* begin = trimmed.data();
-    const auto* end = trimmed.data() + trimmed.size();
-    const auto [ptr, ec] = std::from_chars(begin, end, val);
-    if (ec != std::errc() || ptr != end) return std::nullopt;
-    if (val < min_v || val > max_v) return std::nullopt;
-    return val;
-}
-
 [[nodiscard]] std::filesystem::path current_exe_path() {
     std::vector<wchar_t> buf(512, L'\0');
     for (;;) {
@@ -106,20 +81,6 @@ void update_launch_at_login_registry(bool enabled) {
     } else {
         RegDeleteValueW(guard.key, kValueName);
     }
-}
-
-[[nodiscard]] RECT compute_dlg_rect(
-    int client_w, int client_h, DWORD style, DWORD ex_style, UINT dpi) noexcept {
-    RECT rc{0, 0, client_w, client_h};
-    if (const HMODULE user32 = GetModuleHandleW(L"user32.dll")) {
-        using AdjustFn = BOOL(WINAPI*)(LPRECT, DWORD, BOOL, DWORD, UINT);
-        if (const FARPROC proc = GetProcAddress(user32, "AdjustWindowRectExForDpi")) {
-            const auto fn = std::bit_cast<AdjustFn>(proc);
-            if (fn(&rc, style, FALSE, ex_style, dpi)) return rc;
-        }
-    }
-    AdjustWindowRectEx(&rc, style, FALSE, ex_style);
-    return rc;
 }
 
 struct SettingsDialogState {
@@ -1184,31 +1145,6 @@ struct SettingsDialogState {
     }
 };
 
-void ensure_settings_classes(HINSTANCE hinst) noexcept {
-    WNDCLASSEXW existing{};
-    if (!GetClassInfoExW(hinst, kSettingsPageClass, &existing)) {
-        WNDCLASSEXW pwc{};
-        pwc.cbSize = sizeof(pwc);
-        pwc.lpfnWndProc = &SettingsDialogState::page_proc;
-        pwc.hInstance = hinst;
-        pwc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-        pwc.hbrBackground = nullptr;
-        pwc.lpszClassName = kSettingsPageClass;
-        RegisterClassExW(&pwc);
-    }
-    if (!GetClassInfoExW(hinst, kSettingsDlgClass, &existing)) {
-        WNDCLASSEXW wc{};
-        wc.cbSize = sizeof(wc);
-        wc.cbWndExtra = DLGWINDOWEXTRA;
-        wc.lpfnWndProc = &SettingsDialogState::wnd_proc;
-        wc.hInstance = hinst;
-        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-        wc.hbrBackground = nullptr;
-        wc.lpszClassName = kSettingsDlgClass;
-        RegisterClassExW(&wc);
-    }
-}
-
 }  // namespace
 
 bool show_settings_dialog(
@@ -1217,13 +1153,14 @@ bool show_settings_dialog(
     SvgIconRegistry& icons,
     dlcore::Manager& manager,
     const std::filesystem::path& state_dir) {
-    ensure_settings_classes(hinst);
+    ensure_window_class(hinst, kSettingsPageClass, &SettingsDialogState::page_proc);
+    ensure_window_class(hinst, kSettingsDlgClass, &SettingsDialogState::wnd_proc, DLGWINDOWEXTRA);
     SettingsDialogState state(hinst, icons, manager, state_dir);
 
     const UINT dpi = query_dpi(parent);
     constexpr DWORD kStyle = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
     constexpr DWORD kExStyle = WS_EX_DLGMODALFRAME;
-    const RECT wrc = compute_dlg_rect(
+    const RECT wrc = window_rect_for_client(
         scale_px(656, dpi), scale_px(534, dpi), kStyle, kExStyle, dpi);
 
     HWND dlg = CreateWindowExW(
@@ -1231,32 +1168,7 @@ bool show_settings_dialog(
         CW_USEDEFAULT, wrc.right - wrc.left, wrc.bottom - wrc.top, parent, nullptr, hinst, &state);
     if (!dlg) return false;
 
-    center_window_on_parent(dlg, parent);
-    if (parent && IsWindow(parent)) EnableWindow(parent, FALSE);
-    ShowWindow(dlg, SW_SHOW);
-    UpdateWindow(dlg);
-    SetFocus(state.tab);
-
-    MSG msg{};
-    while (!state.done && IsWindow(dlg)) {
-        const BOOL gm = GetMessageW(&msg, nullptr, 0, 0);
-        if (gm <= 0) {
-            if (gm == 0) PostQuitMessage(static_cast<int>(msg.wParam));
-            break;
-        }
-        if (!IsDialogMessageW(dlg, &msg)) {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-    }
-
-    if (parent && IsWindow(parent)) {
-        EnableWindow(parent, TRUE);
-        SetActiveWindow(parent);
-    }
-    if (IsWindow(dlg)) {
-        DestroyWindow(dlg);
-    }
+    run_modal_dialog(dlg, parent, state.tab, state.done);
     return state.accepted;
 }
 

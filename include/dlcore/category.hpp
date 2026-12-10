@@ -1,6 +1,5 @@
 #pragma once
 
-#include <array>
 #include <cstdint>
 #include <string_view>
 
@@ -14,16 +13,6 @@ enum class Category : std::int32_t {
     Program = 4,
     Image = 5,
     Other = 6,
-};
-
-inline constexpr std::array<Category, 7> kAllCategories{
-    Category::Video,
-    Category::Audio,
-    Category::Archive,
-    Category::Document,
-    Category::Program,
-    Category::Image,
-    Category::Other,
 };
 
 [[nodiscard]] constexpr std::int32_t category_index(Category c) noexcept {

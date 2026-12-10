@@ -3,6 +3,7 @@
 #include "dlcore/manager.hpp"
 #include "dlcore/remote.hpp"
 #include "dlcore/util.hpp"
+#include "expect.hpp"
 
 #include <array>
 #include <filesystem>
@@ -22,17 +23,6 @@
 #endif
 
 namespace {
-
-int g_failures = 0;
-
-void expect(bool cond, const char* expr, int line) {
-    if (!cond) {
-        std::cerr << "FAIL at line " << line << ": " << expr << '\n';
-        ++g_failures;
-    }
-}
-
-#define EXPECT(x) expect((x), #x, __LINE__)
 
 constexpr std::string_view kToken = "0123456789abcdef0123456789abcdef";
 constexpr std::string_view kAuth = "Bearer 0123456789abcdef0123456789abcdef";

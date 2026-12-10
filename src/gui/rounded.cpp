@@ -1,16 +1,3 @@
-#ifndef UNICODE
-#define UNICODE
-#endif
-#ifndef _UNICODE
-#define _UNICODE
-#endif
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-
 #include <windows.h>
 #include <commctrl.h>
 #include <objidl.h>
@@ -82,15 +69,6 @@ void prepare(Gdiplus::Graphics& g) {
     wchar_t buf[64]{};
     GetClassNameW(hwnd, buf, ARRAYSIZE(buf));
     return buf;
-}
-
-[[nodiscard]] std::wstring window_text_of(HWND hwnd) {
-    const int len = GetWindowTextLengthW(hwnd);
-    if (len <= 0) return {};
-    std::wstring text(static_cast<std::size_t>(len) + 1, L'\0');
-    const int got = GetWindowTextW(hwnd, text.data(), len + 1);
-    text.resize(static_cast<std::size_t>(std::max(0, got)));
-    return text;
 }
 
 [[nodiscard]] int font_height(HWND hwnd) noexcept {
@@ -509,7 +487,7 @@ void draw_button(const DRAWITEMSTRUCT& dis, const ButtonState& st) noexcept {
         if (focus) frame(dc, local, radius, theme::kBorderFocus, 2.0f);
     }
 
-    const std::wstring label = window_text_of(dis.hwndItem);
+    const std::wstring label = get_window_text(dis.hwndItem);
     HFONT font = reinterpret_cast<HFONT>(SendMessageW(dis.hwndItem, WM_GETFONT, 0, 0));
     HGDIOBJ old = font ? SelectObject(dc, font) : nullptr;
     SetBkMode(dc, TRANSPARENT);
@@ -835,7 +813,7 @@ void paint_group(HWND hwnd, HDC dc, const GroupState& st) noexcept {
     HGDIOBJ old = font ? SelectObject(dc, font) : nullptr;
     TEXTMETRICW tm{};
     GetTextMetricsW(dc, &tm);
-    const std::wstring text = window_text_of(hwnd);
+    const std::wstring text = get_window_text(hwnd);
     RECT box = rc;
     box.top += static_cast<int>(tm.tmHeight) / 2;
     frame(dc, box, scale_px(theme::kRadiusCard, dpi), theme::kBorder, 1.0f);

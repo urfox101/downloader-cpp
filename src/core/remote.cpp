@@ -23,12 +23,6 @@
 #include <vector>
 
 #ifdef _WIN32
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
@@ -284,7 +278,8 @@ std::variant<NewDownload, RemoteResponse> parse_new_download(std::string_view bo
         } else if (key == "dir") {
             auto s = as_owned_string(value);
             if (!s) return bad();
-            d.dir = std::filesystem::path(*s);
+            if (!is_valid_utf8(*s)) return bad();
+            if (!s->empty()) d.dir = path_from_utf8(*s);
         } else if (key == "name" || key == "file_name") {
             auto s = as_owned_string(value);
             if (!s) return bad();

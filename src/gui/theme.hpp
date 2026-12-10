@@ -2,7 +2,6 @@
 
 #include "dlcore/category.hpp"
 #include "dlcore/task.hpp"
-#include "resource_ids.hpp"
 #include "rounded.hpp"
 #include "win32_raii.hpp"
 
@@ -81,31 +80,6 @@ inline constexpr int kRadiusField = 6;
     return kTextSecondary;
 }
 
-[[nodiscard]] constexpr IconId status_icon(dlcore::Status s) noexcept {
-    switch (s) {
-        case dlcore::Status::Queued: return IconId::StatusQueued;
-        case dlcore::Status::Downloading: return IconId::StatusDownloading;
-        case dlcore::Status::Paused: return IconId::StatusPaused;
-        case dlcore::Status::Verifying: return IconId::StatusVerifying;
-        case dlcore::Status::Completed: return IconId::StatusCompleted;
-        case dlcore::Status::Error: return IconId::StatusError;
-    }
-    return IconId::StatusQueued;
-}
-
-[[nodiscard]] constexpr IconId category_icon(dlcore::Category c) noexcept {
-    switch (c) {
-        case dlcore::Category::Video: return IconId::CatVideo;
-        case dlcore::Category::Audio: return IconId::CatMusic;
-        case dlcore::Category::Archive: return IconId::CatArchives;
-        case dlcore::Category::Document: return IconId::CatDocuments;
-        case dlcore::Category::Program: return IconId::CatPrograms;
-        case dlcore::Category::Image: return IconId::CatImages;
-        case dlcore::Category::Other: return IconId::CatOther;
-    }
-    return IconId::CatOther;
-}
-
 // Category dot / name-bar colours (upstream app.slint), indexed like dlcore::Category.
 [[nodiscard]] constexpr COLORREF category_color(dlcore::Category c) noexcept {
     switch (c) {
@@ -151,10 +125,6 @@ inline void draw_rounded_rect(
     } else {
         rounded::fill(hdc, rc, radius, fill);
     }
-}
-
-inline void fill_rounded_rect(HDC hdc, RECT rc, int radius, COLORREF fill) noexcept {
-    draw_rounded_rect(hdc, rc, radius, fill, fill, 0);
 }
 
 inline void enable_modern_window_chrome(HWND hwnd) noexcept {

@@ -5,9 +5,6 @@
  "extDesc": {
   "message": "Downloads an die Downloader-App übergeben (mehrere Verbindungen, fortsetzbar)."
  },
- "menuDownload": {
-  "message": "Mit Downloader herunterladen"
- },
  "menuLink": {
   "message": "Link mit Downloader herunterladen"
  },
@@ -71,16 +68,5 @@
     "content": "$1"
    }
   }
- },
- "sentLinks": {
-  "message": "$X$ Link(s) an Downloader gesendet",
-  "placeholders": {
-   "x": {
-    "content": "$1"
-   }
-  }
- },
- "noLinks": {
-  "message": "Keine Links auf dieser Seite"
  }
 }

@@ -11,7 +11,6 @@
 
 #include <algorithm>
 #include <array>
-#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <iomanip>
@@ -46,34 +45,11 @@ constexpr int kBtnRestore = 3204;
     return out;
 }
 
-[[nodiscard]] RECT compute_compact_rect(
-    int client_w, int client_h, DWORD style, DWORD ex_style, UINT dpi) noexcept {
-    RECT rc{0, 0, client_w, client_h};
-    if (const HMODULE user32 = GetModuleHandleW(L"user32.dll")) {
-        using AdjustFn = BOOL(WINAPI*)(LPRECT, DWORD, BOOL, DWORD, UINT);
-        if (const FARPROC proc = GetProcAddress(user32, "AdjustWindowRectExForDpi")) {
-            const auto fn = std::bit_cast<AdjustFn>(proc);
-            if (fn(&rc, style, FALSE, ex_style, dpi)) return rc;
-        }
-    }
-    AdjustWindowRectEx(&rc, style, FALSE, ex_style);
-    return rc;
-}
-
 }  // namespace
 
 void CompactWindow::ensure_class(HINSTANCE hinst) noexcept {
-    WNDCLASSEXW existing{};
-    if (GetClassInfoExW(hinst, kCompactWndClass, &existing)) return;
-    WNDCLASSEXW wc{};
-    wc.cbSize = sizeof(wc);
-    wc.style = CS_HREDRAW | CS_VREDRAW;
-    wc.lpfnWndProc = &CompactWindow::wnd_proc;
-    wc.hInstance = hinst;
-    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    wc.hbrBackground = nullptr;
-    wc.lpszClassName = kCompactWndClass;
-    RegisterClassExW(&wc);
+    ensure_window_class(
+        hinst, kCompactWndClass, &CompactWindow::wnd_proc, 0, CS_HREDRAW | CS_VREDRAW);
 }
 
 CompactWindow::CompactWindow(
@@ -92,7 +68,7 @@ bool CompactWindow::create(HWND owner) {
     const UINT init_dpi = query_dpi(owner);
     constexpr DWORD kStyle = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
     constexpr DWORD kExStyle = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_ACCEPTFILES;
-    const RECT wrc = compute_compact_rect(
+    const RECT wrc = window_rect_for_client(
         scale_px(352, init_dpi), scale_px(174, init_dpi), kStyle, kExStyle, init_dpi);
 
     hwnd_ = CreateWindowExW(
@@ -171,8 +147,7 @@ void CompactWindow::update_from_snapshots(const std::vector<dlcore::Snapshot>& s
 
     for (const auto& s : snapshots) {
         next.total_speed_bps += s.speed;
-        if (s.status == dlcore::Status::Queued || s.status == dlcore::Status::Downloading ||
-            s.status == dlcore::Status::Verifying) {
+        if (dlcore::status_is_active(s.status)) {
             ++next.active_count;
         } else if (s.status == dlcore::Status::Completed) {
             ++next.completed_count;

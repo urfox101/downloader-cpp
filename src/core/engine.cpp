@@ -10,13 +10,8 @@
 #include <vector>
 
 #ifdef _WIN32
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
 #include <windows.h>
+#include <winioctl.h>
 #else
 #include <fcntl.h>
 #include <unistd.h>
@@ -33,7 +28,8 @@ public:
     PositionedFile(const PositionedFile&) = delete;
     PositionedFile& operator=(const PositionedFile&) = delete;
 
-    Result<void> open(const std::filesystem::path& path, bool truncate) {
+    // `sparse`: several connections will write at scattered offsets.
+    Result<void> open(const std::filesystem::path& path, bool truncate, bool sparse) {
         close();
 #ifdef _WIN32
         const DWORD disp = truncate ? CREATE_ALWAYS : OPEN_ALWAYS;
@@ -48,7 +44,18 @@ public:
         if (handle_ == INVALID_HANDLE_VALUE) {
             return Result<void>::err("cannot open file for writing: " + path.string());
         }
+        // On a normal NTFS file a write past the valid data length first zero-fills the
+        // gap synchronously, so connections writing at scattered offsets ran 4-40x
+        // slower than in-order writes; in a sparse file the gap stays a hole. The flag
+        // is left on the finished file (it has no holes then): clearing it made NTFS
+        // rewrite the file, about 3 s per GiB. Where unsupported (FAT, exFAT) the
+        // writes just take the slow path, as before.
+        if (sparse) {
+            DWORD returned = 0;
+            DeviceIoControl(handle_, FSCTL_SET_SPARSE, nullptr, 0, nullptr, 0, &returned, nullptr);
+        }
 #else
+        (void)sparse;
         const int flags = O_CREAT | O_RDWR | (truncate ? O_TRUNC : 0);
         fd_ = ::open(path.c_str(), flags, 0644);
         if (fd_ < 0) {
@@ -61,18 +68,19 @@ public:
     Result<void> write_at(std::uint64_t offset, std::span<const std::uint8_t> data) {
         if (data.empty()) return Result<void>::ok();
 #ifdef _WIN32
-        std::lock_guard lock(win_mu_);
-        LARGE_INTEGER li{};
-        li.QuadPart = static_cast<LONGLONG>(offset);
-        if (!SetFilePointerEx(handle_, li, nullptr, FILE_BEGIN)) {
-            return Result<void>::err("disk write error: seek failed");
-        }
+        // Positional write (the pwrite equivalent on a synchronous handle): no shared
+        // file pointer, so the workers no longer serialise on a seek+write mutex.
         std::size_t done = 0;
         while (done < data.size()) {
+            const std::uint64_t at = offset + done;
+            OVERLAPPED ov{};
+            ov.Offset = static_cast<DWORD>(at & 0xFFFFFFFFULL);
+            ov.OffsetHigh = static_cast<DWORD>(at >> 32);
             DWORD written = 0;
             if (!WriteFile(
                     handle_, data.data() + done,
-                    static_cast<DWORD>(data.size() - done), &written, nullptr)) {
+                    static_cast<DWORD>(data.size() - done), &written, &ov) ||
+                written == 0) {
                 return Result<void>::err("disk write error: WriteFile failed");
             }
             done += written;
@@ -125,7 +133,6 @@ public:
 private:
 #ifdef _WIN32
     HANDLE handle_{INVALID_HANDLE_VALUE};
-    std::mutex win_mu_;
 #else
     int fd_{-1};
 #endif
@@ -348,16 +355,25 @@ Outcome download_task(Task& task, std::mutex& task_mu, const EngineCtx& ctx) {
         raw_kind = task.kind;
     }
 
+    // A request cut short by pause() fails with an error, which must not replace the
+    // Paused status that pause() has set.
+    auto fail_or_pause = [&](const std::string& error) {
+        std::lock_guard lock(task_mu);
+        if (ctx.stop.stop_requested()) {
+            task.status = Status::Paused;
+            return Outcome::Paused;
+        }
+        task.status = Status::Error;
+        task.error = error;
+        return Outcome::Failed;
+    };
+
     bool github_archive = false;
     // Built-in site auto-resolution for GUI, Manager, and CLI tasks.
     if (protocols::sites::facebook_reel_id(raw_url)) {
-        auto fb = protocols::sites::resolve_facebook_reel(*ctx.http, raw_url, raw_cookie, {}, ctx.stop);
-        if (!fb) {
-            std::lock_guard lock(task_mu);
-            task.status = Status::Error;
-            task.error = fb.error();
-            return Outcome::Failed;
-        }
+        auto fb = protocols::sites::resolve_facebook_reel(
+            *ctx.http, raw_url, raw_cookie, {}, ctx.stop, ctx.proxy);
+        if (!fb) return fail_or_pause(fb.error());
         std::lock_guard lock(task_mu);
         task.resolved_url = fb.value().url;
         if (fb.value().sd_url) task.module_mirrors.push_back(*fb.value().sd_url);
@@ -368,13 +384,9 @@ Outcome download_task(Task& task, std::mutex& task_mu, const EngineCtx& ctx) {
         if (!task.user_agent) task.user_agent = fb.value().user_agent;
     } else if (protocols::sites::youtube_video_id(raw_url)) {
         auto yt = protocols::sites::resolve_youtube(
-            *ctx.http, raw_url, raw_kind == DownloadKind::Audio, "https://www.youtube.com/", ctx.stop);
-        if (!yt) {
-            std::lock_guard lock(task_mu);
-            task.status = Status::Error;
-            task.error = yt.error();
-            return Outcome::Failed;
-        }
+            *ctx.http, raw_url, raw_kind == DownloadKind::Audio, "https://www.youtube.com/", ctx.stop,
+            ctx.proxy);
+        if (!yt) return fail_or_pause(yt.error());
         std::lock_guard lock(task_mu);
         if (yt.value().progressive) task.resolved_url = yt.value().progressive->url;
         else if (yt.value().audio) task.resolved_url = yt.value().audio->url;
@@ -385,13 +397,9 @@ Outcome download_task(Task& task, std::mutex& task_mu, const EngineCtx& ctx) {
         }
         if (!task.user_agent) task.user_agent = yt.value().user_agent;
     } else if (protocols::sites::x_status_id(raw_url)) {
-        auto xv = protocols::sites::resolve_x(*ctx.http, raw_url, "https://cdn.syndication.twimg.com/", ctx.stop);
-        if (!xv) {
-            std::lock_guard lock(task_mu);
-            task.status = Status::Error;
-            task.error = xv.error();
-            return Outcome::Failed;
-        }
+        auto xv = protocols::sites::resolve_x(
+            *ctx.http, raw_url, "https://cdn.syndication.twimg.com/", ctx.stop, ctx.proxy);
+        if (!xv) return fail_or_pause(xv.error());
         std::lock_guard lock(task_mu);
         task.resolved_url = xv.value().url;
         if (!task.suggested_name && xv.value().title) {
@@ -420,6 +428,7 @@ Outcome download_task(Task& task, std::mutex& task_mu, const EngineCtx& ctx) {
     } else if (ctx.modules) {
         // Built-in site resolvers above take precedence over resolver modules.
         if (auto prepared = ctx.modules->prepare(task, task_mu, ctx.stop); !prepared) {
+            if (ctx.stop.stop_requested()) return fail_or_pause(prepared.error());
             std::lock_guard lock(task_mu);
             task.status = Status::Error;
             task.error = prepared.error();
@@ -472,10 +481,7 @@ Outcome download_task(Task& task, std::mutex& task_mu, const EngineCtx& ctx) {
         if (!probe_res) {
             if (!is_mirror) primary_error = probe_res.error();
             if (!mirror_worthy(probe_res.error())) {
-                std::lock_guard lock(task_mu);
-                task.status = Status::Error;
-                task.error = primary_error.empty() ? probe_res.error() : primary_error;
-                return Outcome::Failed;
+                return fail_or_pause(primary_error.empty() ? probe_res.error() : primary_error);
             }
             continue;
         }
@@ -582,8 +588,9 @@ Outcome download_task(Task& task, std::mutex& task_mu, const EngineCtx& ctx) {
             use_range = task.resumable && total_size.has_value();
         }
 
+        const std::uint32_t worker_count = use_range ? conns : 1U;
         PositionedFile file;
-        if (auto open_res = file.open(part_path, truncate_part); !open_res) {
+        if (auto open_res = file.open(part_path, truncate_part, worker_count > 1); !open_res) {
             std::lock_guard lock(task_mu);
             task.status = Status::Error;
             task.error = open_res.error();
@@ -591,7 +598,6 @@ Outcome download_task(Task& task, std::mutex& task_mu, const EngineCtx& ctx) {
         }
 
         // Launch worker threads
-        const std::uint32_t worker_count = use_range ? conns : 1U;
         std::atomic<bool> failed{false};
         std::mutex err_mu;
         std::string worker_err;
@@ -599,8 +605,23 @@ Outcome download_task(Task& task, std::mutex& task_mu, const EngineCtx& ctx) {
 
         std::stop_callback forward_stop(ctx.stop, [&] { worker_stop.request_stop(); });
 
+        // Read size adapts per connection between 32 and 256 KiB. Each read costs a fixed
+        // ~28 us in WinHTTP, so 32 KiB reads capped one connection near 750 MiB/s and cost
+        // about a quarter of a core per 300 MiB/s. But a synchronous read returns only
+        // once the buffer is full, so on a slow link a large buffer would delay progress
+        // and pause: the size doubles while reads complete within 10 ms and halves when
+        // one takes over 100 ms. Under a speed limit it stays at 32 KiB, as before, so the
+        // limiter keeps pacing in small steps.
+        constexpr std::size_t kReadMin = 32U * 1024U;
+        constexpr std::size_t kReadMax = 256U * 1024U;
+        auto limited = [&]() {
+            return (ctx.task_limiter && ctx.task_limiter->rate() > 0) ||
+                   (ctx.global_limiter && ctx.global_limiter->rate() > 0);
+        };
+
         auto worker_fn = [&]() {
-            std::array<std::uint8_t, 32768> buf{};
+            std::vector<std::uint8_t> buf(kReadMax);
+            std::size_t read_size = kReadMin;
             while (!worker_stop.stop_requested() && !failed.load(std::memory_order_acquire)) {
                 std::optional<std::size_t> seg_idx;
                 std::uint64_t cur_pos = 0;
@@ -674,6 +695,27 @@ Outcome download_task(Task& task, std::mutex& task_mu, const EngineCtx& ctx) {
                         worker_stop.request_stop();
                         break;
                     }
+                    if (use_range) {
+                        // The body is written at cur_pos, so the server must send the range
+                        // that starts there (it may send less than asked; the rest is
+                        // requested again) of a representation of the probed size.
+                        const auto cr_headers = r.all_headers("content-range");
+                        const auto cr = cr_headers.size() == 1 ? parse_content_range(cr_headers[0])
+                                                               : std::optional<ContentRange>{};
+                        std::string bad_range;
+                        if (cr && cr->total && total_size && *cr->total != *total_size) {
+                            bad_range = "the file changed on the server";
+                        } else if (!cr || cr->start != cur_pos || cr->end >= cur_end) {
+                            bad_range = "http error: unexpected Content-Range in a ranged response";
+                        }
+                        if (!bad_range.empty()) {
+                            std::lock_guard el(err_mu);
+                            if (worker_err.empty()) worker_err = bad_range;
+                            failed.store(true, std::memory_order_release);
+                            worker_stop.request_stop();
+                            break;
+                        }
+                    }
 
                     bool progressed = false;
                     bool stream_error = false;
@@ -687,13 +729,22 @@ Outcome download_task(Task& task, std::mutex& task_mu, const EngineCtx& ctx) {
                         }
                         if (cur_pos >= live_end) break;
 
-                        std::size_t to_read = buf.size();
+                        if (limited()) read_size = kReadMin;
+                        std::size_t to_read = read_size;
                         if (live_end != kUnknownEnd) {
                             const std::uint64_t rem = live_end - cur_pos;
                             if (rem < to_read) to_read = static_cast<std::size_t>(rem);
                         }
+                        const auto read_start = std::chrono::steady_clock::now();
                         auto rd = r.body->read(
                             std::span<std::uint8_t>(buf.data(), to_read), worker_stop.get_token());
+                        const auto read_time = std::chrono::steady_clock::now() - read_start;
+                        if (rd && rd.value() == to_read && to_read == read_size &&
+                            read_time < std::chrono::milliseconds(10)) {
+                            read_size = std::min(read_size * 2, kReadMax);
+                        } else if (read_time > std::chrono::milliseconds(100)) {
+                            read_size = std::max(read_size / 2, kReadMin);
+                        }
                         if (!rd) {
                             stream_error = true;
                             stream_err_msg = rd.error();
@@ -705,7 +756,19 @@ Outcome download_task(Task& task, std::mutex& task_mu, const EngineCtx& ctx) {
                                 std::lock_guard lock(task_mu);
                                 task.segments[*seg_idx].end = cur_pos;
                                 task.total = cur_pos;
+                                break;
                             }
+                            // The body ended before the bytes this segment still needs.
+                            // After some bytes of a ranged response that is a shorter range
+                            // than requested (allowed): the rest is requested again at once.
+                            // Otherwise it is a failed read, retried with backoff and counted
+                            // against the retry limit: a server answering with an empty
+                            // body used to be re-requested in a tight loop forever, and
+                            // without Range the next response (which starts at byte 0) was
+                            // written at cur_pos. The retry now restarts at byte 0.
+                            if (use_range && progressed) break;
+                            stream_error = true;
+                            stream_err_msg = "network error: connection closed before the expected end of data";
                             break;
                         }
 
@@ -757,7 +820,7 @@ Outcome download_task(Task& task, std::mutex& task_mu, const EngineCtx& ctx) {
                         // The retry starts at byte zero when Range was ignored.
                         // Drop any bytes beyond the new response's eventual EOF.
                         if (!use_range) {
-                            if (auto reset = file.open(part_path, true); !reset) {
+                            if (auto reset = file.open(part_path, true, false); !reset) {
                                 std::lock_guard el(err_mu);
                                 if (worker_err.empty()) worker_err = reset.error();
                                 failed.store(true, std::memory_order_release);
@@ -858,10 +921,7 @@ Outcome download_task(Task& task, std::mutex& task_mu, const EngineCtx& ctx) {
         return Outcome::Completed;
     }
 
-    std::lock_guard lock(task_mu);
-    task.status = Status::Error;
-    task.error = primary_error.empty() ? "all download sources failed" : primary_error;
-    return Outcome::Failed;
+    return fail_or_pause(primary_error.empty() ? "all download sources failed" : primary_error);
 }
 
 }  // namespace dlcore

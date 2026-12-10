@@ -92,11 +92,6 @@ struct SvgTransform {
     [[nodiscard]] constexpr std::pair<float, float> apply(float x, float y) const noexcept {
         return {m11 * x + m21 * y + dx, m12 * x + m22 * y + dy};
     }
-
-    [[nodiscard]] constexpr bool is_identity() const noexcept {
-        return m11 == 1.0f && m12 == 0.0f && m21 == 0.0f && m22 == 1.0f && dx == 0.0f &&
-               dy == 0.0f;
-    }
 };
 
 struct SvgPathCmd {

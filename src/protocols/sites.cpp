@@ -469,7 +469,8 @@ Result<YouTubeResolved> resolve_youtube(
     std::string_view url,
     bool audio_only,
     std::string_view api_base,
-    std::stop_token stop) {
+    std::stop_token stop,
+    std::string_view proxy) {
     const auto vid = youtube_video_id(url);
     if (!vid) {
         return Result<YouTubeResolved>::err("YouTube: unsupported URL (single video links only)");
@@ -511,6 +512,7 @@ Result<YouTubeResolved> resolve_youtube(
         req.headers.emplace_back("X-YouTube-Client-Name", std::to_string(client.id));
         req.headers.emplace_back("X-YouTube-Client-Version", client.version);
         req.body = json::dump_compact(json::Value(std::move(body)));
+        if (!proxy.empty()) req.proxy = proxy;
 
         auto resp = http.send(req, stop);
         if (!resp) return Result<YouTubeResolved>::err(resp.error());
@@ -623,7 +625,8 @@ Result<XResolved> resolve_x(
     IHttpClient& http,
     std::string_view url,
     std::string_view syndication_base,
-    std::stop_token stop) {
+    std::stop_token stop,
+    std::string_view proxy) {
     const auto sid = x_status_id(url);
     if (!sid) {
         return Result<XResolved>::err("x: unsupported URL (status links only)");
@@ -637,6 +640,7 @@ Result<XResolved> resolve_x(
     req.method = "GET";
     req.url = endpoint;
     req.user_agent = "Mozilla/5.0 (compatible; Downloader-Cpp/0.11.1)";
+    if (!proxy.empty()) req.proxy = proxy;
 
     auto resp = http.send(req, stop);
     if (!resp) return Result<XResolved>::err(resp.error());
@@ -843,7 +847,8 @@ Result<FacebookResolved> resolve_facebook_reel(
     std::string_view url,
     std::optional<std::string> cookie,
     std::string_view fetch_url_override,
-    std::stop_token stop) {
+    std::stop_token stop,
+    std::string_view proxy) {
     const auto rid = facebook_reel_id(url);
     if (!rid) {
         return Result<FacebookResolved>::err("facebook: unsupported URL (Reel or video links only)");
@@ -861,6 +866,7 @@ Result<FacebookResolved> resolve_facebook_reel(
     req.headers.emplace_back("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
     req.headers.emplace_back("Accept-Language", "en-US,en;q=0.9");
     req.headers.emplace_back("Sec-Fetch-Mode", "navigate");
+    if (!proxy.empty()) req.proxy = proxy;
 
     auto resp = http.send(req, stop);
     if (!resp) return Result<FacebookResolved>::err(resp.error());

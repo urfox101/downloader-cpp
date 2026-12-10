@@ -105,27 +105,13 @@ std::string timed_out(std::chrono::milliseconds t) {
 
 #ifdef _WIN32
 
-std::wstring widen(std::string_view s) {
-    if (s.empty()) return {};
-    const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
-    std::wstring out(static_cast<std::size_t>(std::max(n, 0)), L'\0');
-    if (n > 0) {
-        MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), n);
-    }
-    return out;
-}
-
 std::string win_error(DWORD code) {
     wchar_t* buf = nullptr;
     const DWORD n = FormatMessageW(
         FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
         nullptr, code, 0, reinterpret_cast<wchar_t*>(&buf), 0, nullptr);
     std::string msg;
-    if (n > 0 && buf) {
-        const int len = WideCharToMultiByte(CP_UTF8, 0, buf, static_cast<int>(n), nullptr, 0, nullptr, nullptr);
-        msg.resize(static_cast<std::size_t>(std::max(len, 0)));
-        if (len > 0) WideCharToMultiByte(CP_UTF8, 0, buf, static_cast<int>(n), msg.data(), len, nullptr, nullptr);
-    }
+    if (n > 0 && buf) msg = wide_to_utf8(std::wstring_view(buf, n));
     if (buf) LocalFree(buf);
     while (!msg.empty() && (msg.back() == '\n' || msg.back() == '\r' || msg.back() == ' ' || msg.back() == '.')) {
         msg.pop_back();
@@ -208,7 +194,7 @@ bool make_pipe(bool child_writes, Handle& server, Handle& client) {
 std::vector<wchar_t> environment_block() {
     std::vector<wchar_t> block;
     for (const char* key : kEnvKeep) {
-        const std::wstring wkey = widen(key);
+        const std::wstring wkey = utf8_to_wide(key);
         const DWORD n = GetEnvironmentVariableW(wkey.c_str(), nullptr, 0);
         if (n == 0) continue;
         std::wstring value(n, L'\0');
@@ -281,7 +267,7 @@ Result<Exchange> run(const CheckedModule& module, std::string_view request, Mode
     std::wstring cmdline;
     append_quoted(cmdline, program);
     for (std::size_t i = 1; i < module.manifest.command.size(); ++i) {
-        append_quoted(cmdline, widen(module.manifest.command[i]));
+        append_quoted(cmdline, utf8_to_wide(module.manifest.command[i]));
     }
     auto env = environment_block();
     const std::wstring cwd = module.dir.wstring();

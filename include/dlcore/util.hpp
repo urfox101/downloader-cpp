@@ -72,8 +72,27 @@ inline constexpr std::size_t kMaxFileNameBytes = 200;
 [[nodiscard]] std::string human_eta(std::uint64_t secs);
 [[nodiscard]] std::optional<std::uint64_t> parse_size(std::string_view input);
 
+// UTF-8 helpers. "Well-formed" follows the Unicode definition: no overlong forms, no
+// encoded surrogates (U+D800..U+DFFF), nothing above U+10FFFF, no truncated sequences.
+// Length (1-4) of the well-formed sequence that starts at s[i], or 0 if there is none.
+[[nodiscard]] std::size_t utf8_sequence_length(std::string_view s, std::size_t i) noexcept;
+[[nodiscard]] bool is_valid_utf8(std::string_view s) noexcept;
+// Replaces every byte that is not part of a well-formed sequence by U+FFFD.
+[[nodiscard]] std::string to_valid_utf8(std::string_view s);
+// Converts UTF-8 text to a path without throwing. On Windows, where the conversion to
+// UTF-16 throws on invalid UTF-8, ill-formed bytes become U+FFFD first; elsewhere the
+// bytes are used as they are (POSIX paths are byte strings).
+[[nodiscard]] std::filesystem::path path_from_utf8(std::string_view s);
+// The process arguments as UTF-8. On Windows they are read from the wide command line
+// (argv holds them in the ANSI code page); elsewhere argv is returned as it is.
+[[nodiscard]] std::vector<std::string> utf8_args(int argc, char** argv);
+
 [[nodiscard]] std::string percent_decode(std::string_view input);
 [[nodiscard]] std::string percent_encode_filename(std::string_view name);
+// Returns a name that is safe as a single path component on every platform: at most
+// kMaxFileNameBytes bytes, valid UTF-8 (ill-formed bytes become '_'), never empty, no
+// separator, control or Windows-reserved character, no trailing dot or space, no
+// leading space and no device name (CON, NUL.txt, COM1, ...). Idempotent.
 [[nodiscard]] std::string sanitize_filename(std::string_view name);
 [[nodiscard]] std::string name_from_url(std::string_view url);
 [[nodiscard]] std::optional<std::string> name_from_disposition(std::string_view header_value);
@@ -83,6 +102,12 @@ inline constexpr std::size_t kMaxFileNameBytes = 200;
     const std::filesystem::path& dir, std::string_view name, ConflictPolicy policy);
 
 [[nodiscard]] std::optional<std::uint64_t> free_space(const std::filesystem::path& dir);
+
+#ifdef _WIN32
+// UTF-8 <-> UTF-16 for the Win32 API; input that cannot be converted gives an empty string.
+[[nodiscard]] std::wstring utf8_to_wide(std::string_view s);
+[[nodiscard]] std::string wide_to_utf8(std::wstring_view ws);
+#endif
 
 [[nodiscard]] std::string_view error_code(std::string_view msg) noexcept;
 [[nodiscard]] int exit_code_for_error(std::string_view code) noexcept;

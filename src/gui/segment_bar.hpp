@@ -17,6 +17,8 @@ struct SegmentSlice {
     float x{0.0f};
     float w{0.0f};
     float done{0.0f};
+
+    friend bool operator==(const SegmentSlice&, const SegmentSlice&) = default;
 };
 
 class SegmentBarControl final {
@@ -24,20 +26,16 @@ public:
     static inline constexpr const wchar_t* kClassName = L"DL_SegmentBar";
 
     static void register_class(HINSTANCE hinst) noexcept {
-        WNDCLASSEXW wc{};
-        wc.cbSize = sizeof(wc);
-        wc.style = CS_HREDRAW | CS_VREDRAW;
-        wc.lpfnWndProc = &SegmentBarControl::wnd_proc;
-        wc.hInstance = hinst;
-        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-        wc.lpszClassName = kClassName;
-        RegisterClassExW(&wc);
+        ensure_window_class(
+            hinst, kClassName, &SegmentBarControl::wnd_proc, 0, CS_HREDRAW | CS_VREDRAW);
     }
 
     void set_data(
         std::vector<SegmentSlice> slices,
         COLORREF fill_color,
         std::wstring overlay_text = {}) {
+        // Refreshes re-send the same data most of the time; only repaint on a change.
+        if (slices == slices_ && fill_color == fill_color_ && overlay_text == overlay_text_) return;
         slices_ = std::move(slices);
         fill_color_ = fill_color;
         overlay_text_ = std::move(overlay_text);

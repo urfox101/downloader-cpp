@@ -5,9 +5,6 @@
  "extDesc": {
   "message": "Send downloads to the Downloader app (multi-connection, resumable)."
  },
- "menuDownload": {
-  "message": "Download with Downloader"
- },
  "menuLink": {
   "message": "Download link with Downloader"
  },
@@ -71,16 +68,5 @@
     "content": "$1"
    }
   }
- },
- "sentLinks": {
-  "message": "Sent $X$ link(s) to Downloader",
-  "placeholders": {
-   "x": {
-    "content": "$1"
-   }
-  }
- },
- "noLinks": {
-  "message": "No links found on this page"
  }
 }

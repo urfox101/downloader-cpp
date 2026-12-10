@@ -31,6 +31,15 @@ enum class Status : std::int32_t {
     Error = 5,
 };
 
+// Queued, Downloading and Verifying tasks are in flight and can be paused;
+// Paused and Error tasks can be started again.
+[[nodiscard]] constexpr bool status_is_active(Status s) noexcept {
+    return s == Status::Queued || s == Status::Downloading || s == Status::Verifying;
+}
+[[nodiscard]] constexpr bool status_is_startable(Status s) noexcept {
+    return s == Status::Paused || s == Status::Error;
+}
+
 enum class VerifyState : std::uint8_t {
     Verifying = 0,
     Verified = 1,
@@ -93,7 +102,6 @@ struct Task {
     std::vector<std::string> checksum_urls;
     std::vector<Checksum> header_checksums;
     std::optional<Verification> verification;
-    bool verify_retried{false};
     bool had_cookie{false};
     std::vector<std::string> log;
     HeaderList headers;

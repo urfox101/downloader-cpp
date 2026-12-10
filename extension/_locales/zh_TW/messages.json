@@ -5,9 +5,6 @@
  "extDesc": {
   "message": "把下載交給 Downloader（多連線、可續傳）。"
  },
- "menuDownload": {
-  "message": "用 Downloader 下載"
- },
  "menuLink": {
   "message": "用 Downloader 下載連結"
  },
@@ -71,16 +68,5 @@
     "content": "$1"
    }
   }
- },
- "sentLinks": {
-  "message": "已將 $X$ 個連結交給 Downloader",
-  "placeholders": {
-   "x": {
-    "content": "$1"
-   }
-  }
- },
- "noLinks": {
-  "message": "此網頁沒有連結"
  }
 }

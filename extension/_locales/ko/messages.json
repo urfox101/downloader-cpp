@@ -5,9 +5,6 @@
  "extDesc": {
   "message": "다운로드를 Downloader 앱으로 보냅니다(다중 연결, 이어받기)."
  },
- "menuDownload": {
-  "message": "Downloader로 다운로드"
- },
  "menuLink": {
   "message": "링크를 Downloader로 다운로드"
  },
@@ -71,16 +68,5 @@
     "content": "$1"
    }
   }
- },
- "sentLinks": {
-  "message": "링크 $X$개를 Downloader로 보냈습니다",
-  "placeholders": {
-   "x": {
-    "content": "$1"
-   }
-  }
- },
- "noLinks": {
-  "message": "이 페이지에 링크가 없습니다"
  }
 }

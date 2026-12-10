@@ -25,7 +25,6 @@ struct ParsedUrl {
     std::optional<std::string> fragment;
 
     [[nodiscard]] std::optional<std::uint16_t> effective_port() const noexcept;
-    [[nodiscard]] std::optional<std::string> origin_ascii() const;
     [[nodiscard]] std::string to_string() const;
 };
 
@@ -114,16 +113,5 @@ protected:
 [[nodiscard]] std::unique_ptr<IHttpClient> make_native_http_client();
 [[nodiscard]] Result<std::string> read_body_limited(
     IHttpStream& stream, std::size_t max_bytes, std::stop_token stop);
-
-namespace google_drive {
-[[nodiscard]] bool is_drive(const ParsedUrl& url) noexcept;
-[[nodiscard]] bool is_sign_in(const ParsedUrl& url) noexcept;
-[[nodiscard]] Result<ParsedUrl> download_url(std::string_view input);
-[[nodiscard]] bool is_html_page(const HttpResponse& response) noexcept;
-[[nodiscard]] Result<void> validate_file_response(
-    const HttpResponse& response, bool drive_download);
-[[nodiscard]] std::optional<ParsedUrl> parse_confirmation(
-    const ParsedUrl& base, std::string_view html);
-}  // namespace google_drive
 
 }  // namespace dlcore

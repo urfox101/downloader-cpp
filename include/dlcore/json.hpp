@@ -43,8 +43,6 @@ struct Value {
     Value(Object v) : data(std::move(v)) {}
 
     [[nodiscard]] bool is_null() const noexcept { return std::holds_alternative<std::nullptr_t>(data); }
-    [[nodiscard]] bool is_bool() const noexcept { return std::holds_alternative<bool>(data); }
-    [[nodiscard]] bool is_string() const noexcept { return std::holds_alternative<std::string>(data); }
     [[nodiscard]] bool is_array() const noexcept { return std::holds_alternative<Array>(data); }
     [[nodiscard]] bool is_object() const noexcept { return std::holds_alternative<Object>(data); }
 
@@ -67,10 +65,20 @@ struct Value {
         return std::nullopt;
     }
 
+    // The integer accessors return nullopt for a number outside the target type (and for
+    // NaN): a double such as 1e30 cannot be converted (undefined behaviour), and a
+    // uint64 above INT64_MAX must not wrap to a negative int64. A double in range is
+    // truncated toward zero.
     [[nodiscard]] std::optional<std::int64_t> as_i64() const noexcept {
         if (const auto* v = std::get_if<std::int64_t>(&data)) return *v;
-        if (const auto* v = std::get_if<std::uint64_t>(&data)) return static_cast<std::int64_t>(*v);
-        if (const auto* v = std::get_if<double>(&data)) return static_cast<std::int64_t>(*v);
+        if (const auto* v = std::get_if<std::uint64_t>(&data)) {
+            if (*v > static_cast<std::uint64_t>(INT64_MAX)) return std::nullopt;
+            return static_cast<std::int64_t>(*v);
+        }
+        if (const auto* v = std::get_if<double>(&data);
+            v && *v >= -9223372036854775808.0 && *v < 9223372036854775808.0) {
+            return static_cast<std::int64_t>(*v);
+        }
         return std::nullopt;
     }
 
@@ -79,7 +87,7 @@ struct Value {
         if (const auto* v = std::get_if<std::int64_t>(&data); v && *v >= 0) {
             return static_cast<std::uint64_t>(*v);
         }
-        if (const auto* v = std::get_if<double>(&data); v && *v >= 0.0) {
+        if (const auto* v = std::get_if<double>(&data); v && *v >= 0.0 && *v < 18446744073709551616.0) {
             return static_cast<std::uint64_t>(*v);
         }
         return std::nullopt;
@@ -102,8 +110,22 @@ struct ParseResult {
     explicit operator bool() const noexcept { return value.has_value(); }
 };
 
+// UTF-8 policy: ill-formed text becomes U+FFFD, in both directions, and is never rejected.
+// - parse(): a byte inside a string that is not part of a well-formed UTF-8 sequence, and
+//   a lone surrogate escape ("\ud800" not followed by a low surrogate escape, or a lone
+//   "\udc00"), each decode to U+FFFD. Every string in a parsed Value is valid UTF-8.
+//   Raw bytes are repaired rather than rejected because older versions wrote them
+//   unchanged into downloads.json.
+// - dump_*() and append_quoted() always emit valid UTF-8: each byte of a std::string that
+//   is not part of a well-formed UTF-8 sequence is written as U+FFFD. Such strings
+//   therefore do not round-trip; valid UTF-8 strings do, byte for byte.
+// Numbers: parse() accepts exactly the RFC 8259 grammar ("01", "1.", "-.5", "1e" are
+// rejected); integers that do not fit 64 bits and doubles that overflow are rejected.
+// dump_*() writes doubles in the shortest form that reads back as the same double.
 [[nodiscard]] ParseResult parse(std::string_view input, std::size_t max_depth = 64);
 [[nodiscard]] std::string dump_compact(const Value& v);
 [[nodiscard]] std::string dump_pretty(const Value& v, int indent = 2);
+// Appends `s` as a quoted, escaped JSON string: the same bytes dump_compact writes for it.
+void append_quoted(std::string& out, std::string_view s);
 
 }  // namespace dlcore::json

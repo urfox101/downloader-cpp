@@ -1747,7 +1747,9 @@ int main(int argc, char* argv[]) {
 #ifndef _WIN32
     std::signal(SIGPIPE, SIG_IGN);
 #endif
-    const std::vector<std::string> args(argv + 1, argv + argc);
+    // UTF-8 arguments: on Windows argv is in the ANSI code page, and these become paths.
+    std::vector<std::string> args = dlcore::utf8_args(argc, argv);
+    if (!args.empty()) args.erase(args.begin());
     Globals g;
     if (const char* env = std::getenv("DOWNLOADER_REMOTE_TOKEN"); env != nullptr && *env != '\0') {
         g.token = env;

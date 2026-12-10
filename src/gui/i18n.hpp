@@ -1,7 +1,10 @@
 #pragma once
 
-#include <array>
+#include "dlcore/task.hpp"
+
 #include <cstddef>
+#include <iterator>
+#include <optional>
 #include <string_view>
 
 namespace dl::ui {
@@ -32,7 +35,6 @@ enum class StrKey : std::size_t {
     MenuStart,
     MenuPause,
     MenuToggle,
-    MenuRestart,
     MenuTaskProperties,
     MenuOpenFile,
     MenuOpenFolder,
@@ -63,8 +65,6 @@ enum class StrKey : std::size_t {
     TbDelete,
     TbClearCompleted,
     TbSettings,
-    TbCompact,
-    TbLang,
 
     TipAdd,
     TipStart,
@@ -74,8 +74,6 @@ enum class StrKey : std::size_t {
     TipDelete,
     TipClearCompleted,
     TipSettings,
-    TipCompact,
-    TipLang,
 
     SearchPlaceholder,
 
@@ -129,8 +127,6 @@ enum class StrKey : std::size_t {
     ConflictSkip,
 
     // Detail panel & Status bar
-    StatusHint,
-    DetailEmpty,
     DetailPropsBtn,
     DetailFolderBtn,
     DetailCopyUrlBtn,
@@ -138,9 +134,7 @@ enum class StrKey : std::size_t {
     DetailPriorityLabel,
     DetailLimitLabel,
     DetailUnlimited,
-    StatusActiveTotal,
     StatusTrafficMode,
-    StatusTotalSpeed,
 
     // System Tray
     TrayRestore,
@@ -182,7 +176,6 @@ enum class StrKey : std::size_t {
     SettingsSave,
     SettingsCancel,
     SettingsValidationTitle,
-    SettingsSavedMsg,
 
     SettingsLangLabel,
     LangZhTw,
@@ -281,8 +274,6 @@ enum class StrKey : std::size_t {
     CompactTitle,
     CompactSpeedLabel,
     CompactItemsFormat,
-    CompactActiveLabel,
-    CompactCompletedLabel,
     CompactTipAdd,
     CompactTipStartAll,
     CompactTipPauseAll,
@@ -317,9 +308,6 @@ enum class StrKey : std::size_t {
 
     ErrTitle,
     InfoTitle,
-    Ok,
-    Cancel,
-    Close,
     Browse,
 
     // Main window (Rust-style layout)
@@ -380,9 +368,9 @@ public:
 private:
     static inline Lang current_ = Lang::ZhTw;
 
-    static constexpr std::array<std::array<std::wstring_view, 2>,
-                                static_cast<std::size_t>(StrKey::Count)>
-        kTable = {{
+    // One {ZhTw, En} row per StrKey, in enum order; the static_assert below fails the build
+    // if a row is missing or extra.
+    static constexpr std::wstring_view kTable[][2] = {
             // AppTitle
             {L"Downloader", L"Downloader"},
 
@@ -404,7 +392,6 @@ private:
             {L"開始", L"Start"},
             {L"暫停", L"Pause"},
             {L"開始 / 暫停\tSpace", L"Start / Pause\tSpace"},
-            {L"重新下載", L"Restart"},
             {L"內容與紀錄...\tAlt+Enter", L"Properties && Log...\tAlt+Enter"},
             {L"開啟檔案", L"Open File"},
             {L"開啟檔案位置", L"Reveal in Explorer"},
@@ -435,8 +422,6 @@ private:
             {L"刪除", L"Delete"},
             {L"清除已完成", L"Clear completed"},
             {L"設定", L"Settings"},
-            {L"精簡模式", L"Compact"},
-            {L"EN", L"繁中"},
 
             {L"新增下載 (Ctrl+N)", L"Add Download (Ctrl+N)"},
             {L"開始所選任務", L"Start Selected Task"},
@@ -446,8 +431,6 @@ private:
             {L"刪除所選任務 (Del)", L"Delete Selected Task (Del)"},
             {L"清除已完成項目", L"Clear Completed Tasks"},
             {L"開啟設定視窗 (Ctrl+,)", L"Open Settings (Ctrl+,)"},
-            {L"切換精簡浮動視窗", L"Toggle Compact Window"},
-            {L"切換介面語言 (繁體中文 / English)", L"Switch Interface Language"},
 
             {L"搜尋下載（名稱或網址）", L"Search downloads (name or URL)"},
 
@@ -501,9 +484,6 @@ private:
             {L"跳過", L"Skip"},
 
             // Detail panel & Status bar
-            {L"雙擊已完成項目定位檔案 · Ctrl+N 新增 · Alt+Enter 內容 · Space 開始/暫停",
-             L"Double-click completed to reveal · Ctrl+N Add · Alt+Enter Properties · Space Toggle"},
-            {L"請選取任務以檢視分段進度與詳細資訊", L"Select a task to view segments and details"},
             {L"內容 / 紀錄", L"Properties / Log"},
             {L"開啟資料夾", L"Open Folder"},
             {L"複製網址", L"Copy URL"},
@@ -511,9 +491,7 @@ private:
             {L"優先權", L"Priority"},
             {L"限速", L"Limit"},
             {L"不限速", L"Unlimited"},
-            {L"進行中 %zu / 總計 %zu", L"Active %zu / Total %zu"},
             {L"模式: ", L"Mode: "},
-            {L"總速度: ", L"Total: "},
 
             // System Tray
             {L"還原主視窗", L"Restore Main Window"},
@@ -559,7 +537,6 @@ private:
             {L"儲存設定", L"Save"},
             {L"取消", L"Cancel"},
             {L"設定驗證失敗", L"Invalid Settings"},
-            {L"設定已儲存。", L"Settings saved."},
 
             {L"介面語言：", L"Language:"},
             {L"繁體中文 (zh-TW)", L"Traditional Chinese (zh-TW)"},
@@ -670,8 +647,6 @@ private:
             {L"即時總速度", L"Total Speed"},
             {L"%zu 個進行中 · %zu 個已完成 · 共 %zu 項",
              L"%zu active · %zu done · %zu total"},
-            {L"進行中", L"Active"},
-            {L"已完成", L"Completed"},
             {L"新增下載", L"Add Download"},
             {L"全部開始", L"Start All"},
             {L"全部暫停", L"Pause All"},
@@ -716,9 +691,6 @@ private:
             // Common
             {L"錯誤", L"Error"},
             {L"資訊", L"Information"},
-            {L"確定", L"OK"},
-            {L"取消", L"Cancel"},
-            {L"關閉", L"Close"},
             {L"瀏覽...", L"Browse..."},
 
             // Main window (Rust-style layout)
@@ -743,8 +715,40 @@ private:
              L"Add a link, or connect your browser to send downloads here."},
             {L"換個搜尋詞或分類，或回到全部下載。",
              L"Try another search or category, or return to all downloads."},
-        }};
+        };
+    static_assert(std::size(kTable) == static_cast<std::size_t>(StrKey::Count),
+                  "kTable needs exactly one row per StrKey");
 };
+
+// Localised display text for a task status and for a verification state ("—" when there is none).
+[[nodiscard]] inline std::wstring_view status_label(dlcore::Status st) noexcept {
+    switch (st) {
+        case dlcore::Status::Queued: return I18n::tr(StrKey::StatusQueued);
+        case dlcore::Status::Downloading: return I18n::tr(StrKey::StatusDownloading);
+        case dlcore::Status::Paused: return I18n::tr(StrKey::StatusPaused);
+        case dlcore::Status::Verifying: return I18n::tr(StrKey::StatusVerifying);
+        case dlcore::Status::Completed: return I18n::tr(StrKey::StatusCompleted);
+        case dlcore::Status::Error: return I18n::tr(StrKey::StatusError);
+    }
+    return L"—";
+}
+
+[[nodiscard]] inline std::wstring_view verify_state_label(dlcore::VerifyState v) noexcept {
+    switch (v) {
+        case dlcore::VerifyState::Verifying: return I18n::tr(StrKey::VerifyRunning);
+        case dlcore::VerifyState::Verified: return I18n::tr(StrKey::VerifyVerified);
+        case dlcore::VerifyState::Failed: return I18n::tr(StrKey::VerifyFailed);
+        case dlcore::VerifyState::NoChecksum: return I18n::tr(StrKey::VerifyNone);
+        case dlcore::VerifyState::Unverified: return I18n::tr(StrKey::VerifyUnverified);
+    }
+    return L"—";
+}
+
+[[nodiscard]] inline std::wstring_view verify_label(
+    const std::optional<dlcore::Verification>& v) noexcept {
+    if (!v) return L"—";
+    return verify_state_label(v->state);
+}
 
 static_assert(I18n::validate_table(), "All I18n StrKey entries must have non-empty ZhTw and En strings");
 
