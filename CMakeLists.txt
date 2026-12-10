@@ -192,6 +192,10 @@ if(DOWNLOADER_BUILD_TESTS AND NOT CMAKE_CROSSCOMPILING)
         add_test(NAME integration_download_e2e
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/test_download_win.py"
                 $<TARGET_FILE:dlx> $<TARGET_FILE:dlxctl>)
+        add_test(NAME integration_unicode_args
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/test_unicode_args_win.py"
+                $<TARGET_FILE:dlx> $<TARGET_FILE:dlxctl>)
+        set_tests_properties(integration_unicode_args PROPERTIES TIMEOUT 90)
     else()
         add_dlcore_executable(test_download_e2e tests/integration/test_download_e2e.cpp)
         add_test(NAME integration_download_e2e COMMAND test_download_e2e $<TARGET_FILE:dlx> $<TARGET_FILE:dlxctl>)
