@@ -41,6 +41,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <cwchar>
 #include <deque>
 #include <filesystem>
 #include <fstream>
@@ -52,6 +53,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -63,6 +65,12 @@ constexpr wchar_t kMainWndClass[] = L"DownloaderCppMainWnd";
 constexpr UINT_PTR kToolbarBtnSubclassId = 1;
 constexpr UINT_PTR kSidebarSubclassId = 2;
 constexpr UINT_PTR kListViewSubclassId = 3;
+constexpr UINT_PTR kBufferedStaticSubclassId = 4;
+
+// One-shot timer that runs a refresh deferred by the throttle (TIMER_UI_TICK is 1).
+constexpr UINT_PTR kTimerRefreshDefer = 2;
+// Event-driven refreshes run at most this often (10 per second).
+constexpr ULONGLONG kMinRefreshGapMs = 100;
 
 // Controls added by the Rust-style layout (not used by app.rc, so kept local).
 constexpr int kIdcBtnTools = 1111;
@@ -179,26 +187,27 @@ constexpr std::array<TextButtonSpec, 3> kStatusButtonSpecs = {{
     return UniqueFont(CreateFontIndirectW(&lf));
 }
 
-[[nodiscard]] std::wstring status_label(dlcore::Status st) {
+[[nodiscard]] std::wstring_view status_label(dlcore::Status st) noexcept {
     switch (st) {
-        case dlcore::Status::Queued: return std::wstring(I18n::tr(StrKey::StatusQueued));
-        case dlcore::Status::Downloading: return std::wstring(I18n::tr(StrKey::StatusDownloading));
-        case dlcore::Status::Paused: return std::wstring(I18n::tr(StrKey::StatusPaused));
-        case dlcore::Status::Verifying: return std::wstring(I18n::tr(StrKey::StatusVerifying));
-        case dlcore::Status::Completed: return std::wstring(I18n::tr(StrKey::StatusCompleted));
-        case dlcore::Status::Error: return std::wstring(I18n::tr(StrKey::StatusError));
+        case dlcore::Status::Queued: return I18n::tr(StrKey::StatusQueued);
+        case dlcore::Status::Downloading: return I18n::tr(StrKey::StatusDownloading);
+        case dlcore::Status::Paused: return I18n::tr(StrKey::StatusPaused);
+        case dlcore::Status::Verifying: return I18n::tr(StrKey::StatusVerifying);
+        case dlcore::Status::Completed: return I18n::tr(StrKey::StatusCompleted);
+        case dlcore::Status::Error: return I18n::tr(StrKey::StatusError);
     }
     return {};
 }
 
-[[nodiscard]] std::wstring verify_label(const std::optional<dlcore::Verification>& v) {
-    if (!v) return L"—";
-    switch (v->state) {
-        case dlcore::VerifyState::Verifying: return std::wstring(I18n::tr(StrKey::VerifyRunning));
-        case dlcore::VerifyState::Verified: return std::wstring(I18n::tr(StrKey::VerifyVerified));
-        case dlcore::VerifyState::Failed: return std::wstring(I18n::tr(StrKey::VerifyFailed));
-        case dlcore::VerifyState::NoChecksum: return std::wstring(I18n::tr(StrKey::VerifyNone));
-        case dlcore::VerifyState::Unverified: return std::wstring(I18n::tr(StrKey::VerifyUnverified));
+// -1 = no verification, otherwise the VerifyState value.
+[[nodiscard]] std::wstring_view verify_label(int verify_rank) noexcept {
+    if (verify_rank < 0) return L"—";
+    switch (static_cast<dlcore::VerifyState>(verify_rank)) {
+        case dlcore::VerifyState::Verifying: return I18n::tr(StrKey::VerifyRunning);
+        case dlcore::VerifyState::Verified: return I18n::tr(StrKey::VerifyVerified);
+        case dlcore::VerifyState::Failed: return I18n::tr(StrKey::VerifyFailed);
+        case dlcore::VerifyState::NoChecksum: return I18n::tr(StrKey::VerifyNone);
+        case dlcore::VerifyState::Unverified: return I18n::tr(StrKey::VerifyUnverified);
     }
     return L"—";
 }
@@ -206,6 +215,44 @@ constexpr std::array<TextButtonSpec, 3> kStatusButtonSpecs = {{
 [[nodiscard]] int verify_sort_rank(const std::optional<dlcore::Verification>& v) noexcept {
     if (!v) return -1;
     return static_cast<int>(v->state);
+}
+
+[[nodiscard]] std::wstring_view verify_label(const std::optional<dlcore::Verification>& v) noexcept {
+    return verify_label(verify_sort_rank(v));
+}
+
+// human_size() output is plain ASCII, so widening needs no UTF-8 decoding.
+[[nodiscard]] std::wstring widen_ascii(std::string_view s) {
+    return std::wstring(s.begin(), s.end());
+}
+
+[[nodiscard]] std::wstring human_size_w(std::uint64_t bytes) {
+    return widen_ascii(dlcore::human_size(bytes));
+}
+
+// The value human_size() displays for `bytes` (same unit steps and rounding), so that a
+// sort by a live column only reorders rows when the numbers the user sees reorder.
+[[nodiscard]] double displayed_size_value(std::uint64_t bytes) noexcept {
+    double value = static_cast<double>(bytes);
+    double unit = 1.0;
+    int idx = 0;
+    while (value >= 1024.0 && idx < 4) {
+        value /= 1024.0;
+        unit *= 1024.0;
+        ++idx;
+    }
+    if (idx == 0) return value;
+    const double scale = value >= 100.0 ? 1.0 : (value >= 10.0 ? 10.0 : 100.0);
+    return std::round(value * scale) / scale * unit;
+}
+
+// human_eta() shows seconds below one hour and whole minutes above.
+[[nodiscard]] std::uint64_t displayed_eta_value(std::uint64_t secs) noexcept {
+    return secs >= 3600 ? secs / 60 * 60 : secs;
+}
+
+[[nodiscard]] double displayed_speed_value(double speed) noexcept {
+    return speed > 1.0 ? displayed_size_value(static_cast<std::uint64_t>(speed)) : 0.0;
 }
 
 [[nodiscard]] std::wstring_view priority_label(std::int32_t priority) noexcept {
@@ -244,35 +291,53 @@ constexpr std::array<TextButtonSpec, 3> kStatusButtonSpecs = {{
     return out;
 }
 
-[[nodiscard]] float progress_fraction(const dlcore::Snapshot& s) noexcept {
-    if (s.status == dlcore::Status::Completed) return 1.0f;
-    if (s.status == dlcore::Status::Verifying) {
-        return std::clamp(s.verify_progress, 0.0f, 1.0f);
+// The snapshot fields the Progress column is drawn from.
+struct ProgressInputs {
+    dlcore::Status status{dlcore::Status::Queued};
+    std::optional<std::uint64_t> total;
+    std::uint64_t downloaded{0};
+    float verify_progress{0.0f};
+
+    friend bool operator==(const ProgressInputs&, const ProgressInputs&) = default;
+};
+
+[[nodiscard]] ProgressInputs progress_inputs(const dlcore::Snapshot& s) noexcept {
+    return ProgressInputs{s.status, s.total, s.downloaded, s.verify_progress};
+}
+
+[[nodiscard]] float progress_fraction(const ProgressInputs& p) noexcept {
+    if (p.status == dlcore::Status::Completed) return 1.0f;
+    if (p.status == dlcore::Status::Verifying) {
+        return std::clamp(p.verify_progress, 0.0f, 1.0f);
     }
-    if (s.total && *s.total > 0) {
+    if (p.total && *p.total > 0) {
         return std::clamp(
-            static_cast<float>(static_cast<double>(s.downloaded) / static_cast<double>(*s.total)),
+            static_cast<float>(static_cast<double>(p.downloaded) / static_cast<double>(*p.total)),
             0.0f, 1.0f);
     }
     return 0.0f;
 }
 
-[[nodiscard]] std::wstring format_progress_label(const dlcore::Snapshot& s) {
-    if (s.status == dlcore::Status::Completed) return L"100%";
-    if (s.status == dlcore::Status::Verifying) {
-        const double pct = std::clamp(static_cast<double>(s.verify_progress) * 100.0, 0.0, 100.0);
-        std::wostringstream oss;
-        oss << std::fixed << std::setprecision(pct >= 99.95 || pct <= 0.05 ? 0 : 1) << pct << L"%";
-        return oss.str();
+[[nodiscard]] float progress_fraction(const dlcore::Snapshot& s) noexcept {
+    return progress_fraction(progress_inputs(s));
+}
+
+[[nodiscard]] std::wstring format_percent(double pct) {
+    wchar_t buf[16]{};
+    std::swprintf(buf, ARRAYSIZE(buf), L"%.*f%%", (pct >= 99.95 || pct <= 0.05) ? 0 : 1, pct);
+    return buf;
+}
+
+[[nodiscard]] std::wstring format_progress_label(const ProgressInputs& p) {
+    if (p.status == dlcore::Status::Completed) return L"100%";
+    if (p.status == dlcore::Status::Verifying) {
+        return format_percent(std::clamp(static_cast<double>(p.verify_progress) * 100.0, 0.0, 100.0));
     }
-    if (s.total && *s.total > 0) {
-        const double pct = std::clamp(
-            static_cast<double>(s.downloaded) * 100.0 / static_cast<double>(*s.total), 0.0, 100.0);
-        std::wostringstream oss;
-        oss << std::fixed << std::setprecision(pct >= 99.95 || pct <= 0.05 ? 0 : 1) << pct << L"%";
-        return oss.str();
+    if (p.total && *p.total > 0) {
+        return format_percent(std::clamp(
+            static_cast<double>(p.downloaded) * 100.0 / static_cast<double>(*p.total), 0.0, 100.0));
     }
-    return utf8_to_wide(dlcore::human_size(s.downloaded));
+    return human_size_w(p.downloaded);
 }
 
 [[nodiscard]] UniqueIcon load_app_icon_sized(HINSTANCE hinst, int px) noexcept {
@@ -449,6 +514,56 @@ private:
         TextButtonSpec spec{};
     };
 
+    // One bit per list column.
+    enum CellBit : std::uint8_t {
+        kCellName = 1u << COL_NAME,
+        kCellSize = 1u << COL_SIZE,
+        kCellProgress = 1u << COL_PROGRESS,
+        kCellSpeed = 1u << COL_SPEED,
+        kCellEta = 1u << COL_ETA,
+        kCellStatus = 1u << COL_STATUS,
+        kCellIntegrity = 1u << COL_INTEGRITY,
+        kCellAll = (1u << COL_COUNT) - 1,
+    };
+
+    static constexpr std::size_t kNoPos = std::numeric_limits<std::size_t>::max();
+
+    // Per-task display cache, kept across refreshes (see "list model" below).
+    struct RowView {
+        std::uint64_t id{0};
+        std::uint32_t seen_gen{0};  // last refresh the task was present in
+        std::uint32_t pos_gen{0};   // refresh that `pos` belongs to
+        std::size_t pos{kNoPos};    // display position at refresh `pos_gen`
+        std::uint8_t stale{kCellAll};  // cells whose cached text must be rebuilt
+        std::uint8_t visual_dirty{0};  // non-text changes found by the latest refresh
+        bool initialized{false};
+        bool lower_valid{false};
+        // Snapshot fields as last seen.
+        std::string name_src;
+        std::string url_src;
+        ProgressInputs progress_in;
+        double speed{0.0};
+        std::optional<std::uint64_t> eta;
+        dlcore::Category category{dlcore::Category::Other};
+        int verify_rank{-1};
+        // Display values derived from them.
+        float fraction{0.0f};
+        std::wstring name;
+        std::wstring size;
+        std::wstring progress;
+        std::wstring speed_text;
+        std::wstring eta_text;
+        std::string name_lower;  // for search and name sort, built on demand
+        std::string url_lower;
+    };
+
+    struct VisibleRow {
+        std::size_t snap{0};  // index into all_snaps_
+        RowView* view{nullptr};
+        double key{0.0};           // sort key, rounded like the displayed value
+        std::size_t prev{kNoPos};  // display position at the previous refresh
+    };
+
     [[nodiscard]] CompactCallbacks make_compact_callbacks() {
         CompactCallbacks cb;
         cb.on_add = [this]() {
@@ -571,6 +686,7 @@ private:
 
         if (!bg_window_brush_) bg_window_brush_.reset(CreateSolidBrush(theme::kBgWindow));
         if (!bg_surface_brush_) bg_surface_brush_.reset(CreateSolidBrush(theme::kBgSurface));
+        if (!bg_row_alt_brush_) bg_row_alt_brush_.reset(CreateSolidBrush(theme::kBgRowAlt));
         if (!bg_sidebar_brush_) bg_sidebar_brush_.reset(CreateSolidBrush(theme::kBgSidebar));
         if (!bg_details_brush_) bg_details_brush_.reset(CreateSolidBrush(theme::kBgDetails));
         if (!bg_status_brush_) bg_status_brush_.reset(CreateSolidBrush(theme::kBgStatusBar));
@@ -737,9 +853,57 @@ private:
     }
 
     [[nodiscard]] HWND make_static(int id, DWORD extra = 0) const {
-        return CreateWindowExW(
+        HWND w = CreateWindowExW(
             0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_NOPREFIX | extra,
             0, 0, 10, 10, hwnd_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), hinst_, nullptr);
+        if (w) SetWindowSubclass(w, &MainWindow::buffered_static_proc, kBufferedStaticSubclassId, 0);
+        return w;
+    }
+
+    // Statics paint their background and then their text straight onto the screen, so a
+    // value that changes every refresh (speed, sizes) visibly blinks. Render the control
+    // into a memory DC (WM_PRINTCLIENT) and copy it out in one blit instead.
+    static LRESULT CALLBACK buffered_static_proc(
+        HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR uid, DWORD_PTR) {
+        switch (msg) {
+            case WM_NCDESTROY:
+                RemoveWindowSubclass(hwnd, &MainWindow::buffered_static_proc, uid);
+                break;
+            case WM_ERASEBKGND:
+                return 1;  // WM_PAINT covers the whole client area
+            case WM_PAINT: {
+                PAINTSTRUCT ps{};
+                HDC dc = BeginPaint(hwnd, &ps);
+                RECT rc{};
+                GetClientRect(hwnd, &rc);
+                const int w = rc.right - rc.left;
+                const int h = rc.bottom - rc.top;
+                if (w > 0 && h > 0) {
+                    UniqueDc mem(CreateCompatibleDC(dc));
+                    UniqueBitmap bmp(CreateCompatibleBitmap(dc, w, h));
+                    if (mem && bmp) {
+                        HGDIOBJ old = SelectObject(mem.get(), bmp.get());
+                        // Background as the parent colours this static, then the control's
+                        // own rendering on top (it fills with the same brush itself).
+                        HWND parent = GetParent(hwnd);
+                        const auto br = reinterpret_cast<HBRUSH>(SendMessageW(
+                            parent, WM_CTLCOLORSTATIC, reinterpret_cast<WPARAM>(mem.get()),
+                            reinterpret_cast<LPARAM>(hwnd)));
+                        if (br) FillRect(mem.get(), &rc, br);
+                        DefSubclassProc(hwnd, WM_PRINTCLIENT, reinterpret_cast<WPARAM>(mem.get()), PRF_CLIENT);
+                        BitBlt(dc, 0, 0, w, h, mem.get(), 0, 0, SRCCOPY);
+                        SelectObject(mem.get(), old);
+                    } else {
+                        DefSubclassProc(hwnd, WM_PRINTCLIENT, reinterpret_cast<WPARAM>(dc), PRF_CLIENT);
+                    }
+                }
+                EndPaint(hwnd, &ps);
+                return 0;
+            }
+            default:
+                break;
+        }
+        return DefSubclassProc(hwnd, msg, wp, lp);
     }
 
     [[nodiscard]] HWND make_text_button(const TextButtonSpec& spec, COLORREF outer) const {
@@ -839,7 +1003,7 @@ private:
         apply_font(detail_verify_, font_small_.get());
         detail_seg_label_ = make_static(kIdcDetailSegLabel);
         apply_font(detail_seg_label_, font_tiny_.get());
-        SetWindowTextW(detail_seg_label_, I18n::tr(StrKey::DetailSegments).data());
+        set_text_if_changed(detail_seg_label_, I18n::tr(StrKey::DetailSegments));
 
         for (const auto& spec : kDetailButtonSpecs) {
             detail_buttons_.push_back(TextButtonEntry{make_text_button(spec, theme::kBgDetails), spec});
@@ -952,8 +1116,9 @@ private:
             }
         }
         update_tooltips();
-        SetWindowTextW(detail_seg_label_, I18n::tr(StrKey::DetailSegments).data());
-        SetWindowTextW(status_hint_, I18n::tr(StrKey::StatusDblClickHint).data());
+        set_text_if_changed(detail_seg_label_, I18n::tr(StrKey::DetailSegments));
+        set_text_if_changed(status_hint_, I18n::tr(StrKey::StatusDblClickHint));
+        force_list_redraw_ = true;  // status/integrity labels and the empty state are translated
 
         SendMessageW(
             search_edit_, EM_SETCUEBANNER, TRUE,
@@ -1017,6 +1182,7 @@ private:
                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
         layout();
         InvalidateRect(hwnd_, nullptr, TRUE);
+        InvalidateRect(list_view_, nullptr, FALSE);  // new fonts; refreshes only repaint changes
     }
 
     [[nodiscard]] int toolbar_button_width(HDC dc, const ButtonEntry& btn) const noexcept {
@@ -1072,14 +1238,8 @@ private:
             move_hwnd(it->hwnd, bx, status_rc_.top + sp(3), bw, sb_h - sp(6));
             bx -= sp(8);
         }
-        std::wstring status_now(static_cast<std::size_t>(GetWindowTextLengthW(status_text_)) + 1, L'\0');
-        GetWindowTextW(status_text_, status_now.data(), static_cast<int>(status_now.size()));
-        const int status_w = std::min(
-            measure_text_width(dc, font_small_.get(), status_now.c_str()) + sp(4),
-            std::max(0, bx - sp(12) - sp(40)));
-        move_hwnd(status_text_, sp(12), status_rc_.top + sp(1), status_w, sb_h - sp(2));
-        const int hint_x = sp(12) + status_w + sp(8);
-        move_hwnd(status_hint_, hint_x, status_rc_.top + sp(1), bx - hint_x, sb_h - sp(2));
+        status_buttons_left_ = bx;
+        place_status_text(dc);
 
         // ---- body
         const int m = sp(kMargin);
@@ -1140,11 +1300,8 @@ private:
         move_hwnd(detail_path_, cx, y, cw - size_w - sp(18), line_h);
         move_hwnd(detail_size_, cx + cw - size_w, y, size_w, line_h);
         y += line_h + sp(6);
-        std::wstring meta_now(static_cast<std::size_t>(GetWindowTextLengthW(detail_meta_)) + 1, L'\0');
-        GetWindowTextW(detail_meta_, meta_now.data(), static_cast<int>(meta_now.size()));
-        const int meta_w = std::min(cw, measure_text_width(dc, font_small_.get(), meta_now.c_str()) + sp(4));
-        move_hwnd(detail_meta_, cx, y, meta_w, line_h);
-        move_hwnd(detail_error_, cx + meta_w + sp(18), y, cw - meta_w - sp(18), line_h);
+        detail_meta_row_ = RECT{cx, y, cx + cw, y + line_h};
+        place_detail_meta(dc);
         y += line_h + sp(6);
         move_hwnd(detail_verify_, cx, y, cw, line_h);
         if (detail_has_verify_) y += line_h + sp(6);
@@ -1163,90 +1320,228 @@ private:
         InvalidateRect(hwnd_, nullptr, FALSE);
     }
 
+    // Status line: the text static is as wide as its text, the hint takes the rest.
+    // Called by layout() and whenever the status text changes. `dc` may be null.
+    void place_status_text(HDC dc = nullptr) {
+        if (!status_text_ || IsRectEmpty(&status_rc_)) return;
+        const bool own_dc = (dc == nullptr);
+        if (own_dc) dc = GetDC(hwnd_);
+        auto sp = [this](int v) { return scale_px(v, dpi_); };
+        const int sb_h = status_rc_.bottom - status_rc_.top;
+        const int bx = status_buttons_left_;
+        const int status_w = std::min(
+            measure_text_width(dc, font_small_.get(), cached_text(status_text_)) + sp(4),
+            std::max(0, bx - sp(12) - sp(40)));
+        move_hwnd(status_text_, sp(12), status_rc_.top + sp(1), status_w, sb_h - sp(2));
+        const int hint_x = sp(12) + status_w + sp(8);
+        move_hwnd(status_hint_, hint_x, status_rc_.top + sp(1), bx - hint_x, sb_h - sp(2));
+        if (own_dc && dc) ReleaseDC(hwnd_, dc);
+    }
+
+    // Detail meta line: the meta static is as wide as its text, the error text takes the
+    // rest. Called by layout() and whenever the meta text changes. `dc` may be null.
+    void place_detail_meta(HDC dc = nullptr) {
+        if (!detail_meta_ || IsRectEmpty(&detail_meta_row_)) return;
+        const bool own_dc = (dc == nullptr);
+        if (own_dc) dc = GetDC(hwnd_);
+        auto sp = [this](int v) { return scale_px(v, dpi_); };
+        const RECT r = detail_meta_row_;
+        const int cw = r.right - r.left;
+        const int line_h = r.bottom - r.top;
+        const int meta_w = std::min(cw, measure_text_width(dc, font_small_.get(), cached_text(detail_meta_)) + sp(4));
+        move_hwnd(detail_meta_, r.left, r.top, meta_w, line_h);
+        move_hwnd(detail_error_, r.left + meta_w + sp(18), r.top, cw - meta_w - sp(18), line_h);
+        if (own_dc && dc) ReleaseDC(hwnd_, dc);
+    }
+
+    // ---- list model ----------------------------------------------------------------
+    //
+    // all_snaps_ is the manager's latest snapshot list. visible_ lists, in display order,
+    // the snapshots that pass the filter and search, each paired with its task's RowView:
+    // a display cache that lives across refreshes. A cell's text is formatted only when
+    // the snapshot fields it shows change (and only once it is on screen), and a refresh
+    // repaints only the on-screen cells whose displayed value changed. The whole list is
+    // invalidated only when the row set or order changes.
+
+    // Copies the displayed fields of `s` into `v`. Text cells whose inputs changed are
+    // added to v.stale (their new text is compared when formatted); the returned mask
+    // holds the cells whose look changed without depending on cached text (category bar,
+    // progress bar, status/integrity labels and colours).
+    static std::uint8_t sync_row_view(RowView& v, const dlcore::Snapshot& s) {
+        std::uint8_t visual = 0;
+        if (!v.initialized) {
+            v.initialized = true;
+            v.stale = kCellAll;
+            visual = kCellAll;
+        }
+        if (v.name_src != s.name) {
+            v.name_src = s.name;
+            v.stale |= kCellName;
+            v.lower_valid = false;
+        }
+        if (v.url_src != s.url) {
+            v.url_src = s.url;
+            v.lower_valid = false;
+        }
+        if (v.category != s.category) {
+            v.category = s.category;
+            visual |= kCellName;
+        }
+        const ProgressInputs pin = progress_inputs(s);
+        if (!(v.progress_in == pin)) {
+            if (v.progress_in.total != pin.total) v.stale |= kCellSize;
+            if (v.progress_in.status != pin.status) visual |= kCellProgress | kCellStatus;
+            v.progress_in = pin;
+            v.stale |= kCellProgress;
+            const float f = progress_fraction(pin);
+            if (f != v.fraction) {
+                v.fraction = f;
+                visual |= kCellProgress;
+            }
+        }
+        if (v.speed != s.speed) {
+            v.speed = s.speed;
+            v.stale |= kCellSpeed;
+        }
+        if (v.eta != s.eta) {
+            v.eta = s.eta;
+            v.stale |= kCellEta;
+        }
+        const int rank = verify_sort_rank(s.verification);
+        if (v.verify_rank != rank) {
+            v.verify_rank = rank;
+            visual |= kCellIntegrity;
+        }
+        return visual;
+    }
+
+    // Rebuilds the stale cached strings; returns the cells whose text actually changed.
+    static std::uint8_t format_row_view(RowView& v) {
+        if (v.stale == 0) return 0;
+        std::uint8_t changed = 0;
+        auto put = [&changed](std::wstring& dst, std::wstring next, std::uint8_t bit) {
+            if (dst != next) {
+                dst = std::move(next);
+                changed |= bit;
+            }
+        };
+        if (v.stale & kCellName) put(v.name, utf8_to_wide(v.name_src), kCellName);
+        if (v.stale & kCellSize) {
+            put(v.size, v.progress_in.total ? human_size_w(*v.progress_in.total) : std::wstring(L"—"), kCellSize);
+        }
+        if (v.stale & kCellProgress) put(v.progress, format_progress_label(v.progress_in), kCellProgress);
+        if (v.stale & kCellSpeed) {
+            put(v.speed_text,
+                v.speed > 1.0 ? human_size_w(static_cast<std::uint64_t>(v.speed)) + L"/s" : std::wstring(L"—"),
+                kCellSpeed);
+        }
+        if (v.stale & kCellEta) {
+            put(v.eta_text, v.eta ? widen_ascii(dlcore::human_eta(*v.eta)) : std::wstring(L"—"), kCellEta);
+        }
+        v.stale = 0;
+        return changed;
+    }
+
+    static void ensure_lower(RowView& v) {
+        if (v.lower_valid) return;
+        v.name_lower = dlcore::to_lower_ascii(v.name_src);
+        v.url_lower = dlcore::to_lower_ascii(v.url_src);
+        v.lower_valid = true;
+    }
+
+    // The manager keeps its tasks in a stable order, so the view used for position `i`
+    // last time is almost always the right one; fall back to the id map otherwise.
+    RowView& row_view_for(std::size_t i, const dlcore::Snapshot& s) {
+        if (i < snap_views_.size() && snap_views_[i] && snap_views_[i]->id == s.id) {
+            return *snap_views_[i];
+        }
+        auto [it, inserted] = row_views_.try_emplace(s.id);
+        if (inserted) it->second.id = s.id;
+        return it->second;
+    }
+
     void sort_visible() {
         if (sort_col_ < 0 || sort_col_ >= COL_COUNT) return;
-        std::sort(visible_.begin(), visible_.end(), [this](const dlcore::Snapshot& a, const dlcore::Snapshot& b) {
-            int cmp = 0;
+        // Keys are the values the cells display, so a live column (speed, progress, ETA)
+        // only reorders rows when the numbers on screen reorder.
+        for (auto& r : visible_) {
+            const auto& s = all_snaps_[r.snap];
             switch (sort_col_) {
-                case COL_NAME: {
-                    const std::string la = dlcore::to_lower_ascii(a.name);
-                    const std::string lb = dlcore::to_lower_ascii(b.name);
-                    if (la < lb) cmp = -1;
-                    else if (la > lb) cmp = 1;
+                case COL_NAME: ensure_lower(*r.view); break;
+                case COL_SIZE: r.key = static_cast<double>(s.total.value_or(s.downloaded)); break;
+                case COL_PROGRESS: r.key = std::round(static_cast<double>(r.view->fraction) * 1000.0); break;
+                case COL_SPEED: r.key = displayed_speed_value(s.speed); break;
+                case COL_ETA:
+                    r.key = s.eta ? static_cast<double>(displayed_eta_value(*s.eta))
+                                  : std::numeric_limits<double>::infinity();
                     break;
-                }
-                case COL_SIZE: {
-                    const std::uint64_t sa = a.total.value_or(a.downloaded);
-                    const std::uint64_t sb = b.total.value_or(b.downloaded);
-                    if (sa < sb) cmp = -1;
-                    else if (sa > sb) cmp = 1;
-                    break;
-                }
-                case COL_PROGRESS: {
-                    const float pa = progress_fraction(a);
-                    const float pb = progress_fraction(b);
-                    if (pa < pb) cmp = -1;
-                    else if (pa > pb) cmp = 1;
-                    break;
-                }
-                case COL_SPEED: {
-                    if (a.speed < b.speed) cmp = -1;
-                    else if (a.speed > b.speed) cmp = 1;
-                    break;
-                }
-                case COL_ETA: {
-                    const std::uint64_t ea = a.eta.value_or(std::numeric_limits<std::uint64_t>::max());
-                    const std::uint64_t eb = b.eta.value_or(std::numeric_limits<std::uint64_t>::max());
-                    if (ea < eb) cmp = -1;
-                    else if (ea > eb) cmp = 1;
-                    break;
-                }
-                case COL_STATUS: {
-                    const int sa = static_cast<int>(a.status);
-                    const int sb = static_cast<int>(b.status);
-                    if (sa < sb) cmp = -1;
-                    else if (sa > sb) cmp = 1;
-                    break;
-                }
-                case COL_INTEGRITY: {
-                    const int va = verify_sort_rank(a.verification);
-                    const int vb = verify_sort_rank(b.verification);
-                    if (va < vb) cmp = -1;
-                    else if (va > vb) cmp = 1;
-                    break;
-                }
+                case COL_STATUS: r.key = static_cast<double>(static_cast<int>(s.status)); break;
+                case COL_INTEGRITY: r.key = static_cast<double>(r.view->verify_rank); break;
             }
-            if (cmp == 0) {
-                if (a.id < b.id) cmp = -1;
-                else if (a.id > b.id) cmp = 1;
+        }
+        const bool by_name = (sort_col_ == COL_NAME);
+        const bool asc = sort_asc_;
+        std::sort(visible_.begin(), visible_.end(), [by_name, asc](const VisibleRow& a, const VisibleRow& b) {
+            int cmp = 0;
+            if (by_name) {
+                cmp = a.view->name_lower.compare(b.view->name_lower);
+            } else if (a.key < b.key) {
+                cmp = -1;
+            } else if (a.key > b.key) {
+                cmp = 1;
             }
-            return sort_asc_ ? (cmp < 0) : (cmp > 0);
+            if (cmp != 0) return asc ? (cmp < 0) : (cmp > 0);
+            // Ties keep their current on-screen order, so rows whose values are equal or
+            // jitter below the displayed precision never swap places between refreshes.
+            if (a.prev != b.prev) return a.prev < b.prev;
+            return asc ? (a.view->id < b.view->id) : (a.view->id > b.view->id);
         });
+    }
+
+    // Throttled entry point for periodic and event-driven refreshes: at most one refresh
+    // per kMinRefreshGapMs; a request inside the gap is deferred, not dropped.
+    void schedule_refresh() {
+        const ULONGLONG since = GetTickCount64() - last_refresh_ms_;
+        if (since >= kMinRefreshGapMs) {
+            refresh_ui();
+            return;
+        }
+        if (!refresh_deferred_) {
+            refresh_deferred_ = true;
+            SetTimer(hwnd_, kTimerRefreshDefer, static_cast<UINT>(kMinRefreshGapMs - since), nullptr);
+        }
     }
 
     void refresh_ui() {
         refresh_pending_.store(false, std::memory_order_release);
+        last_refresh_ms_ = GetTickCount64();
+        if (refresh_deferred_) {
+            KillTimer(hwnd_, kTimerRefreshDefer);
+            refresh_deferred_ = false;
+        }
 
         std::optional<std::uint64_t> prev_sel_id;
         const int prev_sel_row = ListView_GetNextItem(list_view_, -1, LVNI_SELECTED);
         if (prev_sel_row >= 0 && static_cast<std::size_t>(prev_sel_row) < visible_.size()) {
-            prev_sel_id = visible_[static_cast<std::size_t>(prev_sel_row)].id;
+            prev_sel_id = visible_[static_cast<std::size_t>(prev_sel_row)].view->id;
         }
 
         all_snaps_ = manager_.snapshots();
+        const std::uint32_t gen = ++refresh_gen_;
 
         std::array<std::size_t, FILTER_COUNT> next_counts{};
         next_counts[FILTER_ALL] = all_snaps_.size();
-
-        wchar_t qbuf[256]{};
-        GetWindowTextW(search_edit_, qbuf, ARRAYSIZE(qbuf));
-        const std::string query = dlcore::to_lower_ascii(wide_to_utf8(qbuf));
+        const bool use_query = !query_lower_.empty();
 
         visible_.clear();
+        snap_views_next_.assign(all_snaps_.size(), nullptr);
         double total_speed = 0.0;
         std::size_t active_count = 0;
+        bool any_startable = false;
+        bool any_completed = false;
 
-        for (const auto& s : all_snaps_) {
+        for (std::size_t i = 0; i < all_snaps_.size(); ++i) {
+            const auto& s = all_snaps_[i];
             total_speed += s.speed;
             const bool is_active =
                 (s.status == dlcore::Status::Queued ||
@@ -1257,11 +1552,19 @@ private:
                 ++next_counts[FILTER_ACTIVE];
             } else if (s.status == dlcore::Status::Completed) {
                 ++next_counts[FILTER_COMPLETED];
+                any_completed = true;
+            } else {
+                any_startable = true;  // Paused or Error
             }
             const int cat_idx = dlcore::category_index(s.category);
             if (cat_idx >= 0 && FILTER_VIDEO + cat_idx < FILTER_COUNT) {
                 ++next_counts[static_cast<std::size_t>(FILTER_VIDEO + cat_idx)];
             }
+
+            RowView& v = row_view_for(i, s);
+            v.seen_gen = gen;
+            snap_views_next_[i] = &v;
+            v.visual_dirty = sync_row_view(v, s);
 
             bool match_filter = true;
             if (active_filter_ == FILTER_ACTIVE) {
@@ -1273,17 +1576,31 @@ private:
             }
             if (!match_filter) continue;
 
-            if (!query.empty()) {
-                const std::string nl = dlcore::to_lower_ascii(s.name);
-                const std::string ul = dlcore::to_lower_ascii(s.url);
-                if (nl.find(query) == std::string::npos && ul.find(query) == std::string::npos) {
+            if (use_query) {
+                ensure_lower(v);
+                if (v.name_lower.find(query_lower_) == std::string::npos &&
+                    v.url_lower.find(query_lower_) == std::string::npos) {
                     continue;
                 }
             }
-            visible_.push_back(s);
+            visible_.push_back(VisibleRow{i, &v, 0.0, v.pos_gen + 1 == gen ? v.pos : kNoPos});
         }
+        snap_views_.swap(snap_views_next_);
+        if (row_views_.size() > all_snaps_.size()) {
+            std::erase_if(row_views_, [gen](const auto& kv) { return kv.second.seen_gen != gen; });
+        }
+        any_startable_ = any_startable;
+        any_pausable_ = active_count > 0;
+        any_completed_ = any_completed;
+        last_active_count_ = active_count;
+        last_total_speed_ = total_speed;
 
         sort_visible();
+
+        for (std::size_t i = 0; i < visible_.size(); ++i) {
+            visible_[i].view->pos = i;
+            visible_[i].view->pos_gen = gen;
+        }
 
         if (next_counts != filter_counts_) {
             filter_counts_ = next_counts;
@@ -1291,14 +1608,17 @@ private:
         }
 
         suppress_sel_notify_ = true;
-        ListView_SetItemCountEx(
-            list_view_, static_cast<int>(visible_.size()),
-            LVSICF_NOINVALIDATEALL | LVSICF_NOSCROLL);
+        const int count = static_cast<int>(visible_.size());
+        // Re-sending an unchanged count still invalidates (and erases) the space below the
+        // last row, so only tell the list when the count really changed.
+        if (count != ListView_GetItemCount(list_view_)) {
+            ListView_SetItemCountEx(list_view_, count, LVSICF_NOINVALIDATEALL | LVSICF_NOSCROLL);
+        }
 
         int new_sel_row = -1;
         if (prev_sel_id) {
             for (std::size_t i = 0; i < visible_.size(); ++i) {
-                if (visible_[i].id == *prev_sel_id) {
+                if (visible_[i].view->id == *prev_sel_id) {
                     new_sel_row = static_cast<int>(i);
                     break;
                 }
@@ -1316,7 +1636,18 @@ private:
         }
         suppress_sel_notify_ = false;
 
-        InvalidateRect(list_view_, nullptr, FALSE);
+        const bool empty_first = all_snaps_.empty();
+        if (visible_.size() != shown_ids_.size() || force_list_redraw_ ||
+            (visible_.empty() && empty_first != list_empty_first_)) {
+            InvalidateRect(list_view_, nullptr, FALSE);
+            force_list_redraw_ = false;
+        } else {
+            invalidate_changed_rows();
+        }
+        list_empty_first_ = empty_first;
+        shown_ids_.resize(visible_.size());
+        for (std::size_t i = 0; i < visible_.size(); ++i) shown_ids_[i] = visible_[i].view->id;
+
         update_detail_panel();
         update_button_states();
         update_status_bar(active_count, total_speed);
@@ -1326,11 +1657,54 @@ private:
         }
     }
 
+    // Invalidates (without erase) only what changed on screen, given that the row count did
+    // not change: a whole row where a different task now sits (a live sort reordered it),
+    // otherwise just the cells whose displayed value changed. Off-screen rows keep their
+    // stale text and are formatted when they are painted. shown_ids_ still holds the ids
+    // the list showed before this refresh.
+    void invalidate_changed_rows() {
+        const int count = static_cast<int>(visible_.size());
+        if (count == 0) return;
+        const int top = std::max(0, ListView_GetTopIndex(list_view_));
+        // +1 covers the partly visible row at the bottom.
+        const int last = std::min(count - 1, top + ListView_GetCountPerPage(list_view_));
+        for (int row = top; row <= last; ++row) {
+            RowView& v = *visible_[static_cast<std::size_t>(row)].view;
+            if (shown_ids_[static_cast<std::size_t>(row)] != v.id) {
+                invalidate_list_row(row);
+                continue;
+            }
+            const unsigned dirty = static_cast<unsigned>(v.visual_dirty | format_row_view(v));
+            if (dirty == 0) continue;
+            for (int col = 0; col < COL_COUNT; ++col) {
+                if (dirty & (1u << col)) invalidate_list_cell(row, col);
+            }
+        }
+    }
+
+    void invalidate_list_cell(int row, int col) const {
+        RECT rc{};
+        if (!ListView_GetSubItemRect(list_view_, row, col, LVIR_BOUNDS, &rc)) return;
+        // Sub-item 0's bounds are the whole row; the Name cell is the first column only.
+        if (col == COL_NAME) rc.right = rc.left + ListView_GetColumnWidth(list_view_, COL_NAME);
+        InvalidateRect(list_view_, &rc, FALSE);
+    }
+
+    void invalidate_list_row(int row) const {
+        RECT rc{};
+        if (row < 0 || !ListView_GetItemRect(list_view_, row, &rc, LVIR_BOUNDS)) return;
+        RECT client{};
+        GetClientRect(list_view_, &client);
+        rc.left = client.left;
+        rc.right = std::max(rc.right, client.right);
+        InvalidateRect(list_view_, &rc, FALSE);
+    }
+
     [[nodiscard]] const dlcore::Snapshot* selected_snapshot() const noexcept {
         if (!list_view_) return nullptr;
         const int idx = ListView_GetNextItem(list_view_, -1, LVNI_SELECTED);
         if (idx >= 0 && static_cast<std::size_t>(idx) < visible_.size()) {
-            return &visible_[static_cast<std::size_t>(idx)];
+            return &all_snaps_[visible_[static_cast<std::size_t>(idx)].snap];
         }
         return nullptr;
     }
@@ -1346,25 +1720,22 @@ private:
                                 sel->status == dlcore::Status::Downloading ||
                                 sel->status == dlcore::Status::Verifying);
 
-        bool any_startable = false;
-        bool any_pausable = false;
-        bool any_completed = false;
-        for (const auto& s : all_snaps_) {
-            if (s.status == dlcore::Status::Paused || s.status == dlcore::Status::Error) {
-                any_startable = true;
+        // A disk probe per refresh is wasted work: re-check when the selection changes and
+        // otherwise at most once a second (the file can be moved or deleted outside).
+        bool can_preview = false;
+        if (has_sel && sel->status == dlcore::Status::Completed) {
+            const ULONGLONG now = GetTickCount64();
+            if (!preview_check_valid_ || preview_check_id_ != sel->id || now - preview_check_ms_ >= 1000) {
+                std::error_code ec;
+                preview_exists_ = std::filesystem::exists(sel->path, ec);
+                preview_check_id_ = sel->id;
+                preview_check_ms_ = now;
+                preview_check_valid_ = true;
             }
-            if (s.status == dlcore::Status::Queued || s.status == dlcore::Status::Downloading ||
-                s.status == dlcore::Status::Verifying) {
-                any_pausable = true;
-            }
-            if (s.status == dlcore::Status::Completed) {
-                any_completed = true;
-            }
+            can_preview = preview_exists_;
+        } else {
+            preview_check_valid_ = false;
         }
-
-        std::error_code ec;
-        const bool can_preview = has_sel && sel->status == dlcore::Status::Completed &&
-                                 std::filesystem::exists(sel->path, ec);
 
         auto enable = [](HWND w, bool enabled) {
             if (static_cast<bool>(IsWindowEnabled(w)) != enabled) {
@@ -1377,10 +1748,10 @@ private:
             switch (btn.spec.id) {
                 case IDC_BTN_START: enabled = can_start; break;
                 case IDC_BTN_PAUSE: enabled = can_pause; break;
-                case IDC_BTN_START_ALL: enabled = any_startable; break;
-                case IDC_BTN_PAUSE_ALL: enabled = any_pausable; break;
+                case IDC_BTN_START_ALL: enabled = any_startable_; break;
+                case IDC_BTN_PAUSE_ALL: enabled = any_pausable_; break;
                 case IDC_BTN_DELETE: enabled = has_sel; break;
-                case IDC_BTN_CLEAR: enabled = any_completed; break;
+                case IDC_BTN_CLEAR: enabled = any_completed_; break;
                 default: enabled = true; break;
             }
             enable(btn.hwnd, enabled);
@@ -1390,12 +1761,20 @@ private:
         }
     }
 
-    void set_text_if_changed(HWND w, const std::wstring& text) const {
-        if (!w) return;
-        std::wstring cur(static_cast<std::size_t>(GetWindowTextLengthW(w)) + 1, L'\0');
-        GetWindowTextW(w, cur.data(), static_cast<int>(cur.size()));
-        cur.resize(wcslen(cur.c_str()));
-        if (cur != text) SetWindowTextW(w, text.c_str());
+    // Text of the statics we own, as last set, so a refresh neither round-trips
+    // GetWindowText nor re-sets (and repaints) an unchanged control.
+    [[nodiscard]] std::wstring_view cached_text(HWND w) const {
+        const auto it = text_cache_.find(w);
+        return it == text_cache_.end() ? std::wstring_view{} : std::wstring_view(it->second);
+    }
+
+    bool set_text_if_changed(HWND w, std::wstring_view text) {
+        if (!w) return false;
+        auto [it, inserted] = text_cache_.try_emplace(w);
+        if (!inserted && it->second == text) return false;
+        it->second.assign(text);
+        SetWindowTextW(w, it->second.c_str());
+        return true;
     }
 
     void update_detail_panel() {
@@ -1416,33 +1795,35 @@ private:
         set_text_if_changed(
             detail_path_, std::wstring(I18n::tr(StrKey::DetailSavedTo)) + L": " + s->path.wstring());
 
-        std::wstring size_text = utf8_to_wide(dlcore::human_size(s->downloaded));
-        if (s->total) size_text += L" / " + utf8_to_wide(dlcore::human_size(*s->total));
+        std::wstring size_text = human_size_w(s->downloaded);
+        if (s->total) size_text += L" / " + human_size_w(*s->total);
         if (s->speed > 1.0) {
-            size_text += L"  ↓ " + utf8_to_wide(dlcore::human_size(static_cast<std::uint64_t>(s->speed)) + "/s");
+            size_text += L"  ↓ " + human_size_w(static_cast<std::uint64_t>(s->speed)) + L"/s";
         }
         set_text_if_changed(detail_size_, size_text);
 
-        std::wostringstream meta;
-        meta << I18n::tr(StrKey::DetailConnsLabel) << L": " << s->active_connections << L"/"
-             << s->connections;
-        meta << L"      " << I18n::tr(StrKey::DetailResumeLabel) << L": "
-             << I18n::tr(s->resumable ? StrKey::DetailYes : StrKey::DetailNo);
-        meta << L"      " << I18n::tr(StrKey::DetailPriorityLabel) << L": " << priority_label(s->priority);
-        meta << L"      " << I18n::tr(StrKey::DetailLimitLabel) << L": ";
+        std::wstring meta_text;
+        meta_text.reserve(128);
+        meta_text += I18n::tr(StrKey::DetailConnsLabel);
+        meta_text += L": " + std::to_wstring(s->active_connections) + L"/" + std::to_wstring(s->connections);
+        meta_text += L"      ";
+        meta_text += I18n::tr(StrKey::DetailResumeLabel);
+        meta_text += L": ";
+        meta_text += I18n::tr(s->resumable ? StrKey::DetailYes : StrKey::DetailNo);
+        meta_text += L"      ";
+        meta_text += I18n::tr(StrKey::DetailPriorityLabel);
+        meta_text += L": ";
+        meta_text += priority_label(s->priority);
+        meta_text += L"      ";
+        meta_text += I18n::tr(StrKey::DetailLimitLabel);
+        meta_text += L": ";
         if (s->speed_limit > 0) {
-            meta << utf8_to_wide(dlcore::human_size(s->speed_limit)) << L"/s";
+            meta_text += human_size_w(s->speed_limit) + L"/s";
         } else {
-            meta << I18n::tr(StrKey::DetailUnlimited);
+            meta_text += I18n::tr(StrKey::DetailUnlimited);
         }
-        const std::wstring meta_text = meta.str();
-        std::wstring old_meta(static_cast<std::size_t>(GetWindowTextLengthW(detail_meta_)) + 1, L'\0');
-        GetWindowTextW(detail_meta_, old_meta.data(), static_cast<int>(old_meta.size()));
-        old_meta.resize(wcslen(old_meta.c_str()));
-        if (old_meta != meta_text) {
-            SetWindowTextW(detail_meta_, meta_text.c_str());
-            layout();
-        }
+        // The meta static is as wide as its text; re-place just that line, not the window.
+        if (set_text_if_changed(detail_meta_, meta_text)) place_detail_meta();
         detail_has_error_ = s->error.has_value() && !s->error->empty();
         set_text_if_changed(detail_error_, detail_has_error_ ? utf8_to_wide(*s->error) : std::wstring());
 
@@ -1450,27 +1831,30 @@ private:
             detail_has_verify_ = s->verification.has_value();
             layout();
         }
-        std::wstring verify_text = verify_label(s->verification);
+        std::wstring verify_text(verify_label(s->verification));
         if (s->verification && s->verification->algo) {
             verify_text += L"      " + utf8_to_wide(std::string(dlcore::algo_name(*s->verification->algo)));
         }
         if (s->verification && !s->verification->source.empty()) {
             verify_text += L"      " + utf8_to_wide(s->verification->source);
         }
+        const COLORREF prev_verify_color = detail_verify_color_;
         detail_verify_color_ = s->verification ? theme::verify_color(s->verification->state)
                                                : theme::kTextBody;
         if (s->verification && s->verification->state != dlcore::VerifyState::Verified &&
             s->verification->state != dlcore::VerifyState::Failed) {
             detail_verify_color_ = theme::kTextBody;
         }
-        set_text_if_changed(detail_verify_, verify_text);
-        InvalidateRect(detail_verify_, nullptr, FALSE);
+        if (!set_text_if_changed(detail_verify_, verify_text) && prev_verify_color != detail_verify_color_) {
+            InvalidateRect(detail_verify_, nullptr, FALSE);
+        }
 
         std::vector<SegmentSlice> slices;
         if (s->status == dlcore::Status::Verifying) {
             slices.push_back(SegmentSlice{0.0f, 1.0f, std::clamp(s->verify_progress, 0.0f, 1.0f)});
         } else if (s->total && *s->total > 0) {
             if (!s->segments.empty()) {
+                slices.reserve(s->segments.size());
                 const float tot = static_cast<float>(*s->total);
                 for (const auto& [st, pos, end] : s->segments) {
                     const float x = static_cast<float>(st) / tot;
@@ -1496,20 +1880,13 @@ private:
         line += L"  ·  ";
         line += I18n::tr(StrKey::StatusTrafficMode);
         line += traffic_mode_label(manager_.settings().traffic_mode);
-        std::wstring old(static_cast<std::size_t>(GetWindowTextLengthW(status_text_)) + 1, L'\0');
-        GetWindowTextW(status_text_, old.data(), static_cast<int>(old.size()));
-        old.resize(wcslen(old.c_str()));
-        if (old != line) {
-            SetWindowTextW(status_text_, line.c_str());
-            layout();
-        }
-        set_text_if_changed(status_hint_, std::wstring(I18n::tr(StrKey::StatusDblClickHint)));
+        // The status text is as wide as its text; re-place just the status line.
+        if (set_text_if_changed(status_text_, line)) place_status_text();
+        set_text_if_changed(status_hint_, I18n::tr(StrKey::StatusDblClickHint));
 
-        const std::wstring speed =
-            L"↓ " +
-            utf8_to_wide(dlcore::human_size(static_cast<std::uint64_t>(std::max(0.0, total_speed_bps)))) +
-            L"/s";
-        set_text_if_changed(speed_label_, speed);
+        set_text_if_changed(
+            speed_label_,
+            L"↓ " + human_size_w(static_cast<std::uint64_t>(std::max(0.0, total_speed_bps))) + L"/s");
     }
 
     void open_add_dialog(const std::wstring& prefill = {}, HWND owner_override = nullptr) {
@@ -2108,10 +2485,7 @@ private:
         const bool selected =
             (ListView_GetItemState(list_view_, row, LVIS_SELECTED) & LVIS_SELECTED) != 0;
         const bool hovered = (!selected && row == hovered_list_row_);
-        {
-            UniqueBrush br(CreateSolidBrush((row % 2 == 1) ? theme::kBgRowAlt : theme::kBgSurface));
-            FillRect(hdc, &rc, br.get());
-        }
+        FillRect(hdc, &rc, (row % 2 == 1) ? bg_row_alt_brush_.get() : bg_surface_brush_.get());
         if (selected || hovered) {
             RECT hi = rc;
             InflateRect(&hi, -scale_px(4, dpi_), -scale_px(2, dpi_));
@@ -2151,7 +2525,8 @@ private:
         if (row < 0 || static_cast<std::size_t>(row) >= visible_.size()) {
             return CDRF_DODEFAULT;
         }
-        const auto& s = visible_[static_cast<std::size_t>(row)];
+        RowView& v = *visible_[static_cast<std::size_t>(row)].view;
+        format_row_view(v);  // no-op unless this row changed while it was off screen
 
         RECT rc{};
         ListView_GetSubItemRect(list_view_, row, lvcd->iSubItem, LVIR_BOUNDS, &rc);
@@ -2169,12 +2544,13 @@ private:
         const int row_h = rc.bottom - rc.top;
         const int pad = scale_px(kCellPad, dpi_);
         RECT trc{rc.left + pad, rc.top, rc.right - pad / 2, rc.bottom};
-        auto draw_text = [&](const std::wstring& text, COLORREF color, HFONT font, UINT align) {
+        auto draw_text = [&](std::wstring_view text, COLORREF color, HFONT font, UINT align) {
             SelectObject(hdc, font);
             SetTextColor(hdc, color);
-            DrawTextW(hdc, text.c_str(), static_cast<int>(text.size()), &trc,
+            DrawTextW(hdc, text.data(), static_cast<int>(text.size()), &trc,
                       align | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
         };
+        const dlcore::Status status = v.progress_in.status;
 
         switch (lvcd->iSubItem) {
             case COL_NAME: {
@@ -2182,14 +2558,13 @@ private:
                 const int bar_h = scale_px(22, dpi_);
                 const RECT bar{rc.left + pad, rc.top + (row_h - bar_h) / 2,
                                rc.left + pad + bar_w, rc.top + (row_h - bar_h) / 2 + bar_h};
-                rounded::fill(hdc, bar, scale_px(3, dpi_), theme::category_color(s.category));
+                rounded::fill(hdc, bar, scale_px(3, dpi_), theme::category_color(v.category));
                 trc.left = bar.right + scale_px(8, dpi_);
-                draw_text(utf8_to_wide(s.name), RGB(0x1D, 0x1D, 0x1D), font_.get(), DT_LEFT);
+                draw_text(v.name, RGB(0x1D, 0x1D, 0x1D), font_.get(), DT_LEFT);
                 break;
             }
             case COL_SIZE:
-                draw_text(s.total ? utf8_to_wide(dlcore::human_size(*s.total)) : L"—",
-                          theme::kTextCell, font_.get(), DT_LEFT);
+                draw_text(v.size, theme::kTextCell, font_.get(), DT_LEFT);
                 break;
             case COL_PROGRESS: {
                 const int text_w = scale_px(44, dpi_);
@@ -2197,34 +2572,25 @@ private:
                 const RECT bar{rc.left + pad, rc.top + (row_h - bar_h) / 2,
                                rc.right - pad / 2 - text_w - scale_px(6, dpi_),
                                rc.top + (row_h - bar_h) / 2 + bar_h};
-                rounded::progress(hdc, bar, progress_fraction(s), theme::kBgTrack,
-                                  theme::progress_color(s.status));
+                rounded::progress(hdc, bar, v.fraction, theme::kBgTrack, theme::progress_color(status));
                 trc.left = bar.right;
-                draw_text(format_progress_label(s), theme::kTextCell, font_small_.get(), DT_RIGHT);
+                draw_text(v.progress, theme::kTextCell, font_small_.get(), DT_RIGHT);
                 break;
             }
             case COL_SPEED:
-                if (s.speed > 1.0) {
-                    draw_text(utf8_to_wide(dlcore::human_size(static_cast<std::uint64_t>(s.speed)) + "/s"),
-                              theme::kAccent, font_.get(), DT_LEFT);
-                } else {
-                    draw_text(L"—", theme::kTextFaint, font_.get(), DT_LEFT);
-                }
+                draw_text(v.speed_text, v.speed > 1.0 ? theme::kAccent : theme::kTextFaint, font_.get(), DT_LEFT);
                 break;
             case COL_ETA:
-                draw_text(s.eta ? utf8_to_wide(dlcore::human_eta(*s.eta)) : L"—",
-                          theme::kTextCell, font_.get(), DT_LEFT);
+                draw_text(v.eta_text, theme::kTextCell, font_.get(), DT_LEFT);
                 break;
             case COL_STATUS:
-                draw_text(status_label(s.status), theme::status_text_color(s.status), font_.get(), DT_LEFT);
+                draw_text(status_label(status), theme::status_text_color(status), font_.get(), DT_LEFT);
                 break;
             case COL_INTEGRITY: {
                 COLORREF color = theme::kTextMuted;
-                if (s.verification) {
-                    if (s.verification->state == dlcore::VerifyState::Verified) color = theme::kSuccess;
-                    if (s.verification->state == dlcore::VerifyState::Failed) color = theme::kDanger;
-                }
-                draw_text(verify_label(s.verification), color, font_small_.get(), DT_LEFT);
+                if (v.verify_rank == static_cast<int>(dlcore::VerifyState::Verified)) color = theme::kSuccess;
+                if (v.verify_rank == static_cast<int>(dlcore::VerifyState::Failed)) color = theme::kDanger;
+                draw_text(verify_label(v.verify_rank), color, font_small_.get(), DT_LEFT);
                 break;
             }
         }
@@ -2240,29 +2606,33 @@ private:
             auto* di = reinterpret_cast<NMLVDISPINFOW*>(hdr);
             const auto row = static_cast<std::size_t>(di->item.iItem);
             if (row >= visible_.size()) return 0;
-            const auto& s = visible_[row];
-            std::wstring text;
+            if (!(di->item.mask & LVIF_TEXT) || !di->item.pszText || di->item.cchTextMax <= 0) return 0;
+            RowView& v = *visible_[row].view;
+            format_row_view(v);
+            std::wstring_view text;
             switch (di->item.iSubItem) {
-                case COL_NAME: text = utf8_to_wide(s.name); break;
-                case COL_SIZE: text = s.total ? utf8_to_wide(dlcore::human_size(*s.total)) : L"—"; break;
-                case COL_PROGRESS: text = format_progress_label(s); break;
-                case COL_SPEED:
-                    text = s.speed > 1.0
-                               ? utf8_to_wide(dlcore::human_size(static_cast<std::uint64_t>(s.speed)) + "/s")
-                               : L"—";
-                    break;
-                case COL_ETA: text = s.eta ? utf8_to_wide(dlcore::human_eta(*s.eta)) : L"—"; break;
-                case COL_STATUS: text = status_label(s.status); break;
-                case COL_INTEGRITY: text = verify_label(s.verification); break;
+                case COL_NAME: text = v.name; break;
+                case COL_SIZE: text = v.size; break;
+                case COL_PROGRESS: text = v.progress; break;
+                case COL_SPEED: text = v.speed_text; break;
+                case COL_ETA: text = v.eta_text; break;
+                case COL_STATUS: text = status_label(v.progress_in.status); break;
+                case COL_INTEGRITY: text = verify_label(v.verify_rank); break;
             }
-            if ((di->item.mask & LVIF_TEXT) && di->item.pszText && di->item.cchTextMax > 0) {
-                lstrcpynW(di->item.pszText, text.c_str(), di->item.cchTextMax);
-            }
+            const std::size_t n = std::min(text.size(), static_cast<std::size_t>(di->item.cchTextMax - 1));
+            std::copy_n(text.data(), n, di->item.pszText);
+            di->item.pszText[n] = L'\0';
             return 0;
         }
 
         if (hdr->code == NM_CUSTOMDRAW) {
             auto* lvcd = reinterpret_cast<NMLVCUSTOMDRAW*>(hdr);
+            // After keyboard focus moves to a row with a truncated name, the list's label-tip
+            // timer runs custom draw for that row on a plain window DC, outside WM_PAINT, to
+            // measure the label. Painting the row background there blanked every cell of the
+            // focused row except the name, directly on screen, until the cells were next
+            // repainted. Only paint when the list is actually rendering.
+            if (!list_rendering_) return CDRF_DODEFAULT;
             switch (lvcd->nmcd.dwDrawStage) {
                 case CDDS_PREPAINT:
                     return CDRF_NOTIFYITEMDRAW | CDRF_NOTIFYPOSTPAINT;
@@ -2298,17 +2668,7 @@ private:
             if (!suppress_sel_notify_) {
                 update_detail_panel();
                 update_button_states();
-                std::size_t active_count = 0;
-                double total_speed = 0.0;
-                for (const auto& s : all_snaps_) {
-                    total_speed += s.speed;
-                    if (s.status == dlcore::Status::Queued ||
-                        s.status == dlcore::Status::Downloading ||
-                        s.status == dlcore::Status::Verifying) {
-                        ++active_count;
-                    }
-                }
-                update_status_bar(active_count, total_speed);
+                update_status_bar(last_active_count_, last_total_speed_);
             }
             return 0;
         }
@@ -2491,11 +2851,22 @@ private:
         }
         if (self) {
             if (msg == WM_ERASEBKGND) {
-                // Plain white below the rows (the themed default draws column lines there).
-                RECT rc{};
-                GetClientRect(hwnd, &rc);
-                FillRect(reinterpret_cast<HDC>(wp), &rc, self->bg_surface_brush_.get());
+                // Never erase on screen. With LVS_EX_DOUBLEBUFFER the list's WM_PAINT renders
+                // every pixel of the update region (rows and the empty space below them, in
+                // the list's background colour) off screen and copies it out in one blit.
+                // Filling here drew straight onto the screen first, so every row - text
+                // included - blinked to blank before the buffered paint covered it again.
+                // That happened on each refresh: re-sending the item count invalidates the
+                // space below the last row with erase, and the erase flag is per window, so
+                // the whole pending update region was cleared.
                 return 1;
+            }
+            if (msg == WM_PAINT || msg == WM_PRINTCLIENT || msg == WM_PRINT) {
+                const bool outer = self->list_rendering_;
+                self->list_rendering_ = true;
+                const LRESULT r = DefSubclassProc(hwnd, msg, wp, lp);
+                self->list_rendering_ = outer;
+                return r;
             }
             if (msg == WM_MOUSEMOVE) {
                 LVHITTESTINFO ht{};
@@ -2508,13 +2879,14 @@ private:
                     self->hovered_list_row_ = next_row;
                     TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd, 0};
                     TrackMouseEvent(&tme);
-                    if (old_row >= 0) ListView_RedrawItems(hwnd, old_row, old_row);
-                    if (next_row >= 0) ListView_RedrawItems(hwnd, next_row, next_row);
+                    // Not ListView_RedrawItems: it invalidates with erase.
+                    self->invalidate_list_row(old_row);
+                    self->invalidate_list_row(next_row);
                 }
             } else if (msg == WM_MOUSELEAVE && self->hovered_list_row_ != -1) {
                 const int old_row = self->hovered_list_row_;
                 self->hovered_list_row_ = -1;
-                ListView_RedrawItems(hwnd, old_row, old_row);
+                self->invalidate_list_row(old_row);
             }
         }
         return DefSubclassProc(hwnd, msg, wp, lp);
@@ -2655,11 +3027,15 @@ private:
                 return 0;
 
             case WM_TIMER:
-                if (wp == TIMER_UI_TICK) self->refresh_ui();
+                if (wp == TIMER_UI_TICK) {
+                    self->schedule_refresh();
+                } else if (wp == kTimerRefreshDefer) {
+                    self->refresh_ui();  // kills the one-shot timer
+                }
                 return 0;
 
             case WM_APP_REFRESH:
-                self->refresh_ui();
+                self->schedule_refresh();
                 return 0;
 
             case WM_APP_IPC_COMMAND:
@@ -2716,6 +3092,9 @@ private:
                 }
                 if (LOWORD(wp) == IDC_SEARCH_EDIT) {
                     if (HIWORD(wp) == EN_CHANGE) {
+                        wchar_t qbuf[256]{};
+                        GetWindowTextW(self->search_edit_, qbuf, ARRAYSIZE(qbuf));
+                        self->query_lower_ = dlcore::to_lower_ascii(wide_to_utf8(qbuf));
                         self->refresh_ui();
                         return 0;
                     }
@@ -2752,6 +3131,7 @@ private:
 
             case WM_DESTROY:
                 KillTimer(hwnd, TIMER_UI_TICK);
+                KillTimer(hwnd, kTimerRefreshDefer);
                 if (self->clipboard_listening_) {
                     RemoveClipboardFormatListener(hwnd);
                     self->clipboard_listening_ = false;
@@ -2822,6 +3202,7 @@ private:
     UniqueBrush bg_status_brush_;
     UniqueBrush bg_window_brush_;
     UniqueBrush bg_surface_brush_;
+    UniqueBrush bg_row_alt_brush_;
     UniqueBrush bg_sidebar_brush_;
     UniqueIcon icon_small_;
     UniqueIcon icon_big_;
@@ -2848,13 +3229,40 @@ private:
     int active_filter_{FILTER_ALL};
     int hovered_sidebar_idx_{-1};
     int hovered_list_row_{-1};
+    // True while the list itself renders (WM_PAINT / WM_PRINTCLIENT); custom draw outside
+    // that is comctl32 measuring a label on a screen DC and must not paint.
+    bool list_rendering_{false};
     int sort_col_{-1};
     bool sort_asc_{true};
 
     std::string last_clipboard_url_;
     std::array<std::size_t, FILTER_COUNT> filter_counts_{};
     std::vector<dlcore::Snapshot> all_snaps_;
-    std::vector<dlcore::Snapshot> visible_;
+
+    // List model (see refresh_ui).
+    std::unordered_map<std::uint64_t, RowView> row_views_;
+    std::vector<RowView*> snap_views_;       // row_views_ entry for each all_snaps_ index
+    std::vector<RowView*> snap_views_next_;  // scratch for the next refresh
+    std::vector<VisibleRow> visible_;
+    std::vector<std::uint64_t> shown_ids_;   // ids in the order the list last showed them
+    std::uint32_t refresh_gen_{0};
+    std::string query_lower_;
+    bool force_list_redraw_{false};
+    bool list_empty_first_{true};
+    std::size_t last_active_count_{0};
+    double last_total_speed_{0.0};
+    bool any_startable_{false};
+    bool any_pausable_{false};
+    bool any_completed_{false};
+    ULONGLONG last_refresh_ms_{0};
+    bool refresh_deferred_{false};
+    std::uint64_t preview_check_id_{0};
+    ULONGLONG preview_check_ms_{0};
+    bool preview_check_valid_{false};
+    bool preview_exists_{false};
+    std::unordered_map<HWND, std::wstring> text_cache_;
+    RECT detail_meta_row_{};  // line holding the detail meta and error statics
+    int status_buttons_left_{0};
 };
 
 }  // namespace
