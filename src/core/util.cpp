@@ -400,36 +400,86 @@ std::string name_from_url(std::string_view url) {
     return sanitize_filename(percent_decode(tail));
 }
 
+namespace {
+
+// RFC 5987 / 8187 ext-value: charset "'" [ language ] "'" value-chars. UTF-8 and
+// ISO-8859-1 are decoded (the two charsets the RFC requires); another charset yields
+// nullopt so the caller falls back to the plain filename parameter. A value without the
+// two quotes is taken as percent-encoded UTF-8, as before.
+std::optional<std::string> decode_ext_value(std::string_view v) {
+    const auto q1 = v.find('\'');
+    const auto q2 = q1 == std::string_view::npos ? std::string_view::npos : v.find('\'', q1 + 1);
+    if (q2 == std::string_view::npos) return percent_decode(v);
+    const std::string charset = to_lower_ascii(v.substr(0, q1));
+    const std::string bytes = percent_decode(v.substr(q2 + 1));
+    if (charset.empty() || charset == "utf-8" || charset == "utf8") return bytes;
+    if (charset == "iso-8859-1" || charset == "latin1" || charset == "us-ascii") {
+        std::string out;
+        out.reserve(bytes.size());
+        for (const unsigned char c : bytes) {
+            if (c < 0x80) {
+                out.push_back(static_cast<char>(c));
+            } else {
+                out.push_back(static_cast<char>(0xC0 | (c >> 6)));
+                out.push_back(static_cast<char>(0x80 | (c & 0x3F)));
+            }
+        }
+        return out;
+    }
+    return std::nullopt;
+}
+
+}  // namespace
+
 std::optional<std::string> name_from_disposition(std::string_view header_value) {
-    // Check filename*=UTF-8''... first, then filename="..."
-    const std::string lower = to_lower_ascii(header_value);
-    if (const auto pos = lower.find("filename*="); pos != std::string::npos) {
-        std::string_view rest = header_value.substr(pos + 10);
-        if (const auto semi = rest.find(';'); semi != std::string_view::npos) {
-            rest = rest.substr(0, semi);
+    // RFC 6266: disposition-type *( ";" param ), param = token "=" ( token / quoted-string ),
+    // filename* (RFC 8187 ext-value) preferred over filename. Parameters are split at ';'
+    // outside quoted strings only. Lenient where servers commonly deviate: a missing
+    // disposition type, unquoted values with spaces, an unterminated quoted string.
+    std::optional<std::string> plain;
+    std::optional<std::string> extended;
+    std::size_t i = 0;
+    const std::size_t n = header_value.size();
+    auto skip_ws = [&] {
+        while (i < n && (header_value[i] == ' ' || header_value[i] == '\t')) ++i;
+    };
+    while (i < n) {
+        skip_ws();
+        const std::size_t name_start = i;
+        while (i < n && header_value[i] != '=' && header_value[i] != ';') ++i;
+        const std::string name = to_lower_ascii(trim_ascii(header_value.substr(name_start, i - name_start)));
+        if (i >= n || header_value[i] == ';') {  // the disposition type, or a bare token
+            ++i;
+            continue;
         }
-        std::string val = trim_ascii(rest);
-        if (const auto q2 = val.find("''"); q2 != std::string::npos) {
-            val = val.substr(q2 + 2);
+        ++i;  // '='
+        skip_ws();
+        std::string value;
+        if (i < n && header_value[i] == '"') {
+            ++i;
+            while (i < n && header_value[i] != '"') {
+                if (header_value[i] == '\\' && i + 1 < n) ++i;  // quoted-pair
+                value.push_back(header_value[i]);
+                ++i;
+            }
+            if (i < n) ++i;  // closing quote
+            while (i < n && header_value[i] != ';') ++i;
+        } else {
+            const std::size_t value_start = i;
+            while (i < n && header_value[i] != ';') ++i;
+            value = trim_ascii(header_value.substr(value_start, i - value_start));
         }
-        if (!val.empty() && val.front() == '"' && val.back() == '"' && val.size() >= 2) {
-            val = val.substr(1, val.size() - 2);
+        if (i < n) ++i;  // ';'
+        if (name == "filename*" && !extended) {
+            if (auto decoded = decode_ext_value(value); decoded && !decoded->empty()) {
+                extended = std::move(decoded);
+            }
+        } else if (name == "filename" && !plain && !value.empty()) {
+            plain = std::move(value);
         }
-        val = sanitize_filename(percent_decode(val));
-        if (!val.empty()) return val;
     }
-    if (const auto pos = lower.find("filename="); pos != std::string::npos) {
-        std::string_view rest = header_value.substr(pos + 9);
-        if (const auto semi = rest.find(';'); semi != std::string_view::npos) {
-            rest = rest.substr(0, semi);
-        }
-        std::string val = trim_ascii(rest);
-        if (!val.empty() && val.front() == '"' && val.back() == '"' && val.size() >= 2) {
-            val = val.substr(1, val.size() - 2);
-        }
-        val = sanitize_filename(val);
-        if (!val.empty()) return val;
-    }
+    if (extended) return sanitize_filename(*extended);
+    if (plain) return sanitize_filename(*plain);
     return std::nullopt;
 }
 

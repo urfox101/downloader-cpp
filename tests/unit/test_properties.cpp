@@ -465,26 +465,65 @@ void test_disposition_safety() {
     });
 }
 
-// COUNTEREXAMPLE (src/core/util.cpp:278-281): the value is cut at the first ';' even inside a
-// quoted-string (RFC 6266 allows ';' there), so filename="a;b.txt" is read as `"a`.
-void known_disposition_semicolon_in_quotes() {
+// REGRESSION (was a COUNTEREXAMPLE): the value was cut at the first ';' even inside a
+// quoted-string (RFC 6266 allows ';' there), so filename="a;b.txt" was read as `"a`.
+void test_disposition_semicolon_in_quotes() {
     const auto got = name_from_disposition("attachment; filename=\"a;b.txt\"");
     PT_CHECK_MSG(got && *got == "a;b.txt", "got " << (got ? *got : "<none>") << " expected a;b.txt");
     pt::for_all("quoted semicolon", [](Rng& r) { return pt::gen_alnum(r, 6) + ";" + pt::gen_alnum(r, 6) + "x"; },
                 [](const std::string& name) -> std::string {
                     const auto n = name_from_disposition("attachment; filename=\"" + name + "\"");
-                    return (n && *n == name) ? std::string() : "got " + (n ? pt::escape(*n) : std::string("none"));
+                    return (n && *n == sanitize_filename(name)) ? std::string() : "got " + (n ? pt::escape(*n) : std::string("none"));
                 });
 }
 
-// COUNTEREXAMPLE (src/core/util.cpp:268): RFC 5987 ext-value is charset'[language]'value; only
-// the empty-language form `''` is recognised, so UTF-8'en'name.txt keeps its prefix.
-void known_disposition_language_tag() {
+// REGRESSION (was a COUNTEREXAMPLE): RFC 5987 ext-value is charset'[language]'value; only the
+// empty-language form `''` was recognised, so UTF-8'en'name.txt kept its prefix.
+void test_disposition_language_tag() {
     const auto got = name_from_disposition("attachment; filename*=UTF-8'en'report.pdf");
     PT_CHECK_MSG(got && *got == "report.pdf", "got " << (got ? *got : "<none>"));
+    // Compared with sanitize_filename(name), not name: a generated "aux" comes back as "_aux".
     pt::for_all("lang tag", [](Rng& r) { return pt::gen_alnum(r, 8) + "x"; }, [](const std::string& name) -> std::string {
         const auto n = name_from_disposition("attachment; filename*=UTF-8'" + std::string("en") + "'" + percent_encode_filename(name));
-        return (n && *n == name) ? std::string() : "got " + (n ? pt::escape(*n) : std::string("none"));
+        return (n && *n == sanitize_filename(name)) ? std::string() : "got " + (n ? pt::escape(*n) : std::string("none"));
+    });
+}
+
+// RFC 6266 / 5987 details: quoted-pair escapes, filename* preferred in either order, the
+// ISO-8859-1 charset, an unknown charset falling back to filename, case-insensitive names, and
+// every result passing through sanitize_filename.
+void test_disposition_rfc6266() {
+    auto is = [](std::string_view hdr, std::string_view want) {
+        const auto got = name_from_disposition(hdr);
+        PT_CHECK_MSG(got && *got == want, pt::escape(std::string(hdr)) << " -> " << (got ? pt::escape(*got) : std::string("<none>")));
+    };
+    is(R"(attachment; filename="a\"b.txt")", "a_b.txt");          // '"' is not allowed in a Windows name
+    is(R"(attachment; filename="a\\b.txt")", "b.txt");            // '\' is a separator
+    is(R"(attachment; filename="x\yz.txt")", "xyz.txt");          // quoted-pair of an ordinary char
+    is("attachment; filename*=UTF-8''%E2%82%AC.txt; filename=\"e.txt\"", "\xE2\x82\xAC.txt");
+    is("attachment; filename=\"e.txt\"; filename*=UTF-8''%E2%82%AC.txt", "\xE2\x82\xAC.txt");
+    is("attachment; FILENAME*=utf-8''r%C3%A9sum%C3%A9.pdf", "r\xC3\xA9sum\xC3\xA9.pdf");
+    is("attachment; filename*=iso-8859-1'de'%E4rger.txt", "\xC3\xA4rger.txt");
+    is("attachment; filename*=x-unknown''abc.txt; filename=\"fallback.txt\"", "fallback.txt");
+    is("attachment; filename = \"spaced.txt\" ", "spaced.txt");
+    is("attachment; filename*=UTF-8''..%2F..%2Fevil.txt", "evil.txt");
+    is("attachment; filename=\"C:\\\\Windows\\\\x.dll\"", "x.dll");
+    is("attachment; filename=\"file.txt:ads\"", "file.txt_ads");
+    PT_CHECK(!name_from_disposition("attachment"));
+    PT_CHECK(!name_from_disposition("attachment; filename=\"\""));
+    PT_CHECK(!name_from_disposition("attachment; xfilename=\"a.txt\""));
+    // Quoted round trip for any name: escape '"' and '\' as quoted-pairs.
+    pt::for_all("quoted-string round trip", [](Rng& r) { return pt::gen_utf8(r, 20, true); }, [](const std::string& name) -> std::string {
+        std::string q;
+        for (char c : name) {
+            if (c == '"' || c == '\\') q += '\\';
+            q += c;
+        }
+        const auto n = name_from_disposition("attachment; filename=\"" + q + "\"; size=3");
+        bool printable = !name.empty();
+        for (unsigned char c : name) if (c < 0x20 || c == 0x7F) printable = false;
+        if (!printable) return {};
+        return (n && *n == sanitize_filename(name)) ? std::string() : "got " + (n ? pt::escape(*n) : std::string("none"));
     });
 }
 
@@ -1641,8 +1680,9 @@ int main(int argc, char** argv) {
     s.test("util.percent.round_trip", test_percent_roundtrip);
     s.test("util.name_from_url", test_name_from_url);
     s.test("util.name_from_disposition.safety_and_round_trip", test_disposition_safety);
-    s.known_bug("util.name_from_disposition.semicolon_in_quoted_string", "util.cpp:278-281 splits at ';' inside quotes", known_disposition_semicolon_in_quotes);
-    s.known_bug("util.name_from_disposition.rfc5987_language_tag", "util.cpp:268 only handles the empty-language form", known_disposition_language_tag);
+    s.test("util.name_from_disposition.semicolon_in_quoted_string", test_disposition_semicolon_in_quotes);
+    s.test("util.name_from_disposition.rfc5987_language_tag", test_disposition_language_tag);
+    s.test("util.name_from_disposition.rfc6266", test_disposition_rfc6266);
     s.test("util.human_size", test_human_size);
     s.known_bug("util.parse_size.accepts_human_size_output", "util.cpp:121-126 no TiB unit", known_parse_size_rejects_human_tib);
     s.test("util.human_eta", test_human_eta);
