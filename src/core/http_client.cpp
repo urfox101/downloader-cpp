@@ -213,28 +213,6 @@ namespace {
 
 #ifdef _WIN32
 
-std::wstring utf8_to_wide(std::string_view s) {
-    if (s.empty()) return {};
-    const int needed = MultiByteToWideChar(
-        CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
-    if (needed <= 0) return {};
-    std::wstring out(static_cast<std::size_t>(needed), L'\0');
-    MultiByteToWideChar(
-        CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), needed);
-    return out;
-}
-
-std::string wide_to_utf8(std::wstring_view ws) {
-    if (ws.empty()) return {};
-    const int needed = WideCharToMultiByte(
-        CP_UTF8, 0, ws.data(), static_cast<int>(ws.size()), nullptr, 0, nullptr, nullptr);
-    if (needed <= 0) return {};
-    std::string out(static_cast<std::size_t>(needed), '\0');
-    WideCharToMultiByte(
-        CP_UTF8, 0, ws.data(), static_cast<int>(ws.size()), out.data(), needed, nullptr, nullptr);
-    return out;
-}
-
 struct WinHttpDeleter {
     void operator()(HINTERNET h) const noexcept {
         if (h) WinHttpCloseHandle(h);

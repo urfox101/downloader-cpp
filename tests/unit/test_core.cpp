@@ -21,6 +21,7 @@
 #include "dlcore/settings.hpp"
 #include "dlcore/task.hpp"
 #include "dlcore/util.hpp"
+#include "expect.hpp"
 
 #include <algorithm>
 #include <array>
@@ -38,17 +39,6 @@
 #include <vector>
 
 namespace {
-
-int g_failures = 0;
-
-void expect(bool cond, const char* expr, int line) {
-    if (!cond) {
-        std::cerr << "FAIL at line " << line << ": " << expr << '\n';
-        ++g_failures;
-    }
-}
-
-#define EXPECT(x) expect((x), #x, __LINE__)
 
 std::span<const std::uint8_t> as_bytes(std::string_view s) {
     return {reinterpret_cast<const std::uint8_t*>(s.data()), s.size()};

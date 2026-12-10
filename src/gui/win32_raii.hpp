@@ -44,6 +44,7 @@ public:
     }
 
     [[nodiscard]] HandleT get() const noexcept { return handle_; }
+    [[nodiscard]] HandleT operator->() const noexcept { return handle_; }
     [[nodiscard]] explicit operator bool() const noexcept { return handle_ != Traits::invalid(); }
 
     [[nodiscard]] HandleT release() noexcept {
@@ -59,44 +60,37 @@ public:
         handle_ = next;
     }
 
+    // For out-parameters (COM factories, CoTaskMem strings): releases the current handle first.
+    [[nodiscard]] HandleT* put() noexcept {
+        reset();
+        return &handle_;
+    }
+
 private:
     HandleT handle_{Traits::invalid()};
 };
 
-struct IconTraits {
-    static constexpr HICON invalid() noexcept { return nullptr; }
-    static void close(HICON h) noexcept { DestroyIcon(h); }
+// Handles whose "none" value is nullptr and that are released by calling `Close`.
+template <typename HandleT, auto Close>
+struct NullHandleTraits {
+    static constexpr HandleT invalid() noexcept { return nullptr; }
+    static void close(HandleT h) noexcept { Close(h); }
 };
 
-template <typename GdiT>
-struct GdiObjTraits {
-    static constexpr GdiT invalid() noexcept { return nullptr; }
-    static void close(GdiT h) noexcept { DeleteObject(h); }
+template <typename T>
+struct ComTraits {
+    static constexpr T* invalid() noexcept { return nullptr; }
+    static void close(T* p) noexcept { p->Release(); }
 };
 
-struct DcTraits {
-    static constexpr HDC invalid() noexcept { return nullptr; }
-    static void close(HDC h) noexcept { DeleteDC(h); }
-};
-
-struct MenuTraits {
-    static constexpr HMENU invalid() noexcept { return nullptr; }
-    static void close(HMENU h) noexcept { DestroyMenu(h); }
-};
-
-struct ImageListTraits {
-    static constexpr HIMAGELIST invalid() noexcept { return nullptr; }
-    static void close(HIMAGELIST h) noexcept { ImageList_Destroy(h); }
-};
-
-using UniqueIcon = UniqueHandle<HICON, IconTraits>;
-using UniqueBitmap = UniqueHandle<HBITMAP, GdiObjTraits<HBITMAP>>;
-using UniqueFont = UniqueHandle<HFONT, GdiObjTraits<HFONT>>;
-using UniqueBrush = UniqueHandle<HBRUSH, GdiObjTraits<HBRUSH>>;
-using UniqueRegion = UniqueHandle<HRGN, GdiObjTraits<HRGN>>;
-using UniqueDc = UniqueHandle<HDC, DcTraits>;
-using UniqueMenu = UniqueHandle<HMENU, MenuTraits>;
-using UniqueImageList = UniqueHandle<HIMAGELIST, ImageListTraits>;
+using UniqueIcon = UniqueHandle<HICON, NullHandleTraits<HICON, DestroyIcon>>;
+using UniqueBitmap = UniqueHandle<HBITMAP, NullHandleTraits<HBITMAP, DeleteObject>>;
+using UniqueFont = UniqueHandle<HFONT, NullHandleTraits<HFONT, DeleteObject>>;
+using UniqueBrush = UniqueHandle<HBRUSH, NullHandleTraits<HBRUSH, DeleteObject>>;
+using UniqueRegion = UniqueHandle<HRGN, NullHandleTraits<HRGN, DeleteObject>>;
+using UniqueDc = UniqueHandle<HDC, NullHandleTraits<HDC, DeleteDC>>;
+using UniqueMenu = UniqueHandle<HMENU, NullHandleTraits<HMENU, DestroyMenu>>;
+using UniqueImageList = UniqueHandle<HIMAGELIST, NullHandleTraits<HIMAGELIST, ImageList_Destroy>>;
 
 // RAII GDI+ startup/shutdown scope; implemented in svg_icons.cpp to keep <gdiplus.h> out of headers.
 class GdiplusScope final {
@@ -120,41 +114,7 @@ private:
 namespace detail {
 
 template <typename T>
-class ComPtr final {
-public:
-    ComPtr() noexcept = default;
-    ~ComPtr() noexcept { reset(); }
-
-    ComPtr(const ComPtr&) = delete;
-    ComPtr& operator=(const ComPtr&) = delete;
-
-    ComPtr(ComPtr&& other) noexcept : ptr_(std::exchange(other.ptr_, nullptr)) {}
-    ComPtr& operator=(ComPtr&& other) noexcept {
-        if (this != &other) {
-            reset();
-            ptr_ = std::exchange(other.ptr_, nullptr);
-        }
-        return *this;
-    }
-
-    [[nodiscard]] T* get() const noexcept { return ptr_; }
-    [[nodiscard]] T* operator->() const noexcept { return ptr_; }
-    [[nodiscard]] T** put() noexcept {
-        reset();
-        return &ptr_;
-    }
-    [[nodiscard]] explicit operator bool() const noexcept { return ptr_ != nullptr; }
-
-    void reset() noexcept {
-        if (ptr_) {
-            ptr_->Release();
-            ptr_ = nullptr;
-        }
-    }
-
-private:
-    T* ptr_{nullptr};
-};
+using ComPtr = UniqueHandle<T*, ComTraits<T>>;
 
 class ComScope final {
 public:
@@ -176,30 +136,7 @@ private:
 };
 
 template <typename T>
-class CoTaskMemPtr final {
-public:
-    CoTaskMemPtr() noexcept = default;
-    ~CoTaskMemPtr() noexcept { reset(); }
-    CoTaskMemPtr(const CoTaskMemPtr&) = delete;
-    CoTaskMemPtr& operator=(const CoTaskMemPtr&) = delete;
-
-    [[nodiscard]] T* get() const noexcept { return ptr_; }
-    [[nodiscard]] T** put() noexcept {
-        reset();
-        return &ptr_;
-    }
-    [[nodiscard]] explicit operator bool() const noexcept { return ptr_ != nullptr; }
-
-    void reset() noexcept {
-        if (ptr_) {
-            CoTaskMemFree(ptr_);
-            ptr_ = nullptr;
-        }
-    }
-
-private:
-    T* ptr_{nullptr};
-};
+using CoTaskMemPtr = UniqueHandle<T*, NullHandleTraits<T*, CoTaskMemFree>>;
 
 inline void parse_pipe_filters(
     std::wstring_view pipe_filter,
@@ -262,25 +199,8 @@ inline void configure_file_dialog(
 
 }  // namespace detail
 
-[[nodiscard]] inline std::wstring utf8_to_wide(std::string_view s) {
-    if (s.empty()) return {};
-    const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
-    if (n <= 0) return {};
-    std::wstring out(static_cast<std::size_t>(n), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), n);
-    return out;
-}
-
-[[nodiscard]] inline std::string wide_to_utf8(std::wstring_view ws) {
-    if (ws.empty()) return {};
-    const int n = WideCharToMultiByte(
-        CP_UTF8, 0, ws.data(), static_cast<int>(ws.size()), nullptr, 0, nullptr, nullptr);
-    if (n <= 0) return {};
-    std::string out(static_cast<std::size_t>(n), '\0');
-    WideCharToMultiByte(
-        CP_UTF8, 0, ws.data(), static_cast<int>(ws.size()), out.data(), n, nullptr, nullptr);
-    return out;
-}
+using dlcore::utf8_to_wide;
+using dlcore::wide_to_utf8;
 
 inline void enable_per_monitor_dpi() noexcept {
     if (const HMODULE user32 = GetModuleHandleW(L"user32.dll")) {
