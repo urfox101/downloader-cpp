@@ -1918,20 +1918,19 @@ void test_verify_segment_coverage_exhaustive() {
                     for (std::uint64_t b = sh.s; b < sh.e; ++b) covered[static_cast<std::size_t>(b)] = true;
                     segs.push_back(g);
                 }
-                // Spec: with a known total every segment must be finished and the sorted ranges
-                // must chain from 0 without a gap (a hole is an error even past `total`).
-                bool want = true;
-                if (total != 0) {
-                    if (!all_done) want = false;
-                    std::vector<std::pair<std::uint64_t, std::uint64_t>> rs;
-                    for (const auto& g : segs) rs.emplace_back(g.start, g.end);
-                    std::sort(rs.begin(), rs.end());
-                    std::uint64_t cov = 0;
-                    for (const auto& [a, b] : rs) {
-                        if (a > cov) want = false;
-                        cov = std::max(cov, b);
+                // Spec: every segment is finished and the ranges tile [0, total) exactly:
+                // non-empty, inside the file, no gap and no overlap. An empty file is an
+                // empty plan or the single empty stream.
+                bool want = all_done;
+                if (total == 0) {
+                    if (!(segs.empty() || (segs.size() == 1 && segs[0].start == 0 && segs[0].end == 0))) want = false;
+                } else {
+                    std::vector<int> hits(7, 0);
+                    for (const auto& g : segs) {
+                        if (g.start >= g.end || g.end > total) want = false;
+                        for (std::uint64_t b = g.start; b < g.end; ++b) ++hits[static_cast<std::size_t>(b)];
                     }
-                    if (cov < total) want = false;
+                    for (std::uint64_t b = 0; b < total; ++b) if (hits[static_cast<std::size_t>(b)] != 1) want = false;
                     (void)covered;
                 }
                 const bool got = verify_segment_coverage(segs, total).is_ok();

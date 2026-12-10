@@ -182,6 +182,7 @@ private:
     std::jthread ticker_;
 };
 
+[[nodiscard]] std::optional<HeaderList> headers_from_json(const json::Value& value);
 [[nodiscard]] json::Value task_to_json(const Task& t, bool for_export = false);
 // Appends exactly json::dump_compact(task_to_json(t, false)), without building a tree.
 void append_task_state_json(std::string& out, const Task& t);

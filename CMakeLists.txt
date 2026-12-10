@@ -153,6 +153,16 @@ if(DOWNLOADER_BUILD_TESTS AND NOT CMAKE_CROSSCOMPILING)
     add_test(NAME unit_properties_engine COMMAND test_properties_engine)
     set_tests_properties(unit_properties_engine PROPERTIES TIMEOUT 300)
 
+    # Invariant and historical-regression properties.
+    foreach(property IN ITEMS state numeric)
+        add_dlcore_executable(test_${property}_properties tests/properties/test_${property}_properties.cpp)
+        add_test(NAME property_${property} COMMAND test_${property}_properties)
+        set_tests_properties(property_${property} PROPERTIES TIMEOUT 90)
+    endforeach()
+    add_dlcore_executable(test_engine_history tests/properties/test_engine_history.cpp)
+    add_test(NAME property_engine_history COMMAND test_engine_history)
+    set_tests_properties(property_engine_history PROPERTIES TIMEOUT 90)
+
     # Development-only example module (never packaged); also the fake module in unit_modules.
     add_dlcore_executable(dlx-module-example modules/examples/example-resolver/dlx_module_example.cpp)
 
@@ -190,6 +200,31 @@ if(DOWNLOADER_BUILD_TESTS AND NOT CMAKE_CROSSCOMPILING)
 
     if(NOT WIN32)
         find_package(Python3 3.9 QUIET COMPONENTS Interpreter)
+    endif()
+    if(Python3_Interpreter_FOUND)
+        set(history_script "${CMAKE_CURRENT_SOURCE_DIR}/tests/properties/test_history.py")
+        add_test(NAME property_cli_history COMMAND "${Python3_EXECUTABLE}" "${history_script}"
+            cli "${CMAKE_CURRENT_SOURCE_DIR}" $<TARGET_FILE:dlxctl>)
+        if(WIN32)
+            add_test(NAME property_window_title COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/properties/test_window_title.py" $<TARGET_FILE:downloader-gui>)
+            set_tests_properties(property_window_title PROPERTIES TIMEOUT 90)
+            find_program(DOWNLOADER_ISCC NAMES ISCC
+                HINTS "$ENV{LOCALAPPDATA}/Programs/Inno Setup 6"
+                      "$ENV{ProgramFiles\(x86\)}/Inno Setup 6" "$ENV{ProgramFiles}/Inno Setup 6")
+            if(DOWNLOADER_ISCC)
+                add_test(NAME property_installer_history COMMAND "${Python3_EXECUTABLE}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/properties/test_installer_history.py"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/installer/downloader-cpp.iss" "${DOWNLOADER_ISCC}")
+                set_tests_properties(property_installer_history PROPERTIES TIMEOUT 150)
+            else()
+                message(STATUS "Installer history properties require Inno Setup 6 (DOWNLOADER_ISCC)")
+            endif()
+            if(CMAKE_GENERATOR STREQUAL "Ninja")
+                add_test(NAME property_embedded_resources COMMAND "${Python3_EXECUTABLE}" "${history_script}"
+                    resources "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_MAKE_PROGRAM}" "${CMAKE_CURRENT_BINARY_DIR}")
+            endif()
+        endif()
     endif()
     set(openssl_tool_hints "")
     if(WIN32)

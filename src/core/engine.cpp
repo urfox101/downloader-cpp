@@ -211,7 +211,8 @@ Result<ProbeResult> probe_url(
     return Result<ProbeResult>::ok(std::move(p));
 }
 
-Verification verify_downloaded_file(
+static Verification verify_file(
+    const std::filesystem::path& file_path,
     Task& task,
     std::mutex& task_mu,
     IHttpClient& http,
@@ -220,7 +221,6 @@ Verification verify_downloaded_file(
     std::stop_token stop) {
     Verification v;
     std::optional<Checksum> target;
-    std::filesystem::path file_path;
     std::string final_url;
     std::string file_name;
     std::vector<Checksum> header_cs;
@@ -230,7 +230,6 @@ Verification verify_downloaded_file(
     {
         std::lock_guard lock(task_mu);
         target = task.checksum;
-        file_path = task.final_path();
         final_url = task.final_url.value_or(task.url);
         file_name = task.display_name();
         header_cs = task.header_checksums;
@@ -329,6 +328,17 @@ Verification verify_downloaded_file(
     return v;
 }
 
+Verification verify_downloaded_file(
+    Task& task, std::mutex& task_mu, IHttpClient& http, bool auto_verify,
+    const std::string& proxy, std::stop_token stop) {
+    std::filesystem::path path;
+    {
+        std::lock_guard lock(task_mu);
+        path = task.final_path();
+    }
+    return verify_file(path, task, task_mu, http, auto_verify, proxy, stop);
+}
+
 Outcome download_task(Task& task, std::mutex& task_mu, const EngineCtx& ctx) {
     if (!ctx.http) {
         std::lock_guard lock(task_mu);
@@ -369,6 +379,7 @@ Outcome download_task(Task& task, std::mutex& task_mu, const EngineCtx& ctx) {
     };
 
     bool github_archive = false;
+    bool x_hls_playlist = false;
     // Built-in site auto-resolution for GUI, Manager, and CLI tasks.
     if (protocols::sites::facebook_reel_id(raw_url)) {
         auto fb = protocols::sites::resolve_facebook_reel(
@@ -402,6 +413,7 @@ Outcome download_task(Task& task, std::mutex& task_mu, const EngineCtx& ctx) {
         if (!xv) return fail_or_pause(xv.error());
         std::lock_guard lock(task_mu);
         task.resolved_url = xv.value().url;
+        x_hls_playlist = xv.value().is_hls;
         if (!task.suggested_name && xv.value().title) {
             task.suggested_name = *xv.value().title + (xv.value().is_hls ? ".m3u8" : ".mp4");
             task.category = Category::Video;  // an HLS playlist is still the post's video
@@ -487,10 +499,8 @@ Outcome download_task(Task& task, std::mutex& task_mu, const EngineCtx& ctx) {
         }
 
         const ProbeResult& probe = probe_res.value();
-        std::filesystem::path dir;
         std::filesystem::path part_path;
         std::filesystem::path publish_path;
-        std::filesystem::path overwrite_target;
         std::uint32_t conns = 8;
         bool use_range = false;
         bool truncate_part = true;
@@ -498,8 +508,19 @@ Outcome download_task(Task& task, std::mutex& task_mu, const EngineCtx& ctx) {
 
         {
             std::lock_guard lock(task_mu);
+            // Saved progress is only trusted when it tiles the file and no written cursor
+            // lies beyond the bytes the part file actually holds.
+            std::error_code part_ec;
+            const std::uint64_t part_bytes =
+                task.file_name.empty() ? 0 : std::filesystem::file_size(task.part_path(), part_ec);
             const bool has_partial =
-                !task.segments.empty() && task.resumable && std::filesystem::exists(task.part_path());
+                !task.file_name.empty() && !part_ec && task.resumable && task.total &&
+                !task.segments.empty() && part_bytes <= *task.total &&
+                verify_segment_layout(task.segments, *task.total) &&
+                std::all_of(task.segments.begin(), task.segments.end(), [&](const Seg& seg) {
+                    // An untouched later range has pos == start even beyond the current EOF.
+                    return seg.pos == seg.start || seg.pos <= part_bytes;
+                });
 
             if (is_mirror) {
                 if (!mirror_accepts(task.total, has_partial, probe)) {
@@ -525,20 +546,12 @@ Outcome download_task(Task& task, std::mutex& task_mu, const EngineCtx& ctx) {
                     return Outcome::Failed;
                 }
                 task.file_name = resolved.value();
-                if (!github_archive) task.category = category_from_name(task.file_name);
-            }
-
-            // Disk space precheck
-            if (total_size) {
-                if (const auto avail = free_space(task.dir)) {
-                    const std::uint64_t needed =
-                        *total_size > task.downloaded() ? (*total_size - task.downloaded()) : 0;
-                    if (needed > *avail) {
-                        task.status = Status::Error;
-                        task.error = "not enough disk space: need " + human_size(needed) +
-                                     ", available " + human_size(*avail);
-                        return Outcome::Failed;
-                    }
+                if (!github_archive) {
+                    // An X HLS playlist is the post's video, not an "other" file.
+                    task.category =
+                        x_hls_playlist && to_lower_ascii(task.file_name).ends_with(".m3u8")
+                            ? Category::Video
+                            : category_from_name(task.file_name);
                 }
             }
 
@@ -551,6 +564,21 @@ Outcome download_task(Task& task, std::mutex& task_mu, const EngineCtx& ctx) {
             if (can_resume && !is_mirror && task.last_modified && probe.last_modified &&
                 *task.last_modified != *probe.last_modified) {
                 can_resume = false;
+            }
+
+            // Disk space precheck
+            if (total_size) {
+                if (const auto avail = free_space(task.dir)) {
+                    // A fresh start rewrites everything; only a real resume needs less.
+                    const std::uint64_t done = can_resume ? task.downloaded() : 0;
+                    const std::uint64_t needed = *total_size > done ? *total_size - done : 0;
+                    if (needed > *avail) {
+                        task.status = Status::Error;
+                        task.error = "not enough disk space: need " + human_size(needed) +
+                                     ", available " + human_size(*avail);
+                        return Outcome::Failed;
+                    }
+                }
             }
 
             if (!can_resume) {
@@ -576,14 +604,8 @@ Outcome download_task(Task& task, std::mutex& task_mu, const EngineCtx& ctx) {
             std::error_code ec;
             std::filesystem::create_directories(task.dir, ec);
 
-            dir = task.dir;
             part_path = task.part_path();
             publish_path = task.final_path();
-            if (task.conflict == ConflictPolicy::Overwrite && std::filesystem::exists(publish_path, ec)) {
-                overwrite_target = publish_path;
-                publish_path = dir / unique_name(dir, task.file_name);
-                part_path = dir / (publish_path.filename().string() + ".part");
-            }
             conns = std::clamp(task.connections, 1U, kMaxConnections);
             use_range = task.resumable && total_size.has_value();
         }
@@ -879,22 +901,13 @@ Outcome download_task(Task& task, std::mutex& task_mu, const EngineCtx& ctx) {
             task.status = Status::Verifying;
         }
 
-        // Publish .part -> publish_path
+        // Verify the bytes just written while an existing destination is still intact,
+        // then publish with one rename (which replaces the destination in Overwrite mode).
         std::error_code ec;
-        std::filesystem::rename(part_path, publish_path, ec);
-        if (ec) {
-            std::lock_guard lock(task_mu);
-            task.status = Status::Error;
-            task.error = "failed to finalize file: " + ec.message();
-            return Outcome::Failed;
-        }
-
-        // Integrity verification
-        Verification ver = verify_downloaded_file(
-            task, task_mu, *ctx.http, ctx.auto_verify, ctx.proxy, ctx.stop);
-
+        Verification ver = verify_file(
+            part_path, task, task_mu, *ctx.http, ctx.auto_verify, ctx.proxy, ctx.stop);
         if (ver.state == VerifyState::Failed) {
-            std::filesystem::remove(publish_path, ec);
+            std::filesystem::remove(part_path, ec);
             std::lock_guard lock(task_mu);
             task.verification = ver;
             task.status = Status::Error;
@@ -902,14 +915,12 @@ Outcome download_task(Task& task, std::mutex& task_mu, const EngineCtx& ctx) {
             return Outcome::Failed;
         }
 
-        // If Overwrite mode used a temporary publish_path, atomically replace overwrite_target
-        if (!overwrite_target.empty()) {
-            std::filesystem::rename(publish_path, overwrite_target, ec);
-            if (ec) {
-                std::filesystem::remove(overwrite_target, ec);
-                ec.clear();
-                std::filesystem::rename(publish_path, overwrite_target, ec);
-            }
+        std::filesystem::rename(part_path, publish_path, ec);
+        if (ec) {
+            std::lock_guard lock(task_mu);
+            task.status = Status::Error;
+            task.error = "failed to finalize file: " + ec.message();
+            return Outcome::Failed;
         }
 
         {

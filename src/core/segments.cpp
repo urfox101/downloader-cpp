@@ -63,28 +63,38 @@ std::optional<std::size_t> claim_segment(std::vector<Seg>& segs, bool can_split)
     return segs.size() - 1;
 }
 
-Result<void> verify_segment_coverage(const std::vector<Seg>& segs, std::uint64_t total) {
-    if (total == 0) return Result<void>::ok();
+Result<void> verify_segment_layout(const std::vector<Seg>& segs, std::uint64_t total) {
+    if (total == 0) {
+        // An empty known-size plan, or the single stream that ended at an empty EOF.
+        if (segs.empty() || (segs.size() == 1 && segs.front().start == 0 &&
+                             segs.front().pos == 0 && segs.front().end == 0)) {
+            return Result<void>::ok();
+        }
+        return Result<void>::err("invalid segment for empty file");
+    }
     std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
     ranges.reserve(segs.size());
     for (const auto& s : segs) {
-        if (s.pos < s.end) {
-            return Result<void>::err("incomplete segment detected");
+        if (s.start >= s.end || s.end > total || s.pos < s.start || s.pos > s.end) {
+            return Result<void>::err("invalid segment bounds");
         }
         ranges.emplace_back(s.start, s.end);
     }
     std::sort(ranges.begin(), ranges.end());
     std::uint64_t covered = 0;
-    for (const auto& [a, b] : ranges) {
-        if (a > covered) {
-            return Result<void>::err("gap detected in downloaded segments");
-        }
-        if (b > covered) covered = b;
+    for (const auto& [start, end] : ranges) {
+        if (start != covered) return Result<void>::err("gap or overlap in segments");
+        covered = end;
     }
-    if (covered < total) {
-        return Result<void>::err("downloaded segments do not cover full file size");
-    }
+    if (covered != total) return Result<void>::err("segments do not cover full file size");
     return Result<void>::ok();
+}
+
+Result<void> verify_segment_coverage(const std::vector<Seg>& segs, std::uint64_t total) {
+    for (const auto& s : segs) {
+        if (s.pos != s.end) return Result<void>::err("incomplete segment detected");
+    }
+    return verify_segment_layout(segs, total);
 }
 
 bool mirror_worthy(std::string_view err) noexcept {

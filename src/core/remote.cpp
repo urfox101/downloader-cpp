@@ -205,30 +205,6 @@ std::optional<std::string> as_owned_string(const json::Value& v) {
     return std::nullopt;
 }
 
-std::optional<HeaderList> parse_headers(const json::Value& v) {
-    HeaderList out;
-    if (const auto* obj = v.as_object()) {
-        for (const auto& [name, value] : *obj) {
-            const auto s = value.as_string();
-            if (!s) return std::nullopt;
-            out.emplace_back(name, std::string(*s));
-        }
-        return out;
-    }
-    if (const auto* arr = v.as_array()) {
-        for (const auto& pair : *arr) {
-            const auto* p = pair.as_array();
-            if (!p || p->size() != 2) return std::nullopt;
-            const auto name = (*p)[0].as_string();
-            const auto value = (*p)[1].as_string();
-            if (!name || !value) return std::nullopt;
-            out.emplace_back(std::string(*name), std::string(*value));
-        }
-        return out;
-    }
-    return std::nullopt;
-}
-
 std::optional<DownloadKind> parse_kind(const json::Value& v) {
     if (const auto s = v.as_string()) {
         const std::string k = to_lower_ascii(*s);
@@ -316,7 +292,7 @@ std::variant<NewDownload, RemoteResponse> parse_new_download(std::string_view bo
             if (!s) return bad();
             d.user_agent = std::move(*s);
         } else if (key == "headers") {
-            auto h = parse_headers(value);
+            auto h = headers_from_json(value);
             if (!h) return bad();
             d.headers = std::move(*h);
         } else if (key == "mirrors") {
