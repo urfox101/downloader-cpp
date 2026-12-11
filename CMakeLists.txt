@@ -64,7 +64,19 @@ endfunction()
 add_dlcore_executable(dlx src/cli/dlx.cpp)
 
 # CLI: dlxctl
-add_dlcore_executable(dlxctl src/cli/dlxctl.cpp)
+add_dlcore_executable(dlxctl
+    src/cli/dlxctl/main.cpp
+    src/cli/dlxctl/output.cpp
+    src/cli/dlxctl/commands.cpp
+    src/cli/dlxctl/help.cpp
+    src/cli/dlxctl/schema.cpp
+    src/cli/dlxctl/args.cpp
+    src/cli/dlxctl/remote_api.cpp
+    src/cli/dlxctl/queue.cpp
+    src/cli/dlxctl/serve.cpp
+    src/cli/dlxctl/doctor.cpp
+    src/cli/dlxctl/modules.cpp
+)
 
 # Browser Native Messaging Host: downloader-host
 add_dlcore_executable(downloader-host src/cli/host.cpp)
