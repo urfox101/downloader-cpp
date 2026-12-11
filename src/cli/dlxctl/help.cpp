@@ -58,6 +58,12 @@ std::string arg_help_text(const ArgSpec& a) {
     return text;
 }
 
+// Every option list ends with the global options and -h.
+void append_global_rows(std::vector<std::pair<std::string, std::string>>& rows) {
+    for (const auto& g : global_args()) rows.emplace_back(arg_label(g), arg_help_text(g));
+    rows.emplace_back("-h, --help", "Print help");
+}
+
 }  // namespace
 
 void print_command_help(std::ostream& os, const CommandSpec& c) {
@@ -74,8 +80,7 @@ void print_command_help(std::ostream& os, const CommandSpec& c) {
         os << "\nArguments:\n";
         print_rows(os, positionals);
     }
-    for (const auto& g : global_args()) options.emplace_back(arg_label(g), arg_help_text(g));
-    options.emplace_back("-h, --help", "Print help");
+    append_global_rows(options);
     os << "\nOptions:\n";
     print_rows(os, options);
 }
@@ -90,8 +95,7 @@ void print_main_help(std::ostream& os) {
     print_rows(os, rows);
     os << "\nOptions:\n";
     std::vector<std::pair<std::string, std::string>> options;
-    for (const auto& g : global_args()) options.emplace_back(arg_label(g), arg_help_text(g));
-    options.emplace_back("-h, --help", "Print help");
+    append_global_rows(options);
     options.emplace_back("-V, --version", "Print version");
     print_rows(os, options);
 }
