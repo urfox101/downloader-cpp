@@ -87,6 +87,13 @@ if(WIN32)
     enable_language(RC)
     add_executable(downloader-gui WIN32
         src/gui/main_win32.cpp
+        src/gui/main_window.cpp
+        src/gui/main_window_actions.cpp
+        src/gui/main_window_details.cpp
+        src/gui/main_window_layout.cpp
+        src/gui/main_window_list.cpp
+        src/gui/main_window_sidebar.cpp
+        src/gui/main_window_toolbar.cpp
         src/gui/svg_parser.cpp
         src/gui/svg_icons.cpp
         src/gui/add_dialog.cpp
