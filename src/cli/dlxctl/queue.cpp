@@ -165,12 +165,13 @@ CliResult<Output> run_local(std::string_view cmd, const Globals& g, const Parsed
             make_output(json::Value(std::move(d)), "Added download #" + std::to_string(id.value())));
     }
     if (cmd == "export") {
-        const std::string exported = mgr.export_queue();
+        std::string exported = mgr.export_queue();
         if (const auto file = p.get("file")) {
             if (auto w = write_text_file(*file, exported); !w) return CliResult<Output>::err(w.error());
             return CliResult<Output>::ok(make_output(json::Value(*file), "Exported queue to " + *file));
         }
-        return CliResult<Output>::ok(make_output(parse_body(exported), exported));
+        json::Value data = parse_body(exported);
+        return CliResult<Output>::ok(make_output(std::move(data), std::move(exported)));
     }
     // import
     auto text = read_text_file(*p.get("file"));
@@ -288,11 +289,12 @@ CliResult<Output> run_remote(std::string_view cmd, const Globals& g, const Parse
         return remote_simple(g, "POST", path + "/" + std::string(cmd));
     }
     if (cmd == "add") {
-        auto token_check = remote_for(g);
-        if (!token_check) return CliResult<Output>::err(token_check.error());
+        // A missing token is reported before invalid flags; the endpoint is parsed once.
+        auto remote = remote_for(g);
+        if (!remote) return CliResult<Output>::err(remote.error());
         auto req = build_add(p, true);
         if (!req) return CliResult<Output>::err(req.error());
-        return remote_simple(g, "POST", "/downloads",
+        return remote_simple(remote.value(), "POST", "/downloads",
                              json::dump_compact(json::Value(std::move(req.value().body))));
     }
     if (cmd == "export") {
@@ -307,15 +309,15 @@ CliResult<Output> run_remote(std::string_view cmd, const Globals& g, const Parse
         return out;
     }
     if (cmd == "import") {
-        auto token_check = remote_for(g);
-        if (!token_check) return CliResult<Output>::err(token_check.error());
+        auto remote = remote_for(g);
+        if (!remote) return CliResult<Output>::err(remote.error());
         const std::string file = *p.get("file");
         auto text = read_text_file(file);
         if (!text) return CliResult<Output>::err(text.error());
         if (const auto parsed = json::parse(text.value()); !parsed) {
             return CliResult<Output>::err({"invalid", file + ": " + parsed.error});
         }
-        return remote_simple(g, "POST",
+        return remote_simple(remote.value(), "POST",
                              std::string("/import?start=") + (p.has("start") ? "1" : "0"),
                              std::move(text).value());
     }

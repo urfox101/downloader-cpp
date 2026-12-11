@@ -135,13 +135,21 @@ json::Value parse_body(const std::string& text) {
     return json::Value(text);
 }
 
+CliResult<Output> remote_simple(const Remote& r, std::string_view method, const std::string& path,
+                                std::optional<std::string> body) {
+    auto text = call(r, method, path, std::move(body));
+    if (!text) return CliResult<Output>::err(text.error());
+    // The body is both the data and the human text: parse it first, then move it rather than
+    // copy it (an export or a long list can be megabytes).
+    json::Value data = parse_body(text.value());
+    return CliResult<Output>::ok(make_output(std::move(data), std::move(text).value()));
+}
+
 CliResult<Output> remote_simple(const Globals& g, std::string_view method, const std::string& path,
                                 std::optional<std::string> body) {
     auto r = remote_for(g);
     if (!r) return CliResult<Output>::err(r.error());
-    auto text = call(r.value(), method, path, std::move(body));
-    if (!text) return CliResult<Output>::err(text.error());
-    return CliResult<Output>::ok(make_output(parse_body(text.value()), text.value()));
+    return remote_simple(r.value(), method, path, std::move(body));
 }
 
 }  // namespace dlxctl

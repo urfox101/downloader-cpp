@@ -181,6 +181,10 @@ CliResult<std::string> call(const Remote& r, std::string_view method, const std:
                             std::optional<std::string> body = std::nullopt);
 // Response text as JSON when it parses; otherwise the raw text.
 json::Value parse_body(const std::string& text);
+// One remote call; the response is the command's output.
+CliResult<Output> remote_simple(const Remote& r, std::string_view method, const std::string& path,
+                                std::optional<std::string> body = std::nullopt);
+// As above, resolving the endpoint and token from the global options first.
 CliResult<Output> remote_simple(const Globals& g, std::string_view method, const std::string& path,
                                 std::optional<std::string> body = std::nullopt);
 
