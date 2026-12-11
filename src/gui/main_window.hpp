@@ -256,6 +256,7 @@ private:
     UniqueBrush bg_surface_brush_;
     UniqueBrush bg_row_alt_brush_;
     UniqueBrush bg_sidebar_brush_;
+    UniqueBrush separator_brush_;
     UniqueIcon icon_small_;
     UniqueIcon icon_big_;
     UniqueImageList list_row_iml_;

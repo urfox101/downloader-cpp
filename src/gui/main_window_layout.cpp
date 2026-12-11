@@ -72,6 +72,7 @@ void MainWindow::init_brushes_and_fonts(UINT dpi) {
     if (!bg_sidebar_brush_) bg_sidebar_brush_.reset(CreateSolidBrush(theme::kBgSidebar));
     if (!bg_details_brush_) bg_details_brush_.reset(CreateSolidBrush(theme::kBgDetails));
     if (!bg_status_brush_) bg_status_brush_.reset(CreateSolidBrush(theme::kBgStatusBar));
+    if (!separator_brush_) separator_brush_.reset(CreateSolidBrush(theme::kSeparator));
 }
 
 void MainWindow::apply_font(HWND child, HFONT font) const noexcept {
@@ -483,14 +484,11 @@ void MainWindow::paint_window(HDC hdc, const RECT& client) {
 
     // Toolbar: white strip, 1px separators between groups, 1px bottom border.
     FillRect(hdc, &toolbar_rc_, bg_surface_brush_.get());
-    {
-        UniqueBrush sep(CreateSolidBrush(theme::kSeparator));
-        RECT bottom{toolbar_rc_.left, toolbar_rc_.bottom - 1, toolbar_rc_.right, toolbar_rc_.bottom};
-        FillRect(hdc, &bottom, sep.get());
-        for (const int x : toolbar_seps_) {
-            RECT line{x, sp(4), x + std::max(1, sp(1)), toolbar_rc_.bottom - sp(4)};
-            FillRect(hdc, &line, sep.get());
-        }
+    RECT bottom{toolbar_rc_.left, toolbar_rc_.bottom - 1, toolbar_rc_.right, toolbar_rc_.bottom};
+    FillRect(hdc, &bottom, separator_brush_.get());
+    for (const int x : toolbar_seps_) {
+        RECT line{x, sp(4), x + std::max(1, sp(1)), toolbar_rc_.bottom - sp(4)};
+        FillRect(hdc, &line, separator_brush_.get());
     }
 
     rounded::fill_frame(hdc, sidebar_card_rc_, sp(theme::kRadiusCard), theme::kBgSidebar, theme::kSeparator);
@@ -506,11 +504,8 @@ void MainWindow::paint_window(HDC hdc, const RECT& client) {
     }
 
     FillRect(hdc, &status_rc_, bg_status_brush_.get());
-    {
-        UniqueBrush sep(CreateSolidBrush(theme::kSeparator));
-        RECT top{status_rc_.left, status_rc_.top, status_rc_.right, status_rc_.top + 1};
-        FillRect(hdc, &top, sep.get());
-    }
+    RECT top{status_rc_.left, status_rc_.top, status_rc_.right, status_rc_.top + 1};
+    FillRect(hdc, &top, separator_brush_.get());
 }
 
 }  // namespace dl::ui
