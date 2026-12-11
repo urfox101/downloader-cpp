@@ -64,7 +64,20 @@ endfunction()
 add_dlcore_executable(dlx src/cli/dlx.cpp)
 
 # CLI: dlxctl
-add_dlcore_executable(dlxctl src/cli/dlxctl.cpp)
+add_dlcore_executable(dlxctl
+    src/cli/dlxctl/main.cpp
+    src/cli/dlxctl/output.cpp
+    src/cli/dlxctl/commands.cpp
+    src/cli/dlxctl/help.cpp
+    src/cli/dlxctl/schema.cpp
+    src/cli/dlxctl/args.cpp
+    src/cli/dlxctl/remote_api.cpp
+    src/cli/dlxctl/queue.cpp
+    src/cli/dlxctl/serve.cpp
+    src/cli/dlxctl/doctor.cpp
+    src/cli/dlxctl/modules.cpp
+    src/cli/dlxctl/tools.cpp
+)
 
 # Browser Native Messaging Host: downloader-host
 add_dlcore_executable(downloader-host src/cli/host.cpp)
@@ -74,6 +87,13 @@ if(WIN32)
     enable_language(RC)
     add_executable(downloader-gui WIN32
         src/gui/main_win32.cpp
+        src/gui/main_window.cpp
+        src/gui/main_window_actions.cpp
+        src/gui/main_window_details.cpp
+        src/gui/main_window_layout.cpp
+        src/gui/main_window_list.cpp
+        src/gui/main_window_sidebar.cpp
+        src/gui/main_window_toolbar.cpp
         src/gui/svg_parser.cpp
         src/gui/svg_icons.cpp
         src/gui/add_dialog.cpp
@@ -213,6 +233,9 @@ if(DOWNLOADER_BUILD_TESTS AND NOT CMAKE_CROSSCOMPILING)
             add_test(NAME property_window_title COMMAND "${Python3_EXECUTABLE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/properties/test_window_title.py" $<TARGET_FILE:downloader-gui>)
             set_tests_properties(property_window_title PROPERTIES TIMEOUT 90)
+            add_test(NAME property_list_selection COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/properties/test_list_selection.py" $<TARGET_FILE:downloader-gui>)
+            set_tests_properties(property_list_selection PROPERTIES TIMEOUT 90)
             find_program(DOWNLOADER_ISCC NAMES ISCC
                 HINTS "$ENV{LOCALAPPDATA}/Programs/Inno Setup 6"
                       "$ENV{ProgramFiles\(x86\)}/Inno Setup 6" "$ENV{ProgramFiles}/Inno Setup 6")
