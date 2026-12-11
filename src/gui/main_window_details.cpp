@@ -51,8 +51,12 @@ bool MainWindow::set_text_if_changed(HWND w, std::wstring_view text) {
 void MainWindow::update_detail_panel() {
     const auto* s = selected_snapshot();
     const bool want_visible = (s != nullptr);
-    if (want_visible != detail_visible_) {
+    // Both flags size the details card. Applying them together lays the window out once
+    // when a selection shows the card for a task with a verify line, instead of twice.
+    const bool want_verify = s ? s->verification.has_value() : detail_has_verify_;
+    if (want_visible != detail_visible_ || want_verify != detail_has_verify_) {
         detail_visible_ = want_visible;
+        detail_has_verify_ = want_verify;
         layout();
     }
     if (!s) {
@@ -98,10 +102,6 @@ void MainWindow::update_detail_panel() {
     detail_has_error_ = s->error.has_value() && !s->error->empty();
     set_text_if_changed(detail_error_, detail_has_error_ ? utf8_to_wide(*s->error) : std::wstring());
 
-    if (s->verification.has_value() != detail_has_verify_) {
-        detail_has_verify_ = s->verification.has_value();
-        layout();
-    }
     std::wstring verify_text(verify_label(s->verification));
     if (s->verification && s->verification->algo) {
         verify_text += L"      " + utf8_to_wide(std::string(dlcore::algo_name(*s->verification->algo)));
