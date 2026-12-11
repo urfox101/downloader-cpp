@@ -104,7 +104,7 @@ int usage_error(const std::string& message, const CommandSpec* c) {
 }
 
 int run_help(const Globals& g, const Parsed& p) {
-    const auto words = p.all("command");
+    const auto& words = p.all("command");
     const CommandSpec* target = nullptr;
     if (!words.empty()) {
         target = find_command(words.front());

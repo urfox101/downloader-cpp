@@ -128,9 +128,11 @@ struct Parsed {
         }
         return std::nullopt;
     }
-    [[nodiscard]] std::vector<std::string> all(std::string_view id) const {
+    // A reference: callers only read the values, so there is no need to copy them.
+    [[nodiscard]] const std::vector<std::string>& all(std::string_view id) const {
+        static const std::vector<std::string> none;
         if (const auto it = values.find(id); it != values.end()) return it->second;
-        return {};
+        return none;
     }
 };
 

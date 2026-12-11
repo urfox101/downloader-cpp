@@ -69,7 +69,7 @@ CliResult<AddRequest> build_add(const Parsed& p, bool local_start) {
         out.body["checksum"] = *cs;
         out.local.checksum = std::move(*guessed);
     }
-    if (const auto raw_headers = p.all("header"); !raw_headers.empty()) {
+    if (const auto& raw_headers = p.all("header"); !raw_headers.empty()) {
         dlcore::HeaderList pairs;
         for (const auto& raw : raw_headers) {
             const auto colon = raw.find(':');
@@ -87,7 +87,7 @@ CliResult<AddRequest> build_add(const Parsed& p, bool local_start) {
         out.body["headers"] = std::move(arr);
         out.local.headers = std::move(pairs);
     }
-    if (const auto mirrors = p.all("mirror"); !mirrors.empty()) {
+    if (const auto& mirrors = p.all("mirror"); !mirrors.empty()) {
         if (mirrors.size() > dlcore::kMaxMirrors) return fail("at most 8 --mirror URLs are allowed");
         json::Array arr;
         for (std::size_t i = 0; i < mirrors.size(); ++i) {
