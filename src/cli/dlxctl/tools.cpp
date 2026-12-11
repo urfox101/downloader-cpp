@@ -9,6 +9,23 @@
 
 namespace dlxctl {
 
+namespace {
+
+// One item per line for humans, a JSON array of strings for --json.
+Output lines_output(std::vector<std::string> items) {
+    std::string human;
+    for (const auto& item : items) {
+        if (!human.empty()) human += '\n';
+        human += item;
+    }
+    json::Array arr;
+    arr.reserve(items.size());
+    for (auto& item : items) arr.emplace_back(std::move(item));
+    return make_output(json::Value(std::move(arr)), std::move(human));
+}
+
+}  // namespace
+
 CliResult<Output> run_tool(std::string_view cmd, const Globals& g, const Parsed& p) {
     if (cmd == "generate-token") {
         auto tok = dlcore::generate_remote_token();
@@ -24,24 +41,12 @@ CliResult<Output> run_tool(std::string_view cmd, const Globals& g, const Parsed&
         auto http = dlcore::make_native_http_client();
         auto res = dlcore::protocols::crawl_links(*http, *p.get("url"), *depth, *pages);
         if (!res) return CliResult<Output>::err(error_from_message(res.error()));
-        json::Array arr;
-        std::string human;
-        for (const auto& u : res.value()) {
-            arr.emplace_back(u);
-            human += (human.empty() ? "" : "\n") + u;
-        }
-        return CliResult<Output>::ok(make_output(json::Value(std::move(arr)), std::move(human)));
+        return CliResult<Output>::ok(lines_output(std::move(res).value()));
     }
     if (cmd == "ftp") {
         auto res = dlcore::protocols::list_ftp(*p.get("url"));
         if (!res) return CliResult<Output>::err(error_from_message(res.error()));
-        json::Array arr;
-        std::string human;
-        for (const auto& e : res.value()) {
-            arr.emplace_back(e);
-            human += (human.empty() ? "" : "\n") + e;
-        }
-        return CliResult<Output>::ok(make_output(json::Value(std::move(arr)), std::move(human)));
+        return CliResult<Output>::ok(lines_output(std::move(res).value()));
     }
     if (cmd == "register-browser") {
         auto res = dlcore::browser::register_native_host(g.state_dir(), *p.get("host"));
