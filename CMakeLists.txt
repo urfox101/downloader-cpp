@@ -76,6 +76,7 @@ add_dlcore_executable(dlxctl
     src/cli/dlxctl/serve.cpp
     src/cli/dlxctl/doctor.cpp
     src/cli/dlxctl/modules.cpp
+    src/cli/dlxctl/tools.cpp
 )
 
 # Browser Native Messaging Host: downloader-host

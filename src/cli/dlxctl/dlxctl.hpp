@@ -2,7 +2,6 @@
 #pragma once
 
 #include "dlcore/json.hpp"
-#include "dlcore/manager.hpp"
 #include "dlcore/remote.hpp"
 #include "dlcore/util.hpp"
 
@@ -187,24 +186,17 @@ CliResult<Output> remote_simple(const Globals& g, std::string_view method, const
 
 // ----------------------------------------------------------------- queue ---
 
-std::optional<std::uint64_t> id_arg(const Parsed& p, std::string_view id);
-
-struct AddRequest {
-    json::Object body;
-    dlcore::NewDownload local;
-};
-
-// Validates `add` flags (shared by the remote and --local paths).
-CliResult<AddRequest> build_add(const Parsed& p, bool local_start);
-CliResult<std::string> read_text_file(const std::string& path);
-CliResult<void> write_text_file(const std::string& path, const std::string& text);
 // --local: the pre-remote behaviour of list/add/export/import on the state folder.
 CliResult<Output> run_local(std::string_view cmd, const Globals& g, const Parsed& p);
 // Polls each download until it completes or fails. The error is the most severe failure.
 CliResult<Output> run_wait(const Globals& g, const Parsed& p);
+// The remote download commands (list, status, add, export, import, ...).
+CliResult<Output> run_remote(std::string_view cmd, const Globals& g, const Parsed& p);
 
 // -------------------------------------------------------- other commands ---
 
+// generate-token, crawl, ftp and the browser native host (un)registration.
+CliResult<Output> run_tool(std::string_view cmd, const Globals& g, const Parsed& p);
 CliResult<Output> run_serve(const Globals& g, const Parsed& p);
 CliResult<Output> run_doctor(const Globals& g, const Parsed& p);
 CliResult<Output> run_modules(const Globals& g, const Parsed& p);

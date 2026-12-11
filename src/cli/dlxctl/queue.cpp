@@ -1,7 +1,8 @@
-// dlxctl queue commands that need more than one remote call or run with --local.
+// dlxctl queue commands: the remote download API, --local and wait.
 #include "dlxctl.hpp"
 
 #include "dlcore/checksum.hpp"
+#include "dlcore/manager.hpp"
 #include "dlcore/task.hpp"
 
 #include <fstream>
@@ -13,11 +14,19 @@ namespace dlxctl {
 
 using namespace std::chrono_literals;
 
+namespace {
+
 std::optional<std::uint64_t> id_arg(const Parsed& p, std::string_view id) {
     const auto v = p.get(id);
     return v ? parse_number<std::uint64_t>(*v) : std::nullopt;
 }
 
+struct AddRequest {
+    json::Object body;
+    dlcore::NewDownload local;
+};
+
+// Validates `add` flags (shared by the remote and --local paths).
 CliResult<AddRequest> build_add(const Parsed& p, bool local_start) {
     const auto fail = [](std::string msg) {
         return CliResult<AddRequest>::err({"invalid", std::move(msg)});
@@ -120,6 +129,8 @@ CliResult<void> write_text_file(const std::string& path, const std::string& text
     if (!out) return CliResult<void>::err({"error", path + ": cannot write file"});
     return CliResult<void>::ok();
 }
+
+}  // namespace
 
 CliResult<Output> run_local(std::string_view cmd, const Globals& g, const Parsed& p) {
     dlcore::Manager mgr(g.state_dir());
@@ -261,6 +272,54 @@ CliResult<Output> run_wait(const Globals& g, const Parsed& p) {
     if (worst) return CliResult<Output>::err({worst->code, failures});
     if (!human.empty()) human.pop_back();
     return CliResult<Output>::ok(make_output(json::Value(std::move(rows)), std::move(human)));
+}
+
+CliResult<Output> run_remote(std::string_view cmd, const Globals& g, const Parsed& p) {
+    // Remote commands with a single call.
+    if (cmd == "list") return remote_simple(g, "GET", "/downloads");
+    if (cmd == "start-all") return remote_simple(g, "POST", "/start-all");
+    if (cmd == "pause-all") return remote_simple(g, "POST", "/pause-all");
+    if (cmd == "status" || cmd == "start" || cmd == "pause" || cmd == "remove") {
+        const auto id = id_arg(p, "id");
+        if (!id) return CliResult<Output>::err({"invalid", "invalid download id: " + *p.get("id")});
+        const std::string path = "/downloads/" + std::to_string(*id);
+        if (cmd == "status") return remote_simple(g, "GET", path);
+        if (cmd == "remove") return remote_simple(g, "DELETE", path);
+        return remote_simple(g, "POST", path + "/" + std::string(cmd));
+    }
+    if (cmd == "add") {
+        auto token_check = remote_for(g);
+        if (!token_check) return CliResult<Output>::err(token_check.error());
+        auto req = build_add(p, true);
+        if (!req) return CliResult<Output>::err(req.error());
+        return remote_simple(g, "POST", "/downloads",
+                             json::dump_compact(json::Value(std::move(req.value().body))));
+    }
+    if (cmd == "export") {
+        auto out = remote_simple(g, "GET", "/export");
+        if (!out) return out;
+        if (const auto file = p.get("file")) {
+            if (auto w = write_text_file(*file, out.value().human); !w) {
+                return CliResult<Output>::err(w.error());
+            }
+            return CliResult<Output>::ok(make_output(json::Value(*file), "Exported queue to " + *file));
+        }
+        return out;
+    }
+    if (cmd == "import") {
+        auto token_check = remote_for(g);
+        if (!token_check) return CliResult<Output>::err(token_check.error());
+        const std::string file = *p.get("file");
+        auto text = read_text_file(file);
+        if (!text) return CliResult<Output>::err(text.error());
+        if (const auto parsed = json::parse(text.value()); !parsed) {
+            return CliResult<Output>::err({"invalid", file + ": " + parsed.error});
+        }
+        return remote_simple(g, "POST",
+                             std::string("/import?start=") + (p.has("start") ? "1" : "0"),
+                             std::move(text).value());
+    }
+    return CliResult<Output>::err({"invalid", "unknown command: " + std::string(cmd)});
 }
 
 }  // namespace dlxctl

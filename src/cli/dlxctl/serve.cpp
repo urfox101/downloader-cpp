@@ -1,6 +1,8 @@
 // dlxctl serve: a headless queue manager with remote control until Ctrl+C.
 #include "dlxctl.hpp"
 
+#include "dlcore/manager.hpp"
+
 #include <atomic>
 #include <csignal>
 #include <iostream>
