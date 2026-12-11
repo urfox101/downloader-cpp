@@ -6,7 +6,6 @@
 #include <windows.h>
 
 #include "dlcore/manager.hpp"
-#include "dlcore/util.hpp"
 #include "i18n.hpp"
 #include "resource_ids.hpp"
 #include "svg_icons.hpp"
@@ -67,15 +66,6 @@ struct TextButtonSpec {
     int id;
     StrKey label;
 };
-
-// human_size() output is plain ASCII, so widening needs no UTF-8 decoding.
-[[nodiscard]] inline std::wstring widen_ascii(std::string_view s) {
-    return std::wstring(s.begin(), s.end());
-}
-
-[[nodiscard]] inline std::wstring human_size_w(std::uint64_t bytes) {
-    return widen_ascii(dlcore::human_size(bytes));
-}
 
 [[nodiscard]] inline std::wstring format_two_counts(
     std::wstring_view fmt, std::size_t first, std::size_t second) {

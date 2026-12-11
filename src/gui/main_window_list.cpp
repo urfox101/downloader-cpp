@@ -37,6 +37,15 @@ constexpr std::array<ColumnSpec, COL_COUNT> kColumnSpecs = {{
 }};
 constexpr int kNameMinW = 180;
 
+// human_size() output is plain ASCII, so widening needs no UTF-8 decoding.
+[[nodiscard]] std::wstring widen_ascii(std::string_view s) {
+    return std::wstring(s.begin(), s.end());
+}
+
+[[nodiscard]] std::wstring human_size_w(std::uint64_t bytes) {
+    return widen_ascii(dlcore::human_size(bytes));
+}
+
 // -1 = no verification, otherwise the VerifyState value.
 [[nodiscard]] std::wstring_view verify_rank_label(int verify_rank) noexcept {
     if (verify_rank < 0) return L"—";
