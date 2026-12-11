@@ -1727,6 +1727,25 @@ private:
         return true;
     }
 
+    // A click or an arrow key makes the list deselect the old row, then scroll the new
+    // one into view (an animation of about 150 ms when smooth scrolling is on) and only
+    // then select it. Updating the details on the deselect hid the card and grew the list
+    // over it, so every selection change showed the list at full height - its scroll bars
+    // drawn over the details card - before it shrank back. Act on the net change instead,
+    // once the list has finished: the posted message runs after that input is handled.
+    void schedule_selection_update() {
+        if (selection_update_posted_) return;
+        selection_update_posted_ = PostMessageW(hwnd_, WM_APP_SELECTION_CHANGED, 0, 0) != FALSE;
+        if (!selection_update_posted_) on_selection_changed();
+    }
+
+    void on_selection_changed() {
+        selection_update_posted_ = false;
+        update_detail_panel();
+        update_button_states();
+        update_status_bar(last_active_count_, last_total_speed_);
+    }
+
     void update_detail_panel() {
         const auto* s = selected_snapshot();
         const bool want_visible = (s != nullptr);
@@ -2612,11 +2631,10 @@ private:
         }
 
         if (hdr->code == LVN_ITEMCHANGED) {
-            if (!suppress_sel_notify_) {
-                update_detail_panel();
-                update_button_states();
-                update_status_bar(last_active_count_, last_total_speed_);
-            }
+            const auto* nm = reinterpret_cast<const NMLISTVIEW*>(hdr);
+            const bool selection_changed = (nm->uChanged & LVIF_STATE) != 0 &&
+                                           ((nm->uOldState ^ nm->uNewState) & LVIS_SELECTED) != 0;
+            if (selection_changed && !suppress_sel_notify_) schedule_selection_update();
             return 0;
         }
 
@@ -2985,6 +3003,10 @@ private:
                 self->schedule_refresh();
                 return 0;
 
+            case WM_APP_SELECTION_CHANGED:
+                self->on_selection_changed();
+                return 0;
+
             case WM_APP_IPC_COMMAND:
                 self->process_ipc();
                 return 0;
@@ -3203,6 +3225,7 @@ private:
     bool any_completed_{false};
     ULONGLONG last_refresh_ms_{0};
     bool refresh_deferred_{false};
+    bool selection_update_posted_{false};  // WM_APP_SELECTION_CHANGED is in the queue
     std::uint64_t preview_check_id_{0};
     ULONGLONG preview_check_ms_{0};
     bool preview_check_valid_{false};

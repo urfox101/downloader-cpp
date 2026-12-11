@@ -50,6 +50,7 @@ namespace dl::ui {
 inline constexpr UINT WM_APP_REFRESH = WM_APP + 1;
 inline constexpr UINT WM_APP_IPC_COMMAND = WM_APP + 2;
 inline constexpr UINT WM_APP_TRAY_CALLBACK = WM_APP + 3;
+inline constexpr UINT WM_APP_SELECTION_CHANGED = WM_APP + 4;
 
 inline constexpr UINT_PTR TIMER_UI_TICK = 1;
 

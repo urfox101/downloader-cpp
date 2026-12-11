@@ -213,6 +213,9 @@ if(DOWNLOADER_BUILD_TESTS AND NOT CMAKE_CROSSCOMPILING)
             add_test(NAME property_window_title COMMAND "${Python3_EXECUTABLE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/properties/test_window_title.py" $<TARGET_FILE:downloader-gui>)
             set_tests_properties(property_window_title PROPERTIES TIMEOUT 90)
+            add_test(NAME property_list_selection COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/properties/test_list_selection.py" $<TARGET_FILE:downloader-gui>)
+            set_tests_properties(property_list_selection PROPERTIES TIMEOUT 90)
             find_program(DOWNLOADER_ISCC NAMES ISCC
                 HINTS "$ENV{LOCALAPPDATA}/Programs/Inno Setup 6"
                       "$ENV{ProgramFiles\(x86\)}/Inno Setup 6" "$ENV{ProgramFiles}/Inno Setup 6")
