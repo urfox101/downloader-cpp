@@ -3,9 +3,12 @@
 #include "main_window.hpp"
 
 #include "dlcore/checksum.hpp"
+#include "dlcore/util.hpp"
 
 #include <algorithm>
+#include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace dl::ui {
@@ -13,6 +16,15 @@ namespace dl::ui {
 using namespace main_window;
 
 namespace {
+
+// human_size() and algo_name() output is plain ASCII, so widening needs no UTF-8 decoding.
+void append_ascii(std::wstring& out, std::string_view s) {
+    out.append(s.begin(), s.end());
+}
+
+void append_human_size(std::wstring& out, std::uint64_t bytes) {
+    append_ascii(out, dlcore::human_size(bytes));
+}
 
 [[nodiscard]] std::wstring_view priority_label(std::int32_t priority) noexcept {
     if (priority < 0) return I18n::tr(StrKey::PriorityLow);
@@ -67,47 +79,63 @@ void MainWindow::update_detail_panel() {
 
     set_text_if_changed(detail_name_, utf8_to_wide(s->name));
     set_text_if_changed(detail_url_, utf8_to_wide(s->url));
-    set_text_if_changed(
-        detail_path_, std::wstring(I18n::tr(StrKey::DetailSavedTo)) + L": " + s->path.wstring());
 
-    std::wstring size_text = human_size_w(s->downloaded);
-    if (s->total) size_text += L" / " + human_size_w(*s->total);
-    if (s->speed > 1.0) {
-        size_text += L"  ↓ " + human_size_w(static_cast<std::uint64_t>(s->speed)) + L"/s";
+    // The other lines are rebuilt every refresh but rarely change. Build them in one
+    // buffer that keeps its capacity, instead of a chain of temporaries per line.
+    std::wstring& text = text_scratch_;
+    text.assign(I18n::tr(StrKey::DetailSavedTo));
+    text += L": ";
+    text += s->path.native();
+    set_text_if_changed(detail_path_, text);
+
+    text.clear();
+    append_human_size(text, s->downloaded);
+    if (s->total) {
+        text += L" / ";
+        append_human_size(text, *s->total);
     }
-    set_text_if_changed(detail_size_, size_text);
+    if (s->speed > 1.0) {
+        text += L"  ↓ ";
+        append_human_size(text, static_cast<std::uint64_t>(s->speed));
+        text += L"/s";
+    }
+    set_text_if_changed(detail_size_, text);
 
-    std::wstring meta_text;
-    meta_text.reserve(128);
-    meta_text += I18n::tr(StrKey::DetailConnsLabel);
-    meta_text += L": " + std::to_wstring(s->active_connections) + L"/" + std::to_wstring(s->connections);
-    meta_text += L"      ";
-    meta_text += I18n::tr(StrKey::DetailResumeLabel);
-    meta_text += L": ";
-    meta_text += I18n::tr(s->resumable ? StrKey::DetailYes : StrKey::DetailNo);
-    meta_text += L"      ";
-    meta_text += I18n::tr(StrKey::DetailPriorityLabel);
-    meta_text += L": ";
-    meta_text += priority_label(s->priority);
-    meta_text += L"      ";
-    meta_text += I18n::tr(StrKey::DetailLimitLabel);
-    meta_text += L": ";
+    text.assign(I18n::tr(StrKey::DetailConnsLabel));
+    text += L": ";
+    text += std::to_wstring(s->active_connections);
+    text += L"/";
+    text += std::to_wstring(s->connections);
+    text += L"      ";
+    text += I18n::tr(StrKey::DetailResumeLabel);
+    text += L": ";
+    text += I18n::tr(s->resumable ? StrKey::DetailYes : StrKey::DetailNo);
+    text += L"      ";
+    text += I18n::tr(StrKey::DetailPriorityLabel);
+    text += L": ";
+    text += priority_label(s->priority);
+    text += L"      ";
+    text += I18n::tr(StrKey::DetailLimitLabel);
+    text += L": ";
     if (s->speed_limit > 0) {
-        meta_text += human_size_w(s->speed_limit) + L"/s";
+        append_human_size(text, s->speed_limit);
+        text += L"/s";
     } else {
-        meta_text += I18n::tr(StrKey::DetailUnlimited);
+        text += I18n::tr(StrKey::DetailUnlimited);
     }
     // The meta static is as wide as its text; re-place just that line, not the window.
-    if (set_text_if_changed(detail_meta_, meta_text)) place_detail_meta();
+    if (set_text_if_changed(detail_meta_, text)) place_detail_meta();
     detail_has_error_ = s->error.has_value() && !s->error->empty();
     set_text_if_changed(detail_error_, detail_has_error_ ? utf8_to_wide(*s->error) : std::wstring());
 
-    std::wstring verify_text(verify_label(s->verification));
+    text.assign(verify_label(s->verification));
     if (s->verification && s->verification->algo) {
-        verify_text += L"      " + utf8_to_wide(std::string(dlcore::algo_name(*s->verification->algo)));
+        text += L"      ";
+        append_ascii(text, dlcore::algo_name(*s->verification->algo));
     }
     if (s->verification && !s->verification->source.empty()) {
-        verify_text += L"      " + utf8_to_wide(s->verification->source);
+        text += L"      ";
+        text += utf8_to_wide(s->verification->source);
     }
     const COLORREF prev_verify_color = detail_verify_color_;
     detail_verify_color_ = s->verification ? theme::verify_color(s->verification->state)
@@ -116,7 +144,7 @@ void MainWindow::update_detail_panel() {
         s->verification->state != dlcore::VerifyState::Failed) {
         detail_verify_color_ = theme::kTextBody;
     }
-    if (!set_text_if_changed(detail_verify_, verify_text) && prev_verify_color != detail_verify_color_) {
+    if (!set_text_if_changed(detail_verify_, text) && prev_verify_color != detail_verify_color_) {
         InvalidateRect(detail_verify_, nullptr, FALSE);
     }
 
@@ -155,9 +183,11 @@ void MainWindow::update_status_bar(std::size_t active_count, double total_speed_
     if (set_text_if_changed(status_text_, line)) place_status_text();
     set_text_if_changed(status_hint_, I18n::tr(StrKey::StatusDblClickHint));
 
-    set_text_if_changed(
-        speed_label_,
-        L"↓ " + human_size_w(static_cast<std::uint64_t>(std::max(0.0, total_speed_bps))) + L"/s");
+    std::wstring& text = text_scratch_;
+    text.assign(L"↓ ");
+    append_human_size(text, static_cast<std::uint64_t>(std::max(0.0, total_speed_bps)));
+    text += L"/s";
+    set_text_if_changed(speed_label_, text);
 }
 
 }  // namespace dl::ui

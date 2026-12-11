@@ -314,6 +314,7 @@ private:
     bool preview_check_valid_{false};
     bool preview_exists_{false};
     std::unordered_map<HWND, std::wstring> text_cache_;
+    std::wstring text_scratch_;  // reused by the per-refresh text builders (details, status)
     RECT detail_meta_row_{};  // line holding the detail meta and error statics
     int status_buttons_left_{0};
 };
