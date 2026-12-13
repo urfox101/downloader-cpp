@@ -11,7 +11,7 @@ A fast Windows download manager written in C++20, with a native desktop app, a c
 
 - **Segmented HTTP/HTTPS downloads** with resume, up to 32 connections per task, fallback mirrors, per-task and global speed limits, and MD5/SHA-1/SHA-256/SHA-512/BLAKE2b verification.
 - **GitHub repositories:** paste a repository, branch or tag URL to download the project's source ZIP.
-- **Site support** for YouTube, X and Facebook Reels links.
+- **Site support** for YouTube (up to 1080p; the separate video and audio streams are muxed into one MP4 in process), X and Facebook Reels links.
 - **Desktop app:** category sidebar, search, rounded progress bars, a segment bar for each connection, an always-on-top compact window, a tray icon, drag and drop, clipboard watching, JSON queue import and export, and English and Traditional Chinese.
 - **Remote control API:** a token-protected local HTTP API and the `dlxctl` client for adding, waiting on and managing downloads from scripts.
 - **Modules:** opt-in external resolver and hook programs. Each module must be approved and is pinned to the SHA-256 of its manifest.
