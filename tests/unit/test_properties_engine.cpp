@@ -415,129 +415,257 @@ Result<HttpResponse> serve_ranged(const HttpRequest& req, const std::string& dat
         206, {{"content-range", content_range(rr->first, end, data.size())}}, data.substr(rr->first, end - rr->first + 1)));
 }
 
+// An X post whose video has 1080p, 720p and HLS variants, each served as `Mode` says.
+struct XServer {
+    enum class Mode { Ok, NotFound, BreaksMidway };
+    Mode p1080 = Mode::Ok, p720 = Mode::Ok, hls = Mode::Ok;
+    bool pause_on_1080p = false;  // the stop arrives while 1080p fails
+
+    static constexpr std::string_view kApi =
+        R"({"text":"Fallback clip","mediaDetails":[{"type":"video","video_info":{"variants":[)"
+        R"({"bitrate":2176000,"content_type":"video/mp4","url":"https://video.twimg.com/v/vid/1280x720/b.mp4"},)"
+        R"({"content_type":"application/x-mpegURL","url":"https://video.twimg.com/v/pl/c.m3u8"},)"
+        R"({"bitrate":10368000,"content_type":"video/mp4","url":"https://video.twimg.com/v/vid/1920x1080/a.mp4"}]}}]})";
+    const std::string big = payload(3000);   // 1080p
+    const std::string small = std::string(1000, 'B');  // 720p
+    const std::string playlist = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nv.m3u8\n";
+};
+
+struct XRun {
+    Outcome outcome{Outcome::Failed};
+    std::vector<std::string> notes;
+    std::vector<std::string> urls;
+    std::size_t asked(std::string_view suffix) const {
+        return static_cast<std::size_t>(std::count_if(
+            urls.begin(), urls.end(), [&](const std::string& u) { return u.ends_with(suffix); }));
+    }
+};
+
+// Runs `task` (an X status link) once against `srv`. `on_notice`, when given, runs for each
+// fallback notice with the task's mutex and stop source, as a Manager would see them.
+XRun run_x(Task& task, const XServer& srv, std::uint32_t retries = 0,
+           std::function<void(Task&, std::mutex&, std::stop_source&)> on_notice = {}) {
+    std::stop_source ss;
+    auto broken = std::make_shared<std::atomic<int>>(0);
+    auto media = [broken](const HttpRequest& req, XServer::Mode mode, const std::string& data) -> Result<HttpResponse> {
+        if (mode == XServer::Mode::NotFound) return Result<HttpResponse>::ok(make_response(404, {}, ""));
+        const auto rr = requested_range(req);
+        if (mode == XServer::Mode::BreaksMidway && rr && !(rr->first == 0 && rr->second == 0)) {
+            // The first ranged GET sends 40% of the bytes, every later one fails.
+            if (broken->fetch_add(1) > 0) return Result<HttpResponse>::ok(make_response(500, {}, ""));
+            const std::uint64_t end = std::min<std::uint64_t>(rr->second, data.size() - 1);
+            return Result<HttpResponse>::ok(make_response(
+                206, {{"content-range", content_range(rr->first, end, data.size())}},
+                data.substr(rr->first, data.size() * 2 / 5)));
+        }
+        return serve_ranged(req, data);
+    };
+    auto http = std::make_shared<FakeHttp>([&](const HttpRequest& req, std::stop_token) -> Result<HttpResponse> {
+        if (req.url.starts_with("https://cdn.syndication.twimg.com/")) {
+            return Result<HttpResponse>::ok(make_response(200, {}, std::string(XServer::kApi)));
+        }
+        if (req.url.ends_with("/a.mp4")) {
+            if (srv.pause_on_1080p) {
+                ss.request_stop();
+                return Result<HttpResponse>::ok(make_response(404, {}, ""));
+            }
+            return media(req, srv.p1080, srv.big);
+        }
+        if (req.url.ends_with("/b.mp4")) return media(req, srv.p720, srv.small);
+        if (req.url.ends_with("/c.m3u8")) return media(req, srv.hls, srv.playlist);
+        return Result<HttpResponse>::ok(make_response(404, {}, ""));
+    });
+    XRun r;
+    std::mutex mu;
+    EngineCtx ctx;
+    ctx.http = http;
+    ctx.retries = retries;
+    ctx.auto_verify = false;
+    ctx.stop = ss.get_token();
+    ctx.on_notice = [&](const std::string& note) {
+        r.notes.push_back(note);
+        if (on_notice) on_notice(task, mu, ss);
+    };
+    r.outcome = download_task(task, mu, ctx);
+    for (const auto& q : http->requests()) r.urls.push_back(q.url);
+    return r;
+}
+
+Task x_task(const std::filesystem::path& dir) {
+    Task task;
+    task.id = 1;
+    task.url = "https://x.com/someone/status/1234567890123456789";
+    task.dir = dir;
+    task.connections = 1;
+    std::filesystem::create_directories(dir);
+    return task;
+}
+
+using XMode = XServer::Mode;
+
 // REGRESSION (engine.cpp X downloads): only the best variant was tried, so a post whose
 // 1080p file failed could not be downloaded at all. The variants are now tried best first:
 // a fetch failure moves on to the next one, starting over in a clean part file; a pause or a
 // local error stops at once; when every variant fails, the last error is reported.
 void test_x_variant_fallback(const std::filesystem::path& tmp) {
-    const std::string api = R"({"text":"Fallback clip","mediaDetails":[{"type":"video","video_info":{"variants":[)"
-        R"({"bitrate":2176000,"content_type":"video/mp4","url":"https://video.twimg.com/v/vid/1280x720/b.mp4"},)"
-        R"({"content_type":"application/x-mpegURL","url":"https://video.twimg.com/v/pl/c.m3u8"},)"
-        R"({"bitrate":10368000,"content_type":"video/mp4","url":"https://video.twimg.com/v/vid/1920x1080/a.mp4"}]}}]})";
-    const std::string big = payload(3000);               // 1080p
-    const std::string small(1000, 'B');                  // 720p
-    const std::string playlist = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nv.m3u8\n";
-    enum class Mode { Ok, NotFound, BreaksMidway };
-    struct Case {
-        const char* name;
-        Mode p1080, p720, hls;
-        bool existing_file;  // with ConflictPolicy::Skip: a local error
-        bool pause_on_1080p;
-    };
-    struct XRun {
-        Outcome outcome;
-        Task task;
-        std::vector<std::string> notes;
-        std::vector<std::string> urls;
-    };
-    auto run = [&](const Case& c) {
-        const auto dir = tmp / (std::string("x-") + c.name);
-        std::filesystem::create_directories(dir);
-        if (c.existing_file) std::ofstream(dir / "Fallback clip.mp4") << "mine";
-        std::stop_source ss;
-        auto broken = std::make_shared<std::atomic<int>>(0);
-        auto media = [&, broken](const HttpRequest& req, Mode mode, const std::string& data) -> Result<HttpResponse> {
-            if (mode == Mode::NotFound) return Result<HttpResponse>::ok(make_response(404, {}, ""));
-            const auto rr = requested_range(req);
-            if (mode == Mode::BreaksMidway && rr && !(rr->first == 0 && rr->second == 0)) {
-                // The first ranged GET sends 40% of the bytes, every later one fails.
-                if (broken->fetch_add(1) > 0) return Result<HttpResponse>::ok(make_response(500, {}, ""));
-                const std::uint64_t end = std::min<std::uint64_t>(rr->second, data.size() - 1);
-                return Result<HttpResponse>::ok(make_response(
-                    206, {{"content-range", content_range(rr->first, end, data.size())}},
-                    data.substr(rr->first, data.size() * 2 / 5)));
-            }
-            return serve_ranged(req, data);
-        };
-        auto http = std::make_shared<FakeHttp>([&](const HttpRequest& req, std::stop_token) -> Result<HttpResponse> {
-            if (req.url.starts_with("https://cdn.syndication.twimg.com/")) {
-                return Result<HttpResponse>::ok(make_response(200, {}, api));
-            }
-            if (req.url.ends_with("/a.mp4")) {
-                if (c.pause_on_1080p) {
-                    ss.request_stop();
-                    return Result<HttpResponse>::ok(make_response(404, {}, ""));
-                }
-                return media(req, c.p1080, big);
-            }
-            if (req.url.ends_with("/b.mp4")) return media(req, c.p720, small);
-            if (req.url.ends_with("/c.m3u8")) return media(req, c.hls, playlist);
-            return Result<HttpResponse>::ok(make_response(404, {}, ""));
-        });
-        XRun r;
-        r.task.id = 1;
-        r.task.url = "https://x.com/someone/status/1234567890123456789";
-        r.task.dir = dir;
-        r.task.connections = 1;
-        if (c.existing_file) r.task.conflict = ConflictPolicy::Skip;
-        std::mutex mu;
-        EngineCtx ctx;
-        ctx.http = http;
-        ctx.retries = 0;
-        ctx.auto_verify = false;
-        ctx.stop = ss.get_token();
-        ctx.on_notice = [&](const std::string& note) { r.notes.push_back(note); };
-        r.outcome = download_task(r.task, mu, ctx);
-        for (const auto& q : http->requests()) r.urls.push_back(q.url);
-        return r;
-    };
-    auto asked = [](const XRun& r, std::string_view suffix) {
-        return std::any_of(r.urls.begin(), r.urls.end(), [&](const std::string& u) { return u.ends_with(suffix); });
-    };
-
+    const XServer data;
     // 1080p breaks after 1200 of 3000 bytes: 720p is fetched into the same, truncated part file.
     {
-        const auto r = run({"midway", Mode::BreaksMidway, Mode::Ok, Mode::Ok, false, false});
-        PT_CHECK_MSG(r.outcome == Outcome::Completed, "midway: " << r.task.error.value_or(""));
-        PT_CHECK(r.task.final_path().filename() == "Fallback clip.mp4");
-        PT_CHECK_MSG(read_file(r.task.final_path()) == small, "midway: the 720p file holds stale 1080p bytes");
-        PT_CHECK(r.task.total == small.size() && r.task.category == Category::Video);
+        Task task = x_task(tmp / "x-midway");
+        XServer srv;
+        srv.p1080 = XMode::BreaksMidway;
+        const auto r = run_x(task, srv);
+        PT_CHECK_MSG(r.outcome == Outcome::Completed, "midway: " << task.error.value_or(""));
+        PT_CHECK(task.final_path().filename() == "Fallback clip.mp4");
+        PT_CHECK_MSG(read_file(task.final_path()) == data.small, "midway: the 720p file holds stale 1080p bytes");
+        PT_CHECK(task.total == data.small.size() && task.category == Category::Video);
         PT_CHECK_MSG((r.notes == std::vector<std::string>{"X: 1080p failed (http 500 Error); trying 720p"}),
                      "notes: " << r.notes.size());
-        PT_CHECK(!r.notes.empty() && std::find(r.task.log.begin(), r.task.log.end(), r.notes.front()) != r.task.log.end());
-        PT_CHECK(!asked(r, "/c.m3u8"));
+        PT_CHECK(!r.notes.empty() && std::find(task.log.begin(), task.log.end(), r.notes.front()) != task.log.end());
+        PT_CHECK(r.asked("/c.m3u8") == 0);
     }
     // Every MP4 fails: the playlist is saved under its own name, and the MP4 part file is gone.
     {
-        const auto r = run({"hls", Mode::NotFound, Mode::BreaksMidway, Mode::Ok, false, false});
-        PT_CHECK_MSG(r.outcome == Outcome::Completed, "hls: " << r.task.error.value_or(""));
-        PT_CHECK(r.task.final_path().filename() == "Fallback clip.m3u8" && read_file(r.task.final_path()) == playlist);
-        PT_CHECK(r.task.category == Category::Video);
-        PT_CHECK(!std::filesystem::exists(r.task.dir / "Fallback clip.mp4.part") &&
-                 !std::filesystem::exists(r.task.dir / "Fallback clip.mp4"));
+        Task task = x_task(tmp / "x-hls");
+        XServer srv;
+        srv.p1080 = XMode::NotFound;
+        srv.p720 = XMode::BreaksMidway;
+        const auto r = run_x(task, srv);
+        PT_CHECK_MSG(r.outcome == Outcome::Completed, "hls: " << task.error.value_or(""));
+        PT_CHECK(task.final_path().filename() == "Fallback clip.m3u8" && read_file(task.final_path()) == data.playlist);
+        PT_CHECK(task.category == Category::Video);
+        PT_CHECK(!std::filesystem::exists(task.dir / "Fallback clip.mp4.part") &&
+                 !std::filesystem::exists(task.dir / "Fallback clip.mp4"));
         PT_CHECK_MSG((r.notes == std::vector<std::string>{"X: 1080p failed (http 404 Error); trying 720p",
                                                           "X: 720p failed (http 500 Error); trying HLS"}),
                      "notes: " << r.notes.size());
     }
     // Every variant fails: the last error is the task's.
     {
-        const auto r = run({"all", Mode::NotFound, Mode::NotFound, Mode::NotFound, false, false});
-        PT_CHECK(r.outcome == Outcome::Failed && r.task.status == Status::Error);
-        PT_CHECK_MSG(r.task.error == "http 404 Error", r.task.error.value_or("<none>"));
-        PT_CHECK(r.notes.size() == 2 && asked(r, "/a.mp4") && asked(r, "/b.mp4") && asked(r, "/c.m3u8"));
+        Task task = x_task(tmp / "x-all");
+        XServer srv;
+        srv.p1080 = srv.p720 = srv.hls = XMode::NotFound;
+        const auto r = run_x(task, srv);
+        PT_CHECK(r.outcome == Outcome::Failed && task.status == Status::Error);
+        PT_CHECK_MSG(task.error == "http 404 Error", task.error.value_or("<none>"));
+        PT_CHECK(r.notes.size() == 2 && r.asked("/a.mp4") && r.asked("/b.mp4") && r.asked("/c.m3u8"));
     }
     // A local error (the file exists and the policy is Skip) is not tried again with 720p.
     {
-        const auto r = run({"exists", Mode::Ok, Mode::Ok, Mode::Ok, true, false});
-        PT_CHECK(r.outcome == Outcome::Failed && r.task.error && r.task.error->starts_with("file exists:"));
-        PT_CHECK(r.notes.empty() && !asked(r, "/b.mp4") && !asked(r, "/c.m3u8"));
+        Task task = x_task(tmp / "x-exists");
+        std::ofstream(task.dir / "Fallback clip.mp4") << "mine";
+        task.conflict = ConflictPolicy::Skip;
+        const auto r = run_x(task, XServer{});
+        PT_CHECK(r.outcome == Outcome::Failed && task.error && task.error->starts_with("file exists:"));
+        PT_CHECK(r.notes.empty() && !r.asked("/b.mp4") && !r.asked("/c.m3u8"));
     }
     // A pause while 1080p fails ends the run: no other variant is asked for.
     {
-        const auto r = run({"pause", Mode::Ok, Mode::Ok, Mode::Ok, false, true});
-        PT_CHECK(r.outcome == Outcome::Paused && r.task.status == Status::Paused);
-        PT_CHECK(r.notes.empty() && !asked(r, "/b.mp4") && !asked(r, "/c.m3u8"));
+        Task task = x_task(tmp / "x-pause");
+        XServer srv;
+        srv.pause_on_1080p = true;
+        const auto r = run_x(task, srv);
+        PT_CHECK(r.outcome == Outcome::Paused && task.status == Status::Paused);
+        PT_CHECK(r.notes.empty() && !r.asked("/b.mp4") && !r.asked("/c.m3u8"));
     }
+}
+
+// REGRESSION (engine.cpp download_x_variants): a run that fell back to the playlist left the
+// task named "Fallback clip.m3u8", and the name was only fixed when a later variant of the
+// same run changed type. Started again (Manager::start and dlx's state file keep the name),
+// the run began with 1080p and wrote the MP4 into "Fallback clip.m3u8". Every attempt now
+// gives a name this resolution chose the type of its variant.
+void test_x_restart_after_playlist_fallback(const std::filesystem::path& tmp) {
+    const XServer data;
+    Task task = x_task(tmp / "x-restart");
+    XServer first;
+    first.p1080 = first.p720 = XMode::NotFound;
+    first.hls = XMode::BreaksMidway;
+    const auto r1 = run_x(task, first);
+    PT_CHECK_MSG(r1.outcome == Outcome::Failed && task.suggested_name == "Fallback clip.m3u8" &&
+                 task.file_name == "Fallback clip.m3u8",
+                 "first run: " << task.suggested_name.value_or("<none>") << " / " << task.file_name);
+    PT_CHECK(std::filesystem::exists(task.dir / "Fallback clip.m3u8.part"));
+
+    // What Manager::start keeps: the task as the failed run left it, queued again.
+    task.status = Status::Queued;
+    const auto r2 = run_x(task, XServer{});
+    PT_CHECK_MSG(r2.outcome == Outcome::Completed, "second run: " << task.error.value_or(""));
+    PT_CHECK_MSG(task.final_path().filename() == "Fallback clip.mp4", "saved as " << task.final_path().filename().string());
+    PT_CHECK(read_file(task.final_path()) == data.big);
+    PT_CHECK(!std::filesystem::exists(task.dir / "Fallback clip.m3u8") &&
+             !std::filesystem::exists(task.dir / "Fallback clip.m3u8.part"));
+}
+
+// A name the user chose (dlx --out clip.mp4) is never given a playlist: the HLS variant is
+// skipped, so when every MP4 fails the run fails with the last MP4's error.
+void test_x_fixed_name_skips_playlist(const std::filesystem::path& tmp) {
+    Task task = x_task(tmp / "x-fixed");
+    task.suggested_name = "mine.mp4";
+    XServer srv;
+    srv.p1080 = srv.p720 = XMode::NotFound;
+    const auto r = run_x(task, srv);
+    PT_CHECK(r.outcome == Outcome::Failed && task.status == Status::Error);
+    PT_CHECK_MSG(task.error == "http 404 Error", task.error.value_or("<none>"));
+    PT_CHECK(r.asked("/c.m3u8") == 0 && r.asked("/b.mp4") > 0);
+    PT_CHECK(!std::filesystem::exists(task.dir / "mine.mp4"));
+    PT_CHECK(std::any_of(task.log.begin(), task.log.end(),
+                         [](const std::string& l) { return l.starts_with("X: HLS skipped"); }));
+    PT_CHECK(r.notes == std::vector<std::string>{"X: 1080p failed (http 404 Error); trying 720p"});
+}
+
+// REGRESSION (engine.cpp transfer): a variant's failure set Status::Error before the next
+// variant was tried, so for a moment the task looked failed (dlxctl wait returned) and a
+// pause in that moment was ignored (Manager::pause acts on Downloading only). Until the last
+// variant, the task now stays Downloading without an error, and a pause there ends the run.
+void test_x_no_error_between_variants(const std::filesystem::path& tmp) {
+    {
+        Task task = x_task(tmp / "x-between");
+        XServer srv;
+        srv.p1080 = XMode::NotFound;
+        std::vector<std::pair<Status, bool>> seen;
+        const auto r = run_x(task, srv, 0, [&](Task& t, std::mutex& mu, std::stop_source&) {
+            std::lock_guard lock(mu);
+            seen.emplace_back(t.status, t.error.has_value());
+        });
+        PT_CHECK(r.outcome == Outcome::Completed);
+        PT_CHECK_MSG(seen.size() == 1 && seen[0].first == Status::Downloading && !seen[0].second,
+                     "between variants: status " << (seen.empty() ? -1 : static_cast<int>(seen[0].first))
+                                                 << (seen.empty() || !seen[0].second ? "" : " with an error"));
+    }
+    {
+        Task task = x_task(tmp / "x-pause-between");
+        XServer srv;
+        srv.p1080 = XMode::NotFound;
+        const auto r = run_x(task, srv, 0, [](Task& t, std::mutex& mu, std::stop_source& ss) {
+            // What Manager::pause does.
+            std::lock_guard lock(mu);
+            if (t.status == Status::Downloading || t.status == Status::Verifying) {
+                ss.request_stop();
+                t.status = Status::Paused;
+            }
+        });
+        PT_CHECK_MSG(r.outcome == Outcome::Paused && task.status == Status::Paused,
+                     "outcome " << static_cast<int>(r.outcome) << ", status " << static_cast<int>(task.status));
+        PT_CHECK(r.asked("/b.mp4") == 0 && r.asked("/c.m3u8") == 0);
+    }
+}
+
+// The first variant is retried as any download is; a later one at most once, and a 404 not
+// at all, so a post whose files are all gone fails in seconds rather than in minutes.
+void test_x_later_variants_retry_less(const std::filesystem::path& tmp) {
+    Task task = x_task(tmp / "x-retries");
+    XServer srv;
+    srv.p1080 = srv.p720 = XMode::NotFound;
+    srv.hls = XMode::BreaksMidway;
+    const auto r = run_x(task, srv, 2);
+    PT_CHECK(r.outcome == Outcome::Failed);
+    // 1080p: 1 + 2 probes. 720p: one probe. HLS: a probe, the first GET (40%), then the
+    // rest asked once more after one retry.
+    PT_CHECK_MSG(r.asked("/a.mp4") == 3, "1080p requests: " << r.asked("/a.mp4"));
+    PT_CHECK_MSG(r.asked("/b.mp4") == 1, "720p requests: " << r.asked("/b.mp4"));
+    PT_CHECK_MSG(r.asked("/c.m3u8") == 4, "HLS requests: " << r.asked("/c.m3u8"));
+    PT_CHECK_MSG(task.error == "http 500 Error", task.error.value_or("<none>"));
 }
 
 // The native clients refuse a request whose header values contain CR, LF or NUL (they are
@@ -774,6 +902,10 @@ int main(int argc, char** argv) {
     s.test("x.card_untrusted_host_rejected", test_x_card_untrusted_host_rejected);
     s.test("x.card_invalid_json_has_no_video", test_x_card_invalid_json);
     s.isolated("engine.x_variant_fallback", 60000, [&] { test_x_variant_fallback(tmp.path()); });
+    s.isolated("engine.x_restart_after_playlist_fallback", 60000, [&] { test_x_restart_after_playlist_fallback(tmp.path()); });
+    s.isolated("engine.x_fixed_name_skips_playlist", 60000, [&] { test_x_fixed_name_skips_playlist(tmp.path()); });
+    s.isolated("engine.x_no_error_between_variants", 60000, [&] { test_x_no_error_between_variants(tmp.path()); });
+    s.isolated("engine.x_later_variants_retry_less", 60000, [&] { test_x_later_variants_retry_less(tmp.path()); });
     s.test("http.client_refuses_header_injection", test_http_client_refuses_header_injection);
     s.test("manager.try_add_rejects_header_injection", [&] { test_manager_rejects_header_injection(tmp.path()); });
     s.test("manager.concurrent_adds_unique_ids", [&] { test_manager_concurrent_adds_unique_ids(tmp.path()); });
