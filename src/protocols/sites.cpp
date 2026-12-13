@@ -669,6 +669,150 @@ Result<YouTubeResolved> resolve_youtube(
         "YouTube: no fully downloadable stream (clients tried: VISIONOS, IOS_PRODUCER, ANDROID_VR)");
 }
 
+namespace {
+
+// A video.twimg.com path names the frame size ("/vid/avc1/1280x720/x.mp4"); the label is
+// its shorter side, so a vertical 720x1280 is "720p" too.
+std::string x_variant_label(std::string_view url, std::uint64_t bitrate, bool is_hls) {
+    if (is_hls) return "HLS";
+    if (const auto parsed = parse_url(url)) {
+        for (const auto seg : split_path(parsed->path)) {
+            const auto x = seg.find('x');
+            if (x == std::string_view::npos) continue;
+            std::uint32_t w = 0;
+            std::uint32_t h = 0;
+            const auto [wp, wec] = std::from_chars(seg.data(), seg.data() + x, w);
+            const auto [hp, hec] = std::from_chars(seg.data() + x + 1, seg.data() + seg.size(), h);
+            if (wec == std::errc() && wp == seg.data() + x && hec == std::errc() &&
+                hp == seg.data() + seg.size() && w > 0 && h > 0) {
+                return std::to_string(std::min(w, h)) + "p";
+            }
+        }
+    }
+    if (bitrate > 0) return std::to_string(bitrate / 1000) + " kbps";
+    return "MP4";
+}
+
+// A unified card is advertiser-built, and its other objects carry arbitrary destination
+// URLs: only media on X's own video CDN is taken from it.
+bool x_card_media_trusted(std::string_view url) {
+    const auto parsed = parse_url(url);
+    return parsed && parsed->scheme == "https" && parsed->userinfo.empty() && !parsed->port &&
+           (parsed->host == "twimg.com" || parsed->host.ends_with(".twimg.com"));
+}
+
+// The variants of one media item.
+struct XItem {
+    std::vector<XVariant> mp4;
+    std::vector<XVariant> hls;
+};
+
+XItem x_item(const json::Array& vars, bool from_card) {
+    XItem item;
+    for (const auto& v : vars) {
+        if (!v.is_object()) continue;
+        const auto* src = v.get("src") ? v.get("src") : v.get("url");
+        const auto* ct = v.get("type") ? v.get("type") : v.get("content_type");
+        if (!src || !src->as_string() || src->as_string()->empty() || !ct || !ct->as_string()) {
+            continue;
+        }
+        const std::string link(*src->as_string());
+        if (from_card && !x_card_media_trusted(link)) continue;
+        const std::string low_ct = to_lower_ascii(*ct->as_string());
+        const std::uint64_t br = parse_u64_field(v.get("bitrate")).value_or(0);
+        if (low_ct.find("video/mp4") != std::string::npos) {
+            item.mp4.push_back(XVariant{link, x_variant_label(link, br, false), br, false});
+        } else if (low_ct.find("mpegurl") != std::string::npos) {
+            item.hls.push_back(XVariant{link, x_variant_label(link, 0, true), 0, true});
+        }
+    }
+    return item;
+}
+
+void x_add_item(const json::Value* vars, bool from_card, std::vector<XItem>& items) {
+    if (vars && vars->as_array()) items.push_back(x_item(*vars->as_array(), from_card));
+}
+
+// The media of an ad's unified card: binding_values.unified_card.string_value holds a JSON
+// document whose media_entities map media keys to media objects with video_info. Its
+// "components" (component_objects of type "media", data.id = media key) give the order
+// shown; entities no component names follow in key order.
+void x_card_items(const json::Value& tweet, std::vector<XItem>& items) {
+    const auto* card = tweet.get("card");
+    const auto* bindings = card ? card->get("binding_values") : nullptr;
+    const auto* unified = bindings ? bindings->get("unified_card") : nullptr;
+    const auto* text = unified ? unified->get("string_value") : nullptr;
+    if (!text || !text->as_string()) return;
+    const auto doc = json::parse(*text->as_string());
+    if (!doc || !doc.value->is_object()) return;
+    const auto* entities = doc.value->get("media_entities");
+    if (!entities || !entities->as_object()) return;
+
+    std::vector<const json::Value*> order;
+    auto add = [&](const json::Value* media) {
+        if (media && media->is_object() && std::find(order.begin(), order.end(), media) == order.end()) {
+            order.push_back(media);
+        }
+    };
+    const auto* components = doc.value->get("components");
+    const auto* objects = doc.value->get("component_objects");
+    if (components && components->as_array() && objects && objects->is_object()) {
+        for (const auto& name : *components->as_array()) {
+            if (!name.as_string()) continue;
+            const auto* obj = objects->get(*name.as_string());
+            const auto* type = obj ? obj->get("type") : nullptr;
+            if (!type || type->as_string() != "media") continue;
+            const auto* data = obj->get("data");
+            const auto* id = data ? data->get("id") : nullptr;
+            if (id && id->as_string()) add(entities->get(*id->as_string()));
+        }
+    }
+    for (const auto& [key, media] : *entities->as_object()) add(&media);
+
+    for (const auto* media : order) {
+        if (const auto* vi = media->get("video_info"); vi && vi->is_object()) {
+            x_add_item(vi->get("variants"), true, items);
+        }
+    }
+}
+
+// The variants of a tweet's first video, best first; empty when it has none. An item with
+// an MP4 is preferred to one that offers only a playlist.
+std::vector<XVariant> x_tweet_variants(const json::Value& tweet) {
+    std::vector<XItem> items;
+    if (const auto* vid = tweet.get("video"); vid && vid->is_object()) {
+        x_add_item(vid->get("variants"), false, items);
+    }
+    if (const auto* mds = tweet.get("mediaDetails"); mds && mds->as_array()) {
+        for (const auto& md : *mds->as_array()) {
+            if (const auto* vi = md.get("video_info"); vi && vi->is_object()) {
+                x_add_item(vi->get("variants"), false, items);
+            }
+        }
+    }
+    x_card_items(tweet, items);
+
+    auto chosen = std::find_if(items.begin(), items.end(), [](const XItem& i) { return !i.mp4.empty(); });
+    if (chosen == items.end()) {
+        chosen = std::find_if(items.begin(), items.end(), [](const XItem& i) { return !i.hls.empty(); });
+    }
+    if (chosen == items.end()) return {};
+
+    std::stable_sort(chosen->mp4.begin(), chosen->mp4.end(), [](const XVariant& a, const XVariant& b) {
+        return a.bitrate > b.bitrate;  // 0 (no bitrate) sorts last
+    });
+    std::vector<XVariant> out;
+    for (auto* list : {&chosen->mp4, &chosen->hls}) {
+        for (auto& v : *list) {
+            const bool seen = std::any_of(out.begin(), out.end(), [&](const XVariant& o) { return o.url == v.url; });
+            if (!seen) out.push_back(std::move(v));
+        }
+    }
+    return out;
+}
+
+}  // namespace
+
 Result<XResolved> resolve_x(
     IHttpClient& http,
     std::string_view url,
@@ -713,49 +857,21 @@ Result<XResolved> resolve_x(
         if (!first_line.empty()) title = sanitize_filename(first_line);
     }
 
-    std::optional<XResolved> best_mp4;
-    std::optional<XResolved> best_hls;
-
-    auto inspect_variants = [&](const json::Array& vars) {
-        for (const auto& v : vars) {
-            if (!v.is_object()) continue;
-            const auto* src = v.get("src") ? v.get("src") : v.get("url");
-            const auto* ct = v.get("type") ? v.get("type") : v.get("content_type");
-            if (!src || !src->as_string() || !ct || !ct->as_string()) continue;
-            const std::string low_ct = to_lower_ascii(*ct->as_string());
-            const std::uint64_t br = parse_u64_field(v.get("bitrate")).value_or(0);
-            if (low_ct.find("video/mp4") != std::string::npos) {
-                if (!best_mp4 || br > best_mp4->bitrate) {
-                    best_mp4 = XResolved{std::string(*src->as_string()), title, br, false};
-                }
-            } else if (low_ct.find("mpegurl") != std::string::npos) {
-                if (!best_hls) {
-                    best_hls = XResolved{std::string(*src->as_string()), title, 0, true};
-                }
-            }
-        }
-    };
-
-    if (const auto* vid = parsed.value->get("video"); vid && vid->is_object()) {
-        if (const auto* vars = vid->get("variants"); vars && vars->as_array()) {
-            inspect_variants(*vars->as_array());
+    auto variants = x_tweet_variants(*parsed.value);
+    if (variants.empty()) {
+        if (const auto* quoted = parsed.value->get("quoted_tweet"); quoted && quoted->is_object()) {
+            variants = x_tweet_variants(*quoted);
         }
     }
-    if (!best_mp4) {
-        if (const auto* mds = parsed.value->get("mediaDetails"); mds && mds->as_array()) {
-            for (const auto& md : *mds->as_array()) {
-                if (const auto* vi = md.get("video_info"); vi && vi->is_object()) {
-                    if (const auto* vars = vi->get("variants"); vars && vars->as_array()) {
-                        inspect_variants(*vars->as_array());
-                    }
-                }
-            }
-        }
-    }
+    if (variants.empty()) return Result<XResolved>::err("x: tweet has no video");
 
-    if (best_mp4) return Result<XResolved>::ok(std::move(*best_mp4));
-    if (best_hls) return Result<XResolved>::ok(std::move(*best_hls));
-    return Result<XResolved>::err("x: tweet has no video");
+    XResolved out;
+    out.url = variants.front().url;
+    out.title = std::move(title);
+    out.bitrate = variants.front().bitrate;
+    out.is_hls = variants.front().is_hls;
+    out.variants = std::move(variants);
+    return Result<XResolved>::ok(std::move(out));
 }
 
 
