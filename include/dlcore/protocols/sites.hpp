@@ -8,6 +8,7 @@
 #include <stop_token>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace dlcore::protocols::sites {
 
@@ -46,11 +47,23 @@ struct FacebookResolved {
     bool is_hd{false};
 };
 
+// One downloadable rendition of an X video.
+struct XVariant {
+    std::string url;
+    std::string label;  // "1080p" from the frame size in the URL, "HLS", or the bitrate
+    std::uint64_t bitrate{0};  // 0: not given
+    bool is_hls{false};
+};
+
+// `url`, `bitrate` and `is_hls` describe the best variant, variants.front().
 struct XResolved {
     std::string url;
     std::optional<std::string> title;
     std::uint64_t bitrate{0};
     bool is_hls{false};
+    // Every usable variant of the chosen video, best first: MP4 by bitrate (a variant
+    // without a bitrate after those with one), then the HLS playlist.
+    std::vector<XVariant> variants;
 };
 
 struct GitHubRepoRef {
@@ -89,6 +102,9 @@ struct GitHubRepoResolved {
     std::string_view proxy = {},
     bool probe_streams = false);
 
+// X: the syndication API's tweet-result. The first video is taken from the tweet's "video"
+// and "mediaDetails", then from the media of its unified card (ads and promoted posts),
+// then the same way from the quoted tweet. Card media must be on https://*.twimg.com.
 [[nodiscard]] Result<XResolved> resolve_x(
     IHttpClient& http,
     std::string_view url,

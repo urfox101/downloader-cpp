@@ -11,6 +11,7 @@
 #include "dlcore/ipc.hpp"
 #include "dlcore/json.hpp"
 #include "dlcore/manager.hpp"
+#include "dlcore/protocols/sites.hpp"
 #include "dlcore/settings.hpp"
 #include "dlcore/task.hpp"
 #include "dlcore/util.hpp"
@@ -286,6 +287,387 @@ void test_resolvers_use_proxy(const std::filesystem::path& tmp) {
     }
 }
 
+// ------------------------------------------------------------------------ X ---
+
+// The syndication response for an X ad (x.com/DeemosTech/status/2120192217482690735, saved
+// 2026-12), trimmed: no mediaDetails; the video is only in the unified card, a JSON document
+// inside the string binding_values.unified_card.string_value.
+constexpr std::string_view kXAdTweet = R"json({"__typename":"Tweet","id_str":"2120192217482690735","text":"\ud83d\ude80 Introducing HYPER3D Rigging.\n\nRigging, now prompt-editable.\n","user":{"name":"Hyper3D by Deemos","screen_name":"DeemosTech"},"card":{"name":"unified_card","url":"card://2120192212990566403","binding_values":{"unified_card":{"string_value":"{\"type\":\"video_website\",\"component_objects\":{\"details_1\":{\"type\":\"details\",\"data\":{\"title\":{\"content\":\"\\u200b\",\"is_rtl\":false},\"subtitle\":{\"content\":\"hyper3d.ai\",\"is_rtl\":false},\"destination\":\"browser_with_docked_media_1\"}},\"media_1\":{\"type\":\"media\",\"data\":{\"id\":\"13_2119791624872189952\",\"destination\":\"browser_with_docked_media_1\"}}},\"destination_objects\":{\"browser_with_docked_media_1\":{\"type\":\"browser_with_docked_media\",\"data\":{\"url_data\":{\"url\":\"https://hyper3d.ai\",\"vanity\":\"hyper3d.ai\"},\"media_id\":\"13_2119791624872189952\"}}},\"components\":[\"media_1\",\"details_1\"],\"media_entities\":{\"13_2119791624872189952\":{\"id_str\":\"2119791624872189952\",\"type\":\"video\",\"media_key\":\"13_2119791624872189952\",\"original_info\":{\"width\":1920,\"height\":1080},\"video_info\":{\"aspect_ratio\":[16,9],\"duration_millis\":26333,\"variants\":[{\"bitrate\":256000,\"content_type\":\"video/mp4\",\"url\":\"https://video.twimg.com/amplify_video/2119791624872189952/vid/avc1/480x270/Af0ADz5sIGuvLR6X.mp4\"},{\"bitrate\":10368000,\"content_type\":\"video/mp4\",\"url\":\"https://video.twimg.com/amplify_video/2119791624872189952/vid/avc1/1920x1080/U5lmsRTulgqwPWGk.mp4\"},{\"content_type\":\"application/x-mpegURL\",\"url\":\"https://video.twimg.com/amplify_video/2119791624872189952/pl/yWwQUSWk2YyJCYKL.m3u8?v=cfc\"},{\"bitrate\":832000,\"content_type\":\"video/mp4\",\"url\":\"https://video.twimg.com/amplify_video/2119791624872189952/vid/avc1/640x360/tpLC0Pqs-5QkOjyr.mp4\"},{\"bitrate\":2176000,\"content_type\":\"video/mp4\",\"url\":\"https://video.twimg.com/amplify_video/2119791624872189952/vid/avc1/1280x720/xr0U3XQ7kITyzwNm.mp4\"}]}}}}","type":"STRING"},"card_url":{"scribe_key":"card_url","string_value":"https://twitter.com","type":"STRING"}}}})json";
+
+// A card whose unified_card string holds `doc` (a JSON document, escaped here).
+std::string x_card(std::string_view doc) {
+    json::Object unified;
+    unified["string_value"] = std::string(doc);
+    unified["type"] = std::string("STRING");
+    json::Object bindings;
+    bindings["unified_card"] = json::Value(std::move(unified));
+    json::Object card;
+    card["name"] = std::string("unified_card");
+    card["binding_values"] = json::Value(std::move(bindings));
+    return json::dump_compact(json::Value(std::move(card)));
+}
+
+Result<protocols::sites::XResolved> resolve_x_body(std::string body) {
+    auto http = std::make_shared<FakeHttp>([body](const HttpRequest&, std::stop_token) -> Result<HttpResponse> {
+        return Result<HttpResponse>::ok(make_response(200, {}, body));
+    });
+    return protocols::sites::resolve_x(*http, "https://x.com/someone/status/1234567890123456789");
+}
+
+std::vector<std::string> x_labels(const protocols::sites::XResolved& x) {
+    std::vector<std::string> out;
+    for (const auto& v : x.variants) out.push_back(v.label);
+    return out;
+}
+
+// REGRESSION (sites.cpp resolve_x): an ad or promoted post has no mediaDetails; its video is
+// in the unified card, which was never read, so the post failed with "tweet has no video".
+// Every variant is now returned, best first, with a label from the frame size in its URL.
+void test_x_unified_card_variants() {
+    const auto x = resolve_x_body(std::string(kXAdTweet));
+    PT_CHECK_MSG(x.is_ok(), (x ? std::string() : x.error()));
+    if (!x) return;
+    const std::vector<std::string> want{"1080p", "720p", "360p", "270p", "HLS"};
+    PT_CHECK_MSG(x_labels(x.value()) == want, "labels differ");
+    const auto& v = x.value().variants;
+    PT_CHECK(v.front().url == "https://video.twimg.com/amplify_video/2119791624872189952/vid/avc1/1920x1080/U5lmsRTulgqwPWGk.mp4");
+    PT_CHECK(v.front().bitrate == 10368000 && v[1].bitrate == 2176000 && v[2].bitrate == 832000 && v[3].bitrate == 256000);
+    PT_CHECK(v.back().is_hls && v.back().url.ends_with(".m3u8?v=cfc") && v.back().bitrate == 0);
+    PT_CHECK(x.value().url == v.front().url && x.value().bitrate == 10368000 && !x.value().is_hls);
+    PT_CHECK(x.value().title && x.value().title->find("Introducing HYPER3D Rigging") != std::string::npos);
+}
+
+// The search order: the tweet's mediaDetails, then its card, then the quoted tweet's
+// mediaDetails, then the quoted tweet's card. In a card, "components" order wins over the
+// key order of media_entities, a vertical frame is labelled by its shorter side, and an MP4
+// without a bitrate sorts after those with one.
+void test_x_quoted_tweet_card() {
+    const std::string doc = R"({"components":["m_z","m_a"],"component_objects":{)"
+        R"("m_a":{"type":"media","data":{"id":"key_a"}},"m_z":{"type":"media","data":{"id":"key_z"}}},)"
+        R"("media_entities":{"key_a":{"type":"video","video_info":{"variants":[)"
+        R"({"bitrate":100,"content_type":"video/mp4","url":"https://video.twimg.com/a/vid/640x360/a.mp4"}]}},)"
+        R"("key_z":{"type":"video","video_info":{"variants":[)"
+        R"({"content_type":"video/mp4","url":"https://video.twimg.com/z/vid/320x568/c.mp4"},)"
+        R"({"content_type":"application/x-mpegURL","url":"https://video.twimg.com/z/pl/z.m3u8"},)"
+        R"({"bitrate":950000,"content_type":"video/mp4","url":"https://video.twimg.com/z/vid/720x1280/b.mp4"}]}}}})";
+    const std::string media_details =
+        R"("mediaDetails":[{"type":"video","video_info":{"variants":[{"bitrate":5,"content_type":"video/mp4","url":"https://video.twimg.com/md/vid/1280x720/m.mp4"}]}}])";
+
+    const auto quoted = resolve_x_body(R"({"text":"Look","quoted_tweet":{"text":"inner","card":)" + x_card(doc) + "}}");
+    PT_CHECK_MSG(quoted.is_ok(), (quoted ? std::string() : quoted.error()));
+    if (!quoted) return;
+    PT_CHECK_MSG((x_labels(quoted.value()) == std::vector<std::string>{"720p", "320p", "HLS"}), "quoted card labels/order");
+    PT_CHECK(quoted.value().url == "https://video.twimg.com/z/vid/720x1280/b.mp4");
+    PT_CHECK(quoted.value().title == "Look");
+
+    // The tweet's own card comes before the quoted tweet's mediaDetails.
+    const auto own_card = resolve_x_body(R"({"card":)" + x_card(doc) + R"(,"quoted_tweet":{)" + media_details + "}}");
+    PT_CHECK(own_card.is_ok() && own_card.value().url == "https://video.twimg.com/z/vid/720x1280/b.mp4");
+    // The tweet's mediaDetails come before its card.
+    const auto own_media = resolve_x_body("{" + media_details + R"(,"card":)" + x_card(doc) + "}");
+    PT_CHECK(own_media.is_ok() && own_media.value().url == "https://video.twimg.com/md/vid/1280x720/m.mp4");
+    PT_CHECK(own_media.is_ok() && x_labels(own_media.value()) == std::vector<std::string>{"720p"});
+    // The quoted tweet's mediaDetails come before its card.
+    const auto quoted_media = resolve_x_body(R"({"quoted_tweet":{)" + media_details + R"(,"card":)" + x_card(doc) + "}}");
+    PT_CHECK(quoted_media.is_ok() && quoted_media.value().url == "https://video.twimg.com/md/vid/1280x720/m.mp4");
+}
+
+// A card is built by the advertiser: media from anywhere but https://*.twimg.com is ignored.
+void test_x_card_untrusted_host_rejected() {
+    auto card_with = [](std::initializer_list<std::string_view> urls) {
+        std::string vars;
+        for (const auto u : urls) {
+            if (!vars.empty()) vars += ",";
+            vars += R"({"bitrate":1000,"content_type":"video/mp4","url":")" + std::string(u) + R"("})";
+        }
+        return R"({"media_entities":{"k":{"type":"video","video_info":{"variants":[)" + vars + "]}}}}";
+    };
+    const auto bad = resolve_x_body(R"({"card":)" + x_card(card_with({
+        "https://evil.example/vid/1920x1080/a.mp4", "http://video.twimg.com/vid/1280x720/b.mp4",
+        "https://video.twimg.com.evil.example/vid/640x360/c.mp4", "https://user@video.twimg.com/d.mp4",
+        "https://video.twimg.com:8443/e.mp4", "file:///C:/f.mp4"})) + "}");
+    PT_CHECK_MSG(!bad && bad.error() == "x: tweet has no video", (bad ? bad.value().url : bad.error()));
+    const auto mixed = resolve_x_body(R"({"card":)" + x_card(card_with({
+        "https://evil.example/vid/1920x1080/a.mp4", "https://video.twimg.com/vid/1280x720/b.mp4"})) + "}");
+    PT_CHECK(mixed.is_ok() && mixed.value().variants.size() == 1 &&
+             mixed.value().url == "https://video.twimg.com/vid/1280x720/b.mp4");
+}
+
+// A card string that is not a JSON document, or a document of the wrong shape, is no video.
+void test_x_card_invalid_json() {
+    for (const std::string& card : {x_card("{not json"), x_card(""), x_card("[1,2]"),
+                                   x_card(R"({"media_entities":[1]})"),
+                                   x_card(R"({"media_entities":{"k":{"video_info":{"variants":"x"}}}})"),
+                                   x_card(R"({"components":[7,{"a":1}],"component_objects":[],"media_entities":{"k":5}})"),
+                                   std::string(R"({"binding_values":{"unified_card":{"string_value":42}}})"),
+                                   std::string(R"({"binding_values":"x"})")}) {
+        const auto x = resolve_x_body(R"({"text":"t","card":)" + card + "}");
+        PT_CHECK_MSG(!x && x.error() == "x: tweet has no video", card << " -> " << (x ? x.value().url : x.error()));
+    }
+}
+
+// Serves `data` as a server with Range support does.
+Result<HttpResponse> serve_ranged(const HttpRequest& req, const std::string& data) {
+    const auto rr = requested_range(req);
+    if (!rr) return Result<HttpResponse>::ok(make_response(200, {}, data));
+    const std::uint64_t end = std::min<std::uint64_t>(rr->second, data.size() - 1);
+    return Result<HttpResponse>::ok(make_response(
+        206, {{"content-range", content_range(rr->first, end, data.size())}}, data.substr(rr->first, end - rr->first + 1)));
+}
+
+// An X post whose video has 1080p, 720p and HLS variants, each served as `Mode` says.
+struct XServer {
+    enum class Mode { Ok, NotFound, BreaksMidway };
+    Mode p1080 = Mode::Ok, p720 = Mode::Ok, hls = Mode::Ok;
+    bool pause_on_1080p = false;  // the stop arrives while 1080p fails
+
+    static constexpr std::string_view kApi =
+        R"({"text":"Fallback clip","mediaDetails":[{"type":"video","video_info":{"variants":[)"
+        R"({"bitrate":2176000,"content_type":"video/mp4","url":"https://video.twimg.com/v/vid/1280x720/b.mp4"},)"
+        R"({"content_type":"application/x-mpegURL","url":"https://video.twimg.com/v/pl/c.m3u8"},)"
+        R"({"bitrate":10368000,"content_type":"video/mp4","url":"https://video.twimg.com/v/vid/1920x1080/a.mp4"}]}}]})";
+    const std::string big = payload(3000);   // 1080p
+    const std::string small = std::string(1000, 'B');  // 720p
+    const std::string playlist = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nv.m3u8\n";
+};
+
+struct XRun {
+    Outcome outcome{Outcome::Failed};
+    std::vector<std::string> notes;
+    std::vector<std::string> urls;
+    std::size_t asked(std::string_view suffix) const {
+        return static_cast<std::size_t>(std::count_if(
+            urls.begin(), urls.end(), [&](const std::string& u) { return u.ends_with(suffix); }));
+    }
+};
+
+// Runs `task` (an X status link) once against `srv`. `on_notice`, when given, runs for each
+// fallback notice with the task's mutex and stop source, as a Manager would see them.
+XRun run_x(Task& task, const XServer& srv, std::uint32_t retries = 0,
+           std::function<void(Task&, std::mutex&, std::stop_source&)> on_notice = {}) {
+    std::stop_source ss;
+    auto broken = std::make_shared<std::atomic<int>>(0);
+    auto media = [broken](const HttpRequest& req, XServer::Mode mode, const std::string& data) -> Result<HttpResponse> {
+        if (mode == XServer::Mode::NotFound) return Result<HttpResponse>::ok(make_response(404, {}, ""));
+        const auto rr = requested_range(req);
+        if (mode == XServer::Mode::BreaksMidway && rr && !(rr->first == 0 && rr->second == 0)) {
+            // The first ranged GET sends 40% of the bytes, every later one fails.
+            if (broken->fetch_add(1) > 0) return Result<HttpResponse>::ok(make_response(500, {}, ""));
+            const std::uint64_t end = std::min<std::uint64_t>(rr->second, data.size() - 1);
+            return Result<HttpResponse>::ok(make_response(
+                206, {{"content-range", content_range(rr->first, end, data.size())}},
+                data.substr(rr->first, data.size() * 2 / 5)));
+        }
+        return serve_ranged(req, data);
+    };
+    auto http = std::make_shared<FakeHttp>([&](const HttpRequest& req, std::stop_token) -> Result<HttpResponse> {
+        if (req.url.starts_with("https://cdn.syndication.twimg.com/")) {
+            return Result<HttpResponse>::ok(make_response(200, {}, std::string(XServer::kApi)));
+        }
+        if (req.url.ends_with("/a.mp4")) {
+            if (srv.pause_on_1080p) {
+                ss.request_stop();
+                return Result<HttpResponse>::ok(make_response(404, {}, ""));
+            }
+            return media(req, srv.p1080, srv.big);
+        }
+        if (req.url.ends_with("/b.mp4")) return media(req, srv.p720, srv.small);
+        if (req.url.ends_with("/c.m3u8")) return media(req, srv.hls, srv.playlist);
+        return Result<HttpResponse>::ok(make_response(404, {}, ""));
+    });
+    XRun r;
+    std::mutex mu;
+    EngineCtx ctx;
+    ctx.http = http;
+    ctx.retries = retries;
+    ctx.auto_verify = false;
+    ctx.stop = ss.get_token();
+    ctx.on_notice = [&](const std::string& note) {
+        r.notes.push_back(note);
+        if (on_notice) on_notice(task, mu, ss);
+    };
+    r.outcome = download_task(task, mu, ctx);
+    for (const auto& q : http->requests()) r.urls.push_back(q.url);
+    return r;
+}
+
+Task x_task(const std::filesystem::path& dir) {
+    Task task;
+    task.id = 1;
+    task.url = "https://x.com/someone/status/1234567890123456789";
+    task.dir = dir;
+    task.connections = 1;
+    std::filesystem::create_directories(dir);
+    return task;
+}
+
+using XMode = XServer::Mode;
+
+// REGRESSION (engine.cpp X downloads): only the best variant was tried, so a post whose
+// 1080p file failed could not be downloaded at all. The variants are now tried best first:
+// a fetch failure moves on to the next one, starting over in a clean part file; a pause or a
+// local error stops at once; when every variant fails, the last error is reported.
+void test_x_variant_fallback(const std::filesystem::path& tmp) {
+    const XServer data;
+    // 1080p breaks after 1200 of 3000 bytes: 720p is fetched into the same, truncated part file.
+    {
+        Task task = x_task(tmp / "x-midway");
+        XServer srv;
+        srv.p1080 = XMode::BreaksMidway;
+        const auto r = run_x(task, srv);
+        PT_CHECK_MSG(r.outcome == Outcome::Completed, "midway: " << task.error.value_or(""));
+        PT_CHECK(task.final_path().filename() == "Fallback clip.mp4");
+        PT_CHECK_MSG(read_file(task.final_path()) == data.small, "midway: the 720p file holds stale 1080p bytes");
+        PT_CHECK(task.total == data.small.size() && task.category == Category::Video);
+        PT_CHECK_MSG((r.notes == std::vector<std::string>{"X: 1080p failed (http 500 Error); trying 720p"}),
+                     "notes: " << r.notes.size());
+        PT_CHECK(!r.notes.empty() && std::find(task.log.begin(), task.log.end(), r.notes.front()) != task.log.end());
+        PT_CHECK(r.asked("/c.m3u8") == 0);
+    }
+    // Every MP4 fails: the playlist is saved under its own name, and the MP4 part file is gone.
+    {
+        Task task = x_task(tmp / "x-hls");
+        XServer srv;
+        srv.p1080 = XMode::NotFound;
+        srv.p720 = XMode::BreaksMidway;
+        const auto r = run_x(task, srv);
+        PT_CHECK_MSG(r.outcome == Outcome::Completed, "hls: " << task.error.value_or(""));
+        PT_CHECK(task.final_path().filename() == "Fallback clip.m3u8" && read_file(task.final_path()) == data.playlist);
+        PT_CHECK(task.category == Category::Video);
+        PT_CHECK(!std::filesystem::exists(task.dir / "Fallback clip.mp4.part") &&
+                 !std::filesystem::exists(task.dir / "Fallback clip.mp4"));
+        PT_CHECK_MSG((r.notes == std::vector<std::string>{"X: 1080p failed (http 404 Error); trying 720p",
+                                                          "X: 720p failed (http 500 Error); trying HLS"}),
+                     "notes: " << r.notes.size());
+    }
+    // Every variant fails: the last error is the task's.
+    {
+        Task task = x_task(tmp / "x-all");
+        XServer srv;
+        srv.p1080 = srv.p720 = srv.hls = XMode::NotFound;
+        const auto r = run_x(task, srv);
+        PT_CHECK(r.outcome == Outcome::Failed && task.status == Status::Error);
+        PT_CHECK_MSG(task.error == "http 404 Error", task.error.value_or("<none>"));
+        PT_CHECK(r.notes.size() == 2 && r.asked("/a.mp4") && r.asked("/b.mp4") && r.asked("/c.m3u8"));
+    }
+    // A local error (the file exists and the policy is Skip) is not tried again with 720p.
+    {
+        Task task = x_task(tmp / "x-exists");
+        std::ofstream(task.dir / "Fallback clip.mp4") << "mine";
+        task.conflict = ConflictPolicy::Skip;
+        const auto r = run_x(task, XServer{});
+        PT_CHECK(r.outcome == Outcome::Failed && task.error && task.error->starts_with("file exists:"));
+        PT_CHECK(r.notes.empty() && !r.asked("/b.mp4") && !r.asked("/c.m3u8"));
+    }
+    // A pause while 1080p fails ends the run: no other variant is asked for.
+    {
+        Task task = x_task(tmp / "x-pause");
+        XServer srv;
+        srv.pause_on_1080p = true;
+        const auto r = run_x(task, srv);
+        PT_CHECK(r.outcome == Outcome::Paused && task.status == Status::Paused);
+        PT_CHECK(r.notes.empty() && !r.asked("/b.mp4") && !r.asked("/c.m3u8"));
+    }
+}
+
+// REGRESSION (engine.cpp download_x_variants): a run that fell back to the playlist left the
+// task named "Fallback clip.m3u8", and the name was only fixed when a later variant of the
+// same run changed type. Started again (Manager::start and dlx's state file keep the name),
+// the run began with 1080p and wrote the MP4 into "Fallback clip.m3u8". Every attempt now
+// gives a name this resolution chose the type of its variant.
+void test_x_restart_after_playlist_fallback(const std::filesystem::path& tmp) {
+    const XServer data;
+    Task task = x_task(tmp / "x-restart");
+    XServer first;
+    first.p1080 = first.p720 = XMode::NotFound;
+    first.hls = XMode::BreaksMidway;
+    const auto r1 = run_x(task, first);
+    PT_CHECK_MSG(r1.outcome == Outcome::Failed && task.suggested_name == "Fallback clip.m3u8" &&
+                 task.file_name == "Fallback clip.m3u8",
+                 "first run: " << task.suggested_name.value_or("<none>") << " / " << task.file_name);
+    PT_CHECK(std::filesystem::exists(task.dir / "Fallback clip.m3u8.part"));
+
+    // What Manager::start keeps: the task as the failed run left it, queued again.
+    task.status = Status::Queued;
+    const auto r2 = run_x(task, XServer{});
+    PT_CHECK_MSG(r2.outcome == Outcome::Completed, "second run: " << task.error.value_or(""));
+    PT_CHECK_MSG(task.final_path().filename() == "Fallback clip.mp4", "saved as " << task.final_path().filename().string());
+    PT_CHECK(read_file(task.final_path()) == data.big);
+    PT_CHECK(!std::filesystem::exists(task.dir / "Fallback clip.m3u8") &&
+             !std::filesystem::exists(task.dir / "Fallback clip.m3u8.part"));
+}
+
+// A name the user chose (dlx --out clip.mp4) is never given a playlist: the HLS variant is
+// skipped, so when every MP4 fails the run fails with the last MP4's error.
+void test_x_fixed_name_skips_playlist(const std::filesystem::path& tmp) {
+    Task task = x_task(tmp / "x-fixed");
+    task.suggested_name = "mine.mp4";
+    XServer srv;
+    srv.p1080 = srv.p720 = XMode::NotFound;
+    const auto r = run_x(task, srv);
+    PT_CHECK(r.outcome == Outcome::Failed && task.status == Status::Error);
+    PT_CHECK_MSG(task.error == "http 404 Error", task.error.value_or("<none>"));
+    PT_CHECK(r.asked("/c.m3u8") == 0 && r.asked("/b.mp4") > 0);
+    PT_CHECK(!std::filesystem::exists(task.dir / "mine.mp4"));
+    PT_CHECK(std::any_of(task.log.begin(), task.log.end(),
+                         [](const std::string& l) { return l.starts_with("X: HLS skipped"); }));
+    PT_CHECK(r.notes == std::vector<std::string>{"X: 1080p failed (http 404 Error); trying 720p"});
+}
+
+// REGRESSION (engine.cpp transfer): a variant's failure set Status::Error before the next
+// variant was tried, so for a moment the task looked failed (dlxctl wait returned) and a
+// pause in that moment was ignored (Manager::pause acts on Downloading only). Until the last
+// variant, the task now stays Downloading without an error, and a pause there ends the run.
+void test_x_no_error_between_variants(const std::filesystem::path& tmp) {
+    {
+        Task task = x_task(tmp / "x-between");
+        XServer srv;
+        srv.p1080 = XMode::NotFound;
+        std::vector<std::pair<Status, bool>> seen;
+        const auto r = run_x(task, srv, 0, [&](Task& t, std::mutex& mu, std::stop_source&) {
+            std::lock_guard lock(mu);
+            seen.emplace_back(t.status, t.error.has_value());
+        });
+        PT_CHECK(r.outcome == Outcome::Completed);
+        PT_CHECK_MSG(seen.size() == 1 && seen[0].first == Status::Downloading && !seen[0].second,
+                     "between variants: status " << (seen.empty() ? -1 : static_cast<int>(seen[0].first))
+                                                 << (seen.empty() || !seen[0].second ? "" : " with an error"));
+    }
+    {
+        Task task = x_task(tmp / "x-pause-between");
+        XServer srv;
+        srv.p1080 = XMode::NotFound;
+        const auto r = run_x(task, srv, 0, [](Task& t, std::mutex& mu, std::stop_source& ss) {
+            // What Manager::pause does.
+            std::lock_guard lock(mu);
+            if (t.status == Status::Downloading || t.status == Status::Verifying) {
+                ss.request_stop();
+                t.status = Status::Paused;
+            }
+        });
+        PT_CHECK_MSG(r.outcome == Outcome::Paused && task.status == Status::Paused,
+                     "outcome " << static_cast<int>(r.outcome) << ", status " << static_cast<int>(task.status));
+        PT_CHECK(r.asked("/b.mp4") == 0 && r.asked("/c.m3u8") == 0);
+    }
+}
+
+// The first variant is retried as any download is; a later one at most once, and a 404 not
+// at all, so a post whose files are all gone fails in seconds rather than in minutes.
+void test_x_later_variants_retry_less(const std::filesystem::path& tmp) {
+    Task task = x_task(tmp / "x-retries");
+    XServer srv;
+    srv.p1080 = srv.p720 = XMode::NotFound;
+    srv.hls = XMode::BreaksMidway;
+    const auto r = run_x(task, srv, 2);
+    PT_CHECK(r.outcome == Outcome::Failed);
+    // 1080p: 1 + 2 probes. 720p: one probe. HLS: a probe, the first GET (40%), then the
+    // rest asked once more after one retry.
+    PT_CHECK_MSG(r.asked("/a.mp4") == 3, "1080p requests: " << r.asked("/a.mp4"));
+    PT_CHECK_MSG(r.asked("/b.mp4") == 1, "720p requests: " << r.asked("/b.mp4"));
+    PT_CHECK_MSG(r.asked("/c.m3u8") == 4, "HLS requests: " << r.asked("/c.m3u8"));
+    PT_CHECK_MSG(task.error == "http 500 Error", task.error.value_or("<none>"));
+}
+
 // The native clients refuse a request whose header values contain CR, LF or NUL (they are
 // written as "Name: value\r\n" lines). Checked without network: the refusal comes first.
 void test_http_client_refuses_header_injection() {
@@ -515,6 +897,15 @@ int main(int argc, char** argv) {
     s.isolated("engine.content_range_checked", 60000, [&] { test_lying_content_range(tmp.path()); });
     s.isolated("engine.pause_during_failing_request_stays_paused", 60000, [&] { test_pause_during_failing_probe(tmp.path()); });
     s.test("engine.site_resolvers_use_proxy", [&] { test_resolvers_use_proxy(tmp.path()); });
+    s.test("x.unified_card_variants", test_x_unified_card_variants);
+    s.test("x.quoted_tweet_card", test_x_quoted_tweet_card);
+    s.test("x.card_untrusted_host_rejected", test_x_card_untrusted_host_rejected);
+    s.test("x.card_invalid_json_has_no_video", test_x_card_invalid_json);
+    s.isolated("engine.x_variant_fallback", 60000, [&] { test_x_variant_fallback(tmp.path()); });
+    s.isolated("engine.x_restart_after_playlist_fallback", 60000, [&] { test_x_restart_after_playlist_fallback(tmp.path()); });
+    s.isolated("engine.x_fixed_name_skips_playlist", 60000, [&] { test_x_fixed_name_skips_playlist(tmp.path()); });
+    s.isolated("engine.x_no_error_between_variants", 60000, [&] { test_x_no_error_between_variants(tmp.path()); });
+    s.isolated("engine.x_later_variants_retry_less", 60000, [&] { test_x_later_variants_retry_less(tmp.path()); });
     s.test("http.client_refuses_header_injection", test_http_client_refuses_header_injection);
     s.test("manager.try_add_rejects_header_injection", [&] { test_manager_rejects_header_injection(tmp.path()); });
     s.test("manager.concurrent_adds_unique_ids", [&] { test_manager_concurrent_adds_unique_ids(tmp.path()); });

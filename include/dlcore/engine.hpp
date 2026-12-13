@@ -7,6 +7,7 @@
 #include "dlcore/task.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <stop_token>
@@ -30,6 +31,9 @@ struct EngineCtx {
     std::stop_token stop;
     // Approved resolver modules, asked after the built-in site resolvers (null: none).
     std::shared_ptr<const modules::Registry> modules;
+    // Called on the downloading thread with a line worth showing at once, such as an X
+    // variant that failed and the next one tried (also in the task's log). May be empty.
+    std::function<void(const std::string&)> on_notice;
 };
 
 [[nodiscard]] Result<ProbeResult> probe_url(
