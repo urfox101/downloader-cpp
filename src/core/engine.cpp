@@ -1,4 +1,5 @@
 #include "dlcore/engine.hpp"
+#include "dlcore/protocols/mp4mux.hpp"
 #include "dlcore/protocols/sites.hpp"
 
 #include <algorithm>
@@ -137,6 +138,24 @@ private:
     int fd_{-1};
 #endif
 };
+
+// googlevideo refuses large Range requests (403), so YouTube media is fetched in requests
+// of at most this size; a segment then takes several requests.
+inline constexpr std::uint64_t kYouTubeRequestBytes = 10ULL << 20;
+
+// Segments for a YouTube split download: the video stream fills [0, split_at) of the part
+// file and the audio stream [split_at, total). No segment crosses split_at, and work
+// stealing only halves a segment, so none ever does.
+std::vector<Seg> plan_split_segments(std::uint64_t split_at, std::uint64_t total, std::uint32_t conns) {
+    std::vector<Seg> segs = plan_segments(split_at, conns);
+    for (Seg seg : plan_segments(total - split_at, conns)) {
+        seg.start += split_at;
+        seg.pos += split_at;
+        seg.end += split_at;
+        segs.push_back(seg);
+    }
+    return segs;
+}
 
 bool is_permanent_http_error(std::uint16_t status) noexcept {
     return status >= 400 && status < 500 && status != 408 && status != 429;
@@ -380,6 +399,10 @@ Outcome download_task(Task& task, std::mutex& task_mu, const EngineCtx& ctx) {
 
     bool github_archive = false;
     bool x_hls_playlist = false;
+    // A YouTube split download: the audio stream's URL (the video stream is the primary
+    // source). Both streams are fetched into one part file and muxed at the end.
+    std::optional<std::string> split_audio_url;
+    std::uint64_t max_request = 0;  // largest Range request in bytes; 0: no limit
     // Built-in site auto-resolution for GUI, Manager, and CLI tasks.
     if (protocols::sites::facebook_reel_id(raw_url)) {
         auto fb = protocols::sites::resolve_facebook_reel(
@@ -394,19 +417,41 @@ Outcome download_task(Task& task, std::mutex& task_mu, const EngineCtx& ctx) {
         }
         if (!task.user_agent) task.user_agent = fb.value().user_agent;
     } else if (protocols::sites::youtube_video_id(raw_url)) {
+        const bool audio = raw_kind == DownloadKind::Audio;
         auto yt = protocols::sites::resolve_youtube(
-            *ctx.http, raw_url, raw_kind == DownloadKind::Audio, "https://www.youtube.com/", ctx.stop,
-            ctx.proxy);
+            *ctx.http, raw_url, audio, "https://www.youtube.com/", ctx.stop, ctx.proxy, true);
         if (!yt) return fail_or_pause(yt.error());
+        const auto& resolved = yt.value();
+        if (resolved.kind == protocols::sites::YouTubeChoiceKind::Hls) {
+            return fail_or_pause("YouTube: only an HLS stream is offered, which is not supported");
+        }
         std::lock_guard lock(task_mu);
-        if (yt.value().progressive) task.resolved_url = yt.value().progressive->url;
-        else if (yt.value().audio) task.resolved_url = yt.value().audio->url;
-        else if (yt.value().video) task.resolved_url = yt.value().video->url;
-        if (!task.suggested_name && yt.value().title) {
-            task.suggested_name = *yt.value().title + (raw_kind == DownloadKind::Audio ? ".m4a" : ".mp4");
+        std::string what;
+        switch (resolved.kind) {
+            case protocols::sites::YouTubeChoiceKind::Split:
+                task.resolved_url = resolved.video->url;
+                split_audio_url = resolved.audio->url;
+                what = "video itag " + std::to_string(resolved.video->itag) + " + audio itag " +
+                       std::to_string(resolved.audio->itag);
+                break;
+            case protocols::sites::YouTubeChoiceKind::Audio:
+                task.resolved_url = resolved.audio->url;
+                what = "audio itag " + std::to_string(resolved.audio->itag);
+                break;
+            default:
+                task.resolved_url = resolved.progressive->url;
+                what = "muxed itag " + std::to_string(resolved.progressive->itag);
+                break;
+        }
+        task.append_log("YouTube: " + resolved.client_name + " client, " + what);
+        max_request = kYouTubeRequestBytes;
+        if (!task.suggested_name && resolved.title) {
+            task.suggested_name = *resolved.title + (audio ? ".m4a" : ".mp4");
             task.category = category_from_name(*task.suggested_name);
         }
-        if (!task.user_agent) task.user_agent = yt.value().user_agent;
+        // googlevideo ties the stream URLs to the client that asked for them, so media
+        // requests always use that client's user agent (a saved one may be stale).
+        task.user_agent = resolved.user_agent;
     } else if (protocols::sites::x_status_id(raw_url)) {
         auto xv = protocols::sites::resolve_x(
             *ctx.http, raw_url, "https://cdn.syndication.twimg.com/", ctx.stop, ctx.proxy);
@@ -454,6 +499,8 @@ Outcome download_task(Task& task, std::mutex& task_mu, const EngineCtx& ctx) {
         std::lock_guard lock(task_mu);
         sources = build_sources(task);
     }
+    // Mirrors cannot stand in for the two streams of a split download.
+    if (split_audio_url && sources.size() > 1) sources.resize(1);
     if (github_archive) {
         const auto origin = parse_url(raw_url);
         for (auto& source : sources) {
@@ -498,6 +545,33 @@ Outcome download_task(Task& task, std::mutex& task_mu, const EngineCtx& ctx) {
             continue;
         }
 
+        // A split download also probes the audio stream; the part file holds both.
+        std::optional<std::uint64_t> split_at;
+        if (split_audio_url) {
+            Source audio_src = src;
+            audio_src.url = *split_audio_url;
+            Result<ProbeResult> audio_probe = Result<ProbeResult>::err("not probed");
+            for (std::uint32_t attempt = 0; attempt <= ctx.retries; ++attempt) {
+                if (ctx.stop.stop_requested()) break;
+                audio_probe = probe_url(*ctx.http, audio_src, ctx.proxy, ctx.stop);
+                if (audio_probe) break;
+                if (!mirror_worthy(audio_probe.error())) break;
+                if (attempt < ctx.retries) sleep_backoff(attempt, ctx.stop);
+            }
+            if (!audio_probe) return fail_or_pause(audio_probe.error());
+            ProbeResult& video_probe = probe_res.value();
+            const ProbeResult& sound = audio_probe.value();
+            if (!video_probe.total || !sound.total || *video_probe.total == 0 || *sound.total == 0 ||
+                !video_probe.range || !sound.range) {
+                return fail_or_pause(
+                    "YouTube: the video and audio streams must have a known size and accept ranges");
+            }
+            split_at = *video_probe.total;
+            video_probe.total = *video_probe.total + *sound.total;
+            // Digests a server sent describe one stream, not the muxed output.
+            video_probe.header_checksums.clear();
+        }
+
         const ProbeResult& probe = probe_res.value();
         std::filesystem::path part_path;
         std::filesystem::path publish_path;
@@ -519,7 +593,9 @@ Outcome download_task(Task& task, std::mutex& task_mu, const EngineCtx& ctx) {
                 verify_segment_layout(task.segments, *task.total) &&
                 std::all_of(task.segments.begin(), task.segments.end(), [&](const Seg& seg) {
                     // An untouched later range has pos == start even beyond the current EOF.
-                    return seg.pos == seg.start || seg.pos <= part_bytes;
+                    return (seg.pos == seg.start || seg.pos <= part_bytes) &&
+                           // In a split download no segment may span both streams.
+                           (!split_at || seg.end <= *split_at || seg.start >= *split_at);
                 });
 
             if (is_mirror) {
@@ -571,7 +647,9 @@ Outcome download_task(Task& task, std::mutex& task_mu, const EngineCtx& ctx) {
                 if (const auto avail = free_space(task.dir)) {
                     // A fresh start rewrites everything; only a real resume needs less.
                     const std::uint64_t done = can_resume ? task.downloaded() : 0;
-                    const std::uint64_t needed = *total_size > done ? *total_size - done : 0;
+                    std::uint64_t needed = *total_size > done ? *total_size - done : 0;
+                    // A split download writes the muxed copy beside the part file.
+                    if (split_at) needed += *total_size;
                     if (needed > *avail) {
                         task.status = Status::Error;
                         task.error = "not enough disk space: need " + human_size(needed) +
@@ -590,7 +668,9 @@ Outcome download_task(Task& task, std::mutex& task_mu, const EngineCtx& ctx) {
                 }
                 task.final_url = probe.final_url;
                 task.header_checksums = probe.header_checksums;
-                if (total_size && probe.range) {
+                if (total_size && probe.range && split_at) {
+                    task.segments = plan_split_segments(*split_at, *total_size, task.connections);
+                } else if (total_size && probe.range) {
                     task.segments = plan_segments(*total_size, task.connections);
                 } else {
                     task.segments = {Seg::make(0, total_size.value_or(kUnknownEnd))};
@@ -667,9 +747,13 @@ Outcome download_task(Task& task, std::mutex& task_mu, const EngineCtx& ctx) {
                     }
                     if (cur_pos >= cur_end) break;
 
+                    // In a split download the audio stream starts at split_at of the
+                    // part file; `base` maps part offsets to that stream's offsets.
+                    const bool in_audio = split_at && cur_pos >= *split_at;
+                    const std::uint64_t base = in_audio ? *split_at : 0;
                     HttpRequest req;
                     req.method = "GET";
-                    req.url = src.url;
+                    req.url = in_audio ? *split_audio_url : src.url;
                     req.headers = src.headers;
                     req.user_agent = src.user_agent;
                     req.referer = src.referer;
@@ -677,8 +761,13 @@ Outcome download_task(Task& task, std::mutex& task_mu, const EngineCtx& ctx) {
                     req.authorization = src.authorization;
                     if (!ctx.proxy.empty()) req.proxy = ctx.proxy;
                     if (use_range) {
-                        req.range = "bytes=" + std::to_string(cur_pos) + "-" +
-                                    std::to_string(cur_end - 1);
+                        // A capped request ends early; the segment's rest is asked for next.
+                        std::uint64_t req_end = cur_end;
+                        if (max_request != 0 && cur_end - cur_pos > max_request) {
+                            req_end = cur_pos + max_request;
+                        }
+                        req.range = "bytes=" + std::to_string(cur_pos - base) + "-" +
+                                    std::to_string(req_end - 1 - base);
                     }
 
                     auto resp = ctx.http->send(req, worker_stop.get_token());
@@ -724,10 +813,14 @@ Outcome download_task(Task& task, std::mutex& task_mu, const EngineCtx& ctx) {
                         const auto cr_headers = r.all_headers("content-range");
                         const auto cr = cr_headers.size() == 1 ? parse_content_range(cr_headers[0])
                                                                : std::optional<ContentRange>{};
+                        std::optional<std::uint64_t> stream_total = total_size;
+                        if (split_at && total_size) {
+                            stream_total = in_audio ? *total_size - *split_at : *split_at;
+                        }
                         std::string bad_range;
-                        if (cr && cr->total && total_size && *cr->total != *total_size) {
+                        if (cr && cr->total && stream_total && *cr->total != *stream_total) {
                             bad_range = "the file changed on the server";
-                        } else if (!cr || cr->start != cur_pos || cr->end >= cur_end) {
+                        } else if (!cr || cr->start != cur_pos - base || cr->end + base >= cur_end) {
                             bad_range = "http error: unexpected Content-Range in a ranged response";
                         }
                         if (!bad_range.empty()) {
@@ -901,13 +994,29 @@ Outcome download_task(Task& task, std::mutex& task_mu, const EngineCtx& ctx) {
             task.status = Status::Verifying;
         }
 
+        // A split download is muxed into a second file, which is then what gets verified
+        // and published; the part file stays until then, so a pause during the mux keeps
+        // the downloaded streams.
+        std::filesystem::path output_path = part_path;
+        if (split_at && total_size) {
+            {
+                std::lock_guard lock(task_mu);
+                task.append_log("muxing the video and audio streams");
+                output_path = task.dir / (task.display_name() + ".mux.part");
+            }
+            auto muxed = protocols::mp4mux::mux(
+                {part_path, 0, *split_at}, {part_path, *split_at, *total_size - *split_at},
+                output_path, ctx.stop);
+            if (!muxed) return fail_or_pause(muxed.error());
+        }
+
         // Verify the bytes just written while an existing destination is still intact,
         // then publish with one rename (which replaces the destination in Overwrite mode).
         std::error_code ec;
         Verification ver = verify_file(
-            part_path, task, task_mu, *ctx.http, ctx.auto_verify, ctx.proxy, ctx.stop);
+            output_path, task, task_mu, *ctx.http, ctx.auto_verify, ctx.proxy, ctx.stop);
         if (ver.state == VerifyState::Failed) {
-            std::filesystem::remove(part_path, ec);
+            std::filesystem::remove(output_path, ec);
             std::lock_guard lock(task_mu);
             task.verification = ver;
             task.status = Status::Error;
@@ -915,13 +1024,14 @@ Outcome download_task(Task& task, std::mutex& task_mu, const EngineCtx& ctx) {
             return Outcome::Failed;
         }
 
-        std::filesystem::rename(part_path, publish_path, ec);
+        std::filesystem::rename(output_path, publish_path, ec);
         if (ec) {
             std::lock_guard lock(task_mu);
             task.status = Status::Error;
             task.error = "failed to finalize file: " + ec.message();
             return Outcome::Failed;
         }
+        if (output_path != part_path) std::filesystem::remove(part_path, ec);
 
         {
             std::lock_guard lock(task_mu);

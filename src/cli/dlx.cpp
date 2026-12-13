@@ -403,29 +403,10 @@ int main(int argc, char* argv[]) {
             continue;
         }
         if (dlcore::protocols::sites::youtube_video_id(url)) {
-            auto yt = dlcore::protocols::sites::resolve_youtube(*http, url, audio, "https://www.youtube.com/", g_stop.get_token(), proxy);
-            if (!yt) {
-                ++failed;
-                const auto code = dlcore::error_code(yt.error());
-                max_exit = std::max(max_exit, dlcore::exit_code_for_error(code));
-                if (json_mode) {
-                    dlcore::json::Object e;
-                    e["event"] = "error"; e["url"] = url; e["code"] = std::string(code); e["message"] = yt.error();
-                    emit_ndjson(dlcore::json::Value(std::move(e)));
-                } else {
-                    std::cerr << "Failed: " << yt.error() << '\n';
-                }
-                spawn_hook(dlcore::modules::HookEvent::failed(task, yt.error()), url);
-                continue;
-            }
+            // The engine resolves YouTube links itself: it may fetch separate video and
+            // audio streams and mux them, and it must use the resolving client's user agent.
             site_resolved = true;
-            if (yt.value().progressive) effective_url = yt.value().progressive->url;
-            else if (yt.value().audio) effective_url = yt.value().audio->url;
-            else if (yt.value().video) effective_url = yt.value().video->url;
-            if (!out_name && yt.value().title) {
-                task.suggested_name = *yt.value().title + (audio ? ".m4a" : ".mp4");
-            }
-            if (!user_agent) task.user_agent = yt.value().user_agent;
+            if (audio) task.kind = dlcore::DownloadKind::Audio;
         } else if (dlcore::protocols::sites::x_status_id(url)) {
             auto xv = dlcore::protocols::sites::resolve_x(*http, url, "https://cdn.syndication.twimg.com/", g_stop.get_token(), proxy);
             if (!xv) {

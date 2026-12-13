@@ -14,6 +14,7 @@
 #include "dlcore/ipc.hpp"
 #include "dlcore/json.hpp"
 #include "dlcore/limiter.hpp"
+#include "dlcore/protocols/mp4mux.hpp"
 #include "dlcore/protocols/protocols.hpp"
 #include "dlcore/protocols/sites.hpp"
 #include "dlcore/protocols/torrent.hpp"
@@ -709,6 +710,218 @@ void test_sites_and_torrent_parsers() {
 
 }  // namespace
 
+// ---- fragmented MP4 builders for the muxer test ----
+namespace fmp4 {
+using Bytes = std::vector<std::uint8_t>;
+
+void be32(Bytes& b, std::uint32_t v) {
+    for (int i = 3; i >= 0; --i) b.push_back(static_cast<std::uint8_t>(v >> (8 * i)));
+}
+void be64(Bytes& b, std::uint64_t v) {
+    be32(b, static_cast<std::uint32_t>(v >> 32));
+    be32(b, static_cast<std::uint32_t>(v));
+}
+Bytes box(const char* tag, const Bytes& payload) {
+    Bytes b;
+    be32(b, static_cast<std::uint32_t>(8 + payload.size()));
+    b.insert(b.end(), tag, tag + 4);
+    b.insert(b.end(), payload.begin(), payload.end());
+    return b;
+}
+Bytes cat(std::initializer_list<Bytes> parts) {
+    Bytes b;
+    for (const auto& p : parts) b.insert(b.end(), p.begin(), p.end());
+    return b;
+}
+Bytes zeros(std::size_t n) { return Bytes(n, 0); }
+
+// One single-track fragmented stream: `frags` fragments of one sample each, every
+// sample `sample_dur` long in `media_scale`, with a payload of `fill` bytes.
+Bytes stream(bool video, std::uint32_t media_scale, std::uint32_t sample_dur, int frags, std::uint8_t fill,
+             bool fragmented = true) {
+    Bytes mvhd;
+    be32(mvhd, 0);           // version 0, flags
+    be32(mvhd, 0);           // creation
+    be32(mvhd, 0);           // modification
+    be32(mvhd, 1000);        // movie timescale
+    be32(mvhd, 0);           // duration
+    be32(mvhd, 0x00010000);  // rate
+    mvhd.push_back(1);
+    mvhd.push_back(0);       // volume
+    const Bytes rest = zeros(10 + 36 + 24);
+    mvhd.insert(mvhd.end(), rest.begin(), rest.end());
+    be32(mvhd, 2);           // next_track_ID
+    Bytes tkhd;
+    be32(tkhd, 7);  // flags
+    be32(tkhd, 0);
+    be32(tkhd, 0);
+    be32(tkhd, 9);  // track id, rewritten by the muxer
+    be32(tkhd, 0);
+    be32(tkhd, 0);  // duration
+    const Bytes tk_rest = zeros(60);
+    tkhd.insert(tkhd.end(), tk_rest.begin(), tk_rest.end());
+    Bytes mdhd;
+    be32(mdhd, 0);
+    be32(mdhd, 0);
+    be32(mdhd, 0);
+    be32(mdhd, media_scale);
+    be32(mdhd, 0);
+    be32(mdhd, 0);
+    Bytes hdlr;
+    be32(hdlr, 0);
+    be32(hdlr, 0);
+    hdlr.insert(hdlr.end(), video ? "vide" : "soun", (video ? "vide" : "soun") + 4);
+    const Bytes h_rest = zeros(13);
+    hdlr.insert(hdlr.end(), h_rest.begin(), h_rest.end());
+    Bytes trex;
+    be32(trex, 0);
+    be32(trex, 9);  // track id
+    be32(trex, 1);
+    be32(trex, sample_dur);
+    be32(trex, 0);
+    be32(trex, 0);
+    const Bytes trak = box("trak", cat({box("tkhd", tkhd), box("mdia", cat({box("mdhd", mdhd), box("hdlr", hdlr)}))}));
+    Bytes moov_payload = cat({box("mvhd", mvhd), trak});
+    if (fragmented) moov_payload = cat({moov_payload, box("mvex", box("trex", trex))});
+    Bytes out = cat({box("ftyp", Bytes{'d', 'a', 's', 'h', 0, 0, 0, 0}), box("moov", moov_payload),
+                     box("sidx", zeros(24))});
+    for (int i = 0; i < frags; ++i) {
+        const Bytes payload(100 + 10 * i, static_cast<std::uint8_t>(fill + i));
+        Bytes mfhd;
+        be32(mfhd, 0);
+        be32(mfhd, static_cast<std::uint32_t>(i + 1));
+        Bytes tfhd;
+        be32(tfhd, 0x020000);  // default-base-is-moof
+        be32(tfhd, 9);
+        Bytes tfdt;
+        be32(tfdt, 0x01000000);
+        be64(tfdt, static_cast<std::uint64_t>(sample_dur) * i);
+        Bytes trun;
+        be32(trun, 0x000301);  // data offset, sample duration, sample size
+        be32(trun, 1);
+        const std::size_t trun_size = 8 + 4 + 4 + 4 + 8;
+        const std::size_t moof_size = 8 + (8 + 8) + 8 + (8 + 8) + (8 + 12) + trun_size;
+        be32(trun, static_cast<std::uint32_t>(moof_size + 8));
+        be32(trun, sample_dur);
+        be32(trun, static_cast<std::uint32_t>(payload.size()));
+        const Bytes moof = box("moof", cat({box("mfhd", mfhd), box("traf", cat({box("tfhd", tfhd), box("tfdt", tfdt), box("trun", trun)}))}));
+        EXPECT(moof.size() == moof_size);
+        out = cat({out, moof, box("mdat", payload)});
+    }
+    return out;
+}
+
+std::uint32_t u32(const Bytes& b, std::size_t at) {
+    return (std::uint32_t{b[at]} << 24) | (std::uint32_t{b[at + 1]} << 16) | (std::uint32_t{b[at + 2]} << 8) | b[at + 3];
+}
+std::string tag(const Bytes& b, std::size_t at) { return std::string(b.begin() + at + 4, b.begin() + at + 8); }
+}  // namespace fmp4
+
+void test_mp4_mux() {
+    using namespace fmp4;
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / "dlcore_mp4mux_test";
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+
+    // Video: 2 fragments of 1 s (timescale 1000). Audio: 3 fragments of 0.5 s (48 kHz).
+    const Bytes video = stream(true, 1000, 1000, 2, 0x10);
+    const Bytes audio = stream(false, 48000, 24000, 3, 0x40);
+    // Both streams side by side in one file, as a YouTube split download's part file.
+    const fs::path part = dir / "both.part";
+    {
+        std::ofstream f(part, std::ios::binary);
+        f.write(reinterpret_cast<const char*>(video.data()), static_cast<std::streamsize>(video.size()));
+        f.write(reinterpret_cast<const char*>(audio.data()), static_cast<std::streamsize>(audio.size()));
+    }
+    const fs::path out_path = dir / "out.mp4";
+    const auto muxed = dlcore::protocols::mp4mux::mux(
+        {part, 0, video.size()}, {part, video.size(), audio.size()}, out_path);
+    EXPECT(muxed.is_ok());
+    if (!muxed) std::cerr << muxed.error() << '\n';
+
+    Bytes out;
+    {
+        std::ifstream f(out_path, std::ios::binary);
+        out.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+    }
+    // Top level: ftyp, moov, then five moof+mdat pairs interleaved by time (ties to video).
+    std::vector<std::string> top;
+    std::vector<std::size_t> at;
+    for (std::size_t pos = 0; pos + 8 <= out.size();) {
+        top.push_back(tag(out, pos));
+        at.push_back(pos);
+        const std::uint32_t size = u32(out, pos);
+        if (size < 8) break;
+        pos += size;
+    }
+    const std::vector<std::string> want_top{"ftyp", "moov", "moof", "mdat", "moof", "mdat", "moof",
+                                            "mdat", "moof", "mdat", "moof", "mdat"};
+    EXPECT(top == want_top);
+    if (top != want_top) return;
+
+    const std::size_t moov = at[1];
+    const std::size_t moov_end = moov + u32(out, moov);
+    // Track ids 1 and 2 in the two tkhd and trex boxes; mvhd's next_track_ID is 3.
+    std::vector<std::uint32_t> tkhd_ids;
+    std::vector<std::uint32_t> trex_ids;
+    std::uint32_t mehd_duration = 0;
+    for (std::size_t pos = moov + 8; pos < moov_end;) {
+        const std::uint32_t size = u32(out, pos);
+        if (tag(out, pos) == "mvhd") EXPECT(u32(out, pos + size - 4) == 3);
+        if (tag(out, pos) == "trak") tkhd_ids.push_back(u32(out, pos + 8 + 8 + 12));
+        if (tag(out, pos) == "mvex") {
+            for (std::size_t q = pos + 8; q < pos + size;) {
+                if (tag(out, q) == "trex") trex_ids.push_back(u32(out, q + 12));
+                if (tag(out, q) == "mehd") mehd_duration = u32(out, q + 12);
+                q += u32(out, q);
+            }
+        }
+        pos += size;
+    }
+    EXPECT((tkhd_ids == std::vector<std::uint32_t>{1, 2}));
+    EXPECT((trex_ids == std::vector<std::uint32_t>{1, 2}));
+    EXPECT(mehd_duration == 2000);  // the longer stream: 2 s of video at movie timescale 1000
+
+    // Fragments: sequence 1..5, tracks V A A V A, each mdat carrying its input payload.
+    const std::vector<std::uint32_t> want_tracks{1, 2, 2, 1, 2};
+    const std::vector<std::uint8_t> want_fill{0x10, 0x40, 0x41, 0x11, 0x42};
+    for (std::size_t k = 0; k < 5; ++k) {
+        const std::size_t moof = at[2 + 2 * k];
+        const std::size_t mdat = at[3 + 2 * k];
+        EXPECT(u32(out, moof + 8 + 12) == k + 1);               // mfhd sequence
+        EXPECT(u32(out, moof + 8 + 16 + 8 + 12) == want_tracks[k]);  // traf/tfhd track id
+        EXPECT(out[mdat + 8] == want_fill[k]);
+        EXPECT(out[mdat + u32(out, mdat) - 1] == want_fill[k]);
+    }
+
+    // A stream without mvex is not fragmented, and the partial output is removed.
+    const Bytes flat = stream(true, 1000, 1000, 1, 0x10, false);
+    const fs::path flat_path = dir / "flat.mp4";
+    {
+        std::ofstream f(flat_path, std::ios::binary);
+        f.write(reinterpret_cast<const char*>(flat.data()), static_cast<std::streamsize>(flat.size()));
+    }
+    const fs::path bad_out = dir / "bad.mp4";
+    const auto bad = dlcore::protocols::mp4mux::mux(
+        {flat_path, 0, flat.size()}, {part, video.size(), audio.size()}, bad_out);
+    EXPECT(!bad.is_ok());
+    if (!bad) EXPECT(bad.error() == "mp4 mux: input is not fragmented");
+    EXPECT(!fs::exists(bad_out));
+
+    // Swapped inputs: the "video" input must hold a video track.
+    const auto swapped = dlcore::protocols::mp4mux::mux(
+        {part, video.size(), audio.size()}, {part, 0, video.size()}, bad_out);
+    EXPECT(!swapped.is_ok());
+    // A region running past the end of the file is refused.
+    const auto too_long = dlcore::protocols::mp4mux::mux(
+        {part, 0, video.size()}, {part, video.size(), audio.size() + 1}, bad_out);
+    EXPECT(!too_long.is_ok());
+
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+}
+
 int main() {
     test_ipc_endpoint_file();
     test_crypto_vectors();
@@ -722,6 +935,7 @@ int main() {
     test_github_repo_urls();
     test_github_repo_resolution();
     test_github_archive_download();
+    test_mp4_mux();
 
     if (g_failures > 0) {
         std::cerr << g_failures << " unit test assertions failed.\n";

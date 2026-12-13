@@ -24,6 +24,7 @@ add_library(dlcore STATIC
     src/core/modules.cpp
     src/core/modules_process.cpp
     src/protocols/protocols.cpp
+    src/protocols/mp4mux.cpp
     src/protocols/sites.cpp
     src/protocols/torrent.cpp
 )
