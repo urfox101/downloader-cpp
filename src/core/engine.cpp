@@ -161,6 +161,12 @@ bool is_permanent_http_error(std::uint16_t status) noexcept {
     return status >= 400 && status < 500 && status != 408 && status != 429;
 }
 
+// An error such as "http 404 Not Found" for a status that asking again will not change.
+bool http_gone_or_forbidden(std::string_view err) noexcept {
+    return err.starts_with("http 403 ") || err.starts_with("http 404 ") || err.starts_with("http 410 ") ||
+           err == "http 403" || err == "http 404" || err == "http 410";
+}
+
 void sleep_backoff(std::uint32_t attempt, std::stop_token stop) {
     const std::uint32_t shift = std::min(attempt, 6U);
     const auto delay = std::chrono::milliseconds(500ULL << shift);
@@ -369,11 +375,23 @@ struct TransferPlan {
     // source). Both streams are fetched into one part file and muxed at the end.
     std::optional<std::string> split_audio_url;
     std::uint64_t max_request = 0;  // largest Range request in bytes; 0: no limit
+    std::optional<std::uint32_t> retries;  // nullopt: ctx.retries
+    // A probe answered 403, 404 or 410 is not asked again.
+    bool no_retry_gone = false;
+    // A failure is left to the caller to publish: the task keeps its status and error.
+    bool defer_failure = false;
+};
+
+struct TransferFailure {
+    std::string error;
+    // A failure to fetch (a probe, a response, the bytes received), not one of the disk,
+    // the file name or verification.
+    bool fetch = false;
 };
 
 Outcome transfer(
     Task& task, std::mutex& task_mu, const EngineCtx& ctx, const TransferPlan& plan,
-    bool& fetch_failed);
+    TransferFailure& failure);
 Outcome download_x_variants(
     Task& task, std::mutex& task_mu, const EngineCtx& ctx, TransferPlan plan,
     const protocols::sites::XResolved& video);
@@ -516,24 +534,34 @@ Outcome download_task(Task& task, std::mutex& task_mu, const EngineCtx& ctx) {
     plan.split_audio_url = std::move(split_audio_url);
     plan.max_request = max_request;
     if (x_video) return download_x_variants(task, task_mu, ctx, std::move(plan), *x_video);
-    bool fetch_failed = false;
-    return transfer(task, task_mu, ctx, plan, fetch_failed);
+    TransferFailure failure;
+    return transfer(task, task_mu, ctx, plan, failure);
 }
 
 namespace {
 
 // Fetches the task's source (resolved_url, else url) or one of its mirrors into the part
-// file, then verifies and publishes it. `fetch_failed` tells a failure to fetch (a probe,
-// a response, the bytes received) from one of the disk, the file name or verification.
+// file, then verifies and publishes it. On failure `failure` holds the error and whether
+// fetching failed; the task shows it too unless plan.defer_failure.
 Outcome transfer(
     Task& task, std::mutex& task_mu, const EngineCtx& ctx, const TransferPlan& plan,
-    bool& fetch_failed) {
+    TransferFailure& failure) {
     const std::string& raw_url = plan.raw_url;
     const bool github_archive = plan.github_archive;
     const bool x_hls_playlist = plan.x_hls_playlist;
     const std::optional<std::string>& split_audio_url = plan.split_audio_url;
     const std::uint64_t max_request = plan.max_request;
+    const std::uint32_t retries = plan.retries.value_or(ctx.retries);
+    bool& fetch_failed = failure.fetch;
     fetch_failed = false;
+
+    // Called with task_mu held.
+    auto fail_locked = [&](std::string error) {
+        failure.error = error;
+        if (plan.defer_failure) return;
+        task.status = Status::Error;
+        task.error = std::move(error);
+    };
 
     // A request cut short by pause() fails with an error, which must not replace the
     // Paused status that pause() has set.
@@ -543,8 +571,7 @@ Outcome transfer(
             task.status = Status::Paused;
             return Outcome::Paused;
         }
-        task.status = Status::Error;
-        task.error = error;
+        fail_locked(error);
         return Outcome::Failed;
     };
 
@@ -580,7 +607,7 @@ Outcome transfer(
 
         // Probe with retries
         Result<ProbeResult> probe_res = Result<ProbeResult>::err("not probed");
-        for (std::uint32_t attempt = 0; attempt <= ctx.retries; ++attempt) {
+        for (std::uint32_t attempt = 0; attempt <= retries; ++attempt) {
             if (ctx.stop.stop_requested()) {
                 std::lock_guard lock(task_mu);
                 task.status = Status::Paused;
@@ -589,7 +616,8 @@ Outcome transfer(
             probe_res = probe_url(*ctx.http, src, ctx.proxy, ctx.stop);
             if (probe_res) break;
             if (!mirror_worthy(probe_res.error())) break;
-            if (attempt < ctx.retries) sleep_backoff(attempt, ctx.stop);
+            if (plan.no_retry_gone && http_gone_or_forbidden(probe_res.error())) break;
+            if (attempt < retries) sleep_backoff(attempt, ctx.stop);
         }
 
         if (!probe_res) {
@@ -607,12 +635,12 @@ Outcome transfer(
             Source audio_src = src;
             audio_src.url = *split_audio_url;
             Result<ProbeResult> audio_probe = Result<ProbeResult>::err("not probed");
-            for (std::uint32_t attempt = 0; attempt <= ctx.retries; ++attempt) {
+            for (std::uint32_t attempt = 0; attempt <= retries; ++attempt) {
                 if (ctx.stop.stop_requested()) break;
                 audio_probe = probe_url(*ctx.http, audio_src, ctx.proxy, ctx.stop);
                 if (audio_probe) break;
                 if (!mirror_worthy(audio_probe.error())) break;
-                if (attempt < ctx.retries) sleep_backoff(attempt, ctx.stop);
+                if (attempt < retries) sleep_backoff(attempt, ctx.stop);
             }
             if (!audio_probe) {
                 fetch_failed = true;
@@ -676,8 +704,7 @@ Outcome transfer(
                 }
                 auto resolved = resolve_conflict(task.dir, candidate, task.conflict);
                 if (!resolved) {
-                    task.status = Status::Error;
-                    task.error = resolved.error();
+                    fail_locked(resolved.error());
                     return Outcome::Failed;
                 }
                 task.file_name = resolved.value();
@@ -710,9 +737,8 @@ Outcome transfer(
                     // A split download writes the muxed copy beside the part file.
                     if (split_at) needed += *total_size;
                     if (needed > *avail) {
-                        task.status = Status::Error;
-                        task.error = "not enough disk space: need " + human_size(needed) +
-                                     ", available " + human_size(*avail);
+                        fail_locked("not enough disk space: need " + human_size(needed) +
+                                     ", available " + human_size(*avail));
                         return Outcome::Failed;
                     }
                 }
@@ -753,8 +779,7 @@ Outcome transfer(
         PositionedFile file;
         if (auto open_res = file.open(part_path, truncate_part, worker_count > 1); !open_res) {
             std::lock_guard lock(task_mu);
-            task.status = Status::Error;
-            task.error = open_res.error();
+            fail_locked(open_res.error());
             return Outcome::Failed;
         }
 
@@ -833,7 +858,7 @@ Outcome transfer(
                     auto resp = ctx.http->send(req, worker_stop.get_token());
                     if (!resp) {
                         if (worker_stop.stop_requested()) break;
-                        if (++attempt > ctx.retries) {
+                        if (++attempt > retries) {
                             std::lock_guard el(err_mu);
                             if (worker_err.empty()) worker_err = resp.error();
                             failed.store(true, std::memory_order_release);
@@ -848,7 +873,7 @@ Outcome transfer(
                     if (!r.is_success()) {
                         const std::string err =
                             "http " + std::to_string(r.status_code) + " " + r.reason_phrase;
-                        if (is_permanent_http_error(r.status_code) || ++attempt > ctx.retries) {
+                        if (is_permanent_http_error(r.status_code) || ++attempt > retries) {
                             std::lock_guard el(err_mu);
                             if (worker_err.empty()) worker_err = err;
                             failed.store(true, std::memory_order_release);
@@ -986,7 +1011,7 @@ Outcome transfer(
                             std::lock_guard lock(task_mu);
                             task.segments[*seg_idx].pos = task.segments[*seg_idx].start;
                         }
-                        if (++attempt > ctx.retries) {
+                        if (++attempt > retries) {
                             std::lock_guard el(err_mu);
                             if (worker_err.empty()) worker_err = stream_err_msg;
                             failed.store(true, std::memory_order_release);
@@ -1039,8 +1064,7 @@ Outcome transfer(
                 continue;
             }
             std::lock_guard lock(task_mu);
-            task.status = Status::Error;
-            task.error = primary_error.empty() ? worker_err : primary_error;
+            fail_locked(primary_error.empty() ? worker_err : primary_error);
             return Outcome::Failed;
         }
 
@@ -1050,8 +1074,7 @@ Outcome transfer(
             if (task.total) {
                 if (auto cov = verify_segment_coverage(task.segments, *task.total); !cov) {
                     fetch_failed = true;  // the server sent less than it announced
-                    task.status = Status::Error;
-                    task.error = cov.error();
+                    fail_locked(cov.error());
                     return Outcome::Failed;
                 }
             }
@@ -1083,16 +1106,14 @@ Outcome transfer(
             std::filesystem::remove(output_path, ec);
             std::lock_guard lock(task_mu);
             task.verification = ver;
-            task.status = Status::Error;
-            task.error = ver.note.empty() ? "verification failed" : ver.note;
+            fail_locked(ver.note.empty() ? "verification failed" : ver.note);
             return Outcome::Failed;
         }
 
         std::filesystem::rename(output_path, publish_path, ec);
         if (ec) {
             std::lock_guard lock(task_mu);
-            task.status = Status::Error;
-            task.error = "failed to finalize file: " + ec.message();
+            fail_locked("failed to finalize file: " + ec.message());
             return Outcome::Failed;
         }
         if (output_path != part_path) std::filesystem::remove(part_path, ec);
@@ -1113,8 +1134,9 @@ Outcome transfer(
 // Tries an X video's variants, best first. A variant that cannot be fetched (an HTTP,
 // network or media error) gives way to the next one; a pause, a local error (disk space,
 // an existing file, the file system) or a failed verification ends the run, and so does
-// the last variant's failure, whose error the task keeps. Each attempt starts over: the
-// failed variant's progress is dropped, so the next one truncates the part file.
+// the last variant's failure, whose error the task keeps. The task shows no error until
+// then, so a pause between two variants still applies. The first variant gets ctx.retries;
+// a later one at most one retry, and none for a 403, 404 or 410.
 Outcome download_x_variants(
     Task& task, std::mutex& task_mu, const EngineCtx& ctx, TransferPlan plan,
     const protocols::sites::XResolved& video) {
@@ -1123,7 +1145,10 @@ Outcome download_x_variants(
         variants.push_back({video.url, video.is_hls ? "HLS" : "MP4", video.bitrate, video.is_hls});
     }
     auto own_name = [&](bool hls) { return video.title.value_or("") + (hls ? ".m3u8" : ".mp4"); };
-    // A name this resolution chose follows the variant's type; a name the user chose stays.
+    auto names_playlist = [](const std::string& name) { return to_lower_ascii(name).ends_with(".m3u8"); };
+    // A name this resolution chose (now or in an earlier run of the task) follows the
+    // variant's type. A name the user chose stays, and only variants of its type are tried:
+    // a playlist is not saved as "clip.mp4", nor a video as "clip.m3u8".
     bool renameable = false;
     {
         std::lock_guard lock(task_mu);
@@ -1134,19 +1159,38 @@ Outcome download_x_variants(
         renameable = !task.suggested_name ||
                      (video.title && (task.suggested_name == own_name(false) ||
                                       task.suggested_name == own_name(true)));
+        if (!renameable) {
+            const bool playlist_name = names_playlist(*task.suggested_name);
+            std::vector<protocols::sites::XVariant> kept;
+            for (auto& v : variants) {
+                if (v.is_hls == playlist_name) {
+                    kept.push_back(std::move(v));
+                } else {
+                    task.append_log("X: " + v.label + " skipped: the file name " + *task.suggested_name +
+                                    (playlist_name ? " is for a playlist" : " is not for a playlist"));
+                }
+            }
+            // With nothing of the name's type the old behaviour stands: the first variant.
+            if (kept.empty()) kept.push_back(std::move(variants.front()));
+            variants = std::move(kept);
+        }
     }
 
-    Outcome outcome = Outcome::Failed;
+    plan.defer_failure = true;
     for (std::size_t i = 0; i < variants.size(); ++i) {
         const auto& variant = variants[i];
         {
             std::lock_guard lock(task_mu);
+            if (ctx.stop.stop_requested()) {
+                task.status = Status::Paused;
+                return Outcome::Paused;
+            }
             task.resolved_url = variant.url;
-            if (i == 0) {
-                task.append_log("X: " + variant.label);
-            } else {
-                // Nothing of the failed variant belongs to this one: with no saved
-                // progress the transfer truncates the part file and starts at byte 0.
+            task.append_log("X: " + variant.label);
+            // Nothing of another variant belongs to this one: with no saved progress the
+            // transfer truncates the part file and starts at byte 0. (In a new run the
+            // saved progress of the same variant is kept, and resumed when it still fits.)
+            auto drop_progress = [&] {
                 task.segments.clear();
                 task.total.reset();
                 task.resumable = false;
@@ -1155,31 +1199,50 @@ Outcome download_x_variants(
                 task.final_url.reset();
                 task.header_checksums.clear();
                 task.verification.reset();
+            };
+            if (i > 0) {
+                drop_progress();
                 task.status = Status::Downloading;
-                task.error.reset();
-                if (renameable && variant.is_hls != variants[i - 1].is_hls) {
-                    // A playlist is not saved under the video's .mp4 name, nor the reverse.
-                    std::error_code ec;
-                    if (!task.file_name.empty()) std::filesystem::remove(task.part_path(), ec);
-                    task.file_name.clear();
-                    if (video.title) task.suggested_name = own_name(variant.is_hls);
-                }
+            }
+            // Also on a new run of the task: an earlier one may have fallen back to the
+            // playlist and left its name.
+            const bool wrong_type =
+                (video.title && task.suggested_name && names_playlist(*task.suggested_name) != variant.is_hls) ||
+                (!task.file_name.empty() && names_playlist(task.file_name) != variant.is_hls);
+            if (renameable && wrong_type) {
+                std::error_code ec;
+                if (!task.file_name.empty()) std::filesystem::remove(task.part_path(), ec);
+                task.file_name.clear();
+                drop_progress();
+                if (video.title) task.suggested_name = own_name(variant.is_hls);
             }
         }
         plan.x_hls_playlist = variant.is_hls;
-        bool fetch_failed = false;
-        outcome = transfer(task, task_mu, ctx, plan, fetch_failed);
-        if (outcome != Outcome::Failed || !fetch_failed || i + 1 == variants.size()) break;
+        if (i > 0) {
+            plan.retries = std::min<std::uint32_t>(ctx.retries, 1);
+            plan.no_retry_gone = true;
+        }
+        TransferFailure failure;
+        const Outcome outcome = transfer(task, task_mu, ctx, plan, failure);
+        if (outcome != Outcome::Failed) return outcome;
         std::string note;
         {
             std::lock_guard lock(task_mu);
-            note = "X: " + variant.label + " failed (" + task.error.value_or("download failed") +
-                   "); trying " + variants[i + 1].label;
+            if (ctx.stop.stop_requested()) {
+                task.status = Status::Paused;
+                return Outcome::Paused;
+            }
+            if (!failure.fetch || i + 1 == variants.size()) {
+                task.status = Status::Error;
+                task.error = failure.error.empty() ? "download failed" : failure.error;
+                return Outcome::Failed;
+            }
+            note = "X: " + variant.label + " failed (" + failure.error + "); trying " + variants[i + 1].label;
             task.append_log(note);
         }
         if (ctx.on_notice) ctx.on_notice(note);
     }
-    return outcome;
+    return Outcome::Failed;  // not reached: the last variant returns above
 }
 
 }  // namespace
