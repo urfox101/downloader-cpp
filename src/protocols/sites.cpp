@@ -26,7 +26,34 @@ struct InnerTubeClient {
     std::optional<std::uint32_t> android_sdk;
 };
 
+// Clients whose streams need neither a proof-of-origin (PO) token nor the player
+// JavaScript, most preferred first (after yt-dlp, 2026.12). ANDROID and IOS were dropped:
+// without a PO token googlevideo answers only about the first minute of their adaptive
+// streams and then 403s every later range. VISIONOS sometimes meets a bot check that
+// IOS_PRODUCER passes; IOS_PRODUCER only offers H.264 and AAC, which is all we pick.
 inline constexpr std::array<InnerTubeClient, 3> kClients{{
+    {
+        "VISIONOS",
+        101,
+        "1.02",
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15",
+        "Apple",
+        "RealityDevice17,1",
+        "visionOS",
+        "26.5.23O471",
+        std::nullopt,
+    },
+    {
+        "IOS_PRODUCER",
+        92,
+        "0.147.945",
+        "com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+        "Apple",
+        "iPhone16,2",
+        "iPhone",
+        "18.3.2.22D82",
+        std::nullopt,
+    },
     {
         "ANDROID_VR",
         28,
@@ -37,28 +64,6 @@ inline constexpr std::array<InnerTubeClient, 3> kClients{{
         "Android",
         "12L",
         32U,
-    },
-    {
-        "ANDROID",
-        3,
-        "20.10.38",
-        "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip",
-        "Google",
-        "Pixel 8",
-        "Android",
-        "14",
-        34U,
-    },
-    {
-        "IOS",
-        5,
-        "20.10.4",
-        "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
-        "Apple",
-        "iPhone16,2",
-        "iPhone",
-        "18.3.2.22D82",
-        std::nullopt,
     },
 }};
 
@@ -172,6 +177,30 @@ std::optional<std::uint64_t> parse_u64_field(const json::Value* v) {
         if (ec == std::errc() && ptr == s->data() + s->size()) return out;
     }
     return std::nullopt;
+}
+
+// googlevideo serves a stream that lacks a required PO token only for about its first
+// minute and answers 403 after that, so the last byte shows whether the whole stream
+// can be fetched. A stream of unknown length is assumed to be fine.
+Result<void> probe_stream_end(
+    IHttpClient& http, const MediaStream& stream, const std::string& user_agent,
+    std::stop_token stop, std::string_view proxy) {
+    if (!stream.length || *stream.length == 0) return Result<void>::ok();
+    HttpRequest req;
+    req.method = "GET";
+    req.url = stream.url;
+    req.user_agent = user_agent;
+    const std::string last = std::to_string(*stream.length - 1);
+    req.range = "bytes=" + last + "-" + last;
+    req.connect_timeout = std::chrono::seconds(10);
+    req.read_timeout = std::chrono::seconds(15);
+    if (!proxy.empty()) req.proxy = proxy;
+    auto resp = http.send(req, stop);
+    if (!resp) return Result<void>::err(resp.error());
+    if (!resp.value().is_success()) {
+        return Result<void>::err("http " + std::to_string(resp.value().status_code));
+    }
+    return Result<void>::ok();
 }
 
 std::optional<MediaStream> parse_yt_format(const json::Value& fmt) {
@@ -470,7 +499,8 @@ Result<YouTubeResolved> resolve_youtube(
     bool audio_only,
     std::string_view api_base,
     std::stop_token stop,
-    std::string_view proxy) {
+    std::string_view proxy,
+    bool probe_streams) {
     const auto vid = youtube_video_id(url);
     if (!vid) {
         return Result<YouTubeResolved>::err("YouTube: unsupported URL (single video links only)");
@@ -491,6 +521,7 @@ Result<YouTubeResolved> resolve_youtube(
         cobj["deviceModel"] = client.device_model;
         cobj["osName"] = client.os_name;
         cobj["osVersion"] = client.os_version;
+        cobj["userAgent"] = client.user_agent;
         cobj["hl"] = "en";
         cobj["gl"] = "US";
         if (client.android_sdk) cobj["androidSdkVersion"] = static_cast<std::uint64_t>(*client.android_sdk);
@@ -585,32 +616,49 @@ Result<YouTubeResolved> resolve_youtube(
             }
         }
 
+        // Candidates from best to worst; with probe_streams the first whose streams can
+        // be fetched to the end wins, otherwise the next client is asked.
+        std::vector<YouTubeChoiceKind> order;
         if (audio_only) {
-            if (best_aud) {
-                out.kind = YouTubeChoiceKind::Audio;
-                out.audio = std::move(best_aud);
-                return Result<YouTubeResolved>::ok(std::move(out));
-            }
-            if (best_prog) {
-                out.kind = YouTubeChoiceKind::Progressive;
-                return Result<YouTubeResolved>::ok(std::move(out));
-            }
+            if (best_aud) order.push_back(YouTubeChoiceKind::Audio);
+            if (best_prog) order.push_back(YouTubeChoiceKind::Progressive);
         } else {
-            if (best_vid && best_aud) {
-                out.kind = YouTubeChoiceKind::Split;
-                out.video = std::move(best_vid);
-                out.audio = std::move(best_aud);
-                return Result<YouTubeResolved>::ok(std::move(out));
-            }
-            if (best_prog) {
-                out.kind = YouTubeChoiceKind::Progressive;
-                return Result<YouTubeResolved>::ok(std::move(out));
-            }
+            if (best_vid && best_aud) order.push_back(YouTubeChoiceKind::Split);
+            if (best_prog) order.push_back(YouTubeChoiceKind::Progressive);
             if (const auto* hls = sd->get("hlsManifestUrl"); hls && hls->as_string()) {
-                out.kind = YouTubeChoiceKind::Hls;
                 out.hls_url = std::string(*hls->as_string());
-                return Result<YouTubeResolved>::ok(std::move(out));
+                order.push_back(YouTubeChoiceKind::Hls);
             }
+        }
+        for (const auto kind : order) {
+            std::vector<const MediaStream*> streams;
+            if (kind == YouTubeChoiceKind::Split) streams = {&*best_vid, &*best_aud};
+            if (kind == YouTubeChoiceKind::Audio) streams = {&*best_aud};
+            if (kind == YouTubeChoiceKind::Progressive) streams = {&*best_prog};
+            std::string limited;
+            if (probe_streams) {
+                for (const auto* stream : streams) {
+                    if (stop.stop_requested()) return Result<YouTubeResolved>::err("cancelled");
+                    if (auto probed = probe_stream_end(http, *stream, out.user_agent, stop, proxy);
+                        !probed) {
+                        limited = probed.error();
+                        break;
+                    }
+                }
+            }
+            if (!limited.empty()) {
+                last_reason = std::string("streams from the ") + client.name +
+                              " client cannot be fetched to the end (" + limited + ")";
+                continue;
+            }
+            out.kind = kind;
+            if (kind == YouTubeChoiceKind::Split) {
+                out.video = best_vid;
+                out.audio = best_aud;
+            } else if (kind == YouTubeChoiceKind::Audio) {
+                out.audio = best_aud;
+            }
+            return Result<YouTubeResolved>::ok(std::move(out));
         }
     }
 
@@ -618,7 +666,7 @@ Result<YouTubeResolved> resolve_youtube(
         return Result<YouTubeResolved>::err("YouTube: " + last_reason);
     }
     return Result<YouTubeResolved>::err(
-        "YouTube: no fully downloadable stream (clients tried: ANDROID_VR, ANDROID, IOS)");
+        "YouTube: no fully downloadable stream (clients tried: VISIONOS, IOS_PRODUCER, ANDROID_VR)");
 }
 
 Result<XResolved> resolve_x(

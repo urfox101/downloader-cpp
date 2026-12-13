@@ -77,13 +77,17 @@ struct GitHubRepoResolved {
 
 // Online resolvers (injectable base URL for deterministic loopback tests). `proxy` is the
 // configured proxy (empty: none); every request a resolver makes goes through it.
+// `probe_streams`: fetch the last byte of each chosen stream and move on to the next
+// InnerTube client when googlevideo refuses it (a stream that needs a PO token).
+// Media requests must reuse YouTubeResolved::user_agent.
 [[nodiscard]] Result<YouTubeResolved> resolve_youtube(
     IHttpClient& http,
     std::string_view url,
     bool audio_only = false,
     std::string_view api_base = "https://www.youtube.com/",
     std::stop_token stop = {},
-    std::string_view proxy = {});
+    std::string_view proxy = {},
+    bool probe_streams = false);
 
 [[nodiscard]] Result<XResolved> resolve_x(
     IHttpClient& http,
