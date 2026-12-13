@@ -831,7 +831,7 @@ Result<XResolved> resolve_x(
     HttpRequest req;
     req.method = "GET";
     req.url = endpoint;
-    req.user_agent = "Mozilla/5.0 (compatible; Downloader-Cpp/0.12.2)";
+    req.user_agent = "Mozilla/5.0 (compatible; Downloader-Cpp/0.13.0)";
     if (!proxy.empty()) req.proxy = proxy;
 
     auto resp = http.send(req, stop);
