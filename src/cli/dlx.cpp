@@ -35,7 +35,10 @@ void handle_sigint(int) {
     g_stop.request_stop();
 }
 
+// The progress reporter and a download's notices emit from different threads.
 void emit_ndjson(const dlcore::json::Value& v) {
+    static std::mutex mu;
+    std::lock_guard lock(mu);
     std::cout << dlcore::json::dump_compact(v) << '\n';
     std::cout.flush();
 }
@@ -80,7 +83,7 @@ void print_schema() {
     Object s;
     s["name"] = "dlx";
     s["version"] = std::string(dlcore::kAppVersion);
-    s["events"] = Array{"tools", "start", "progress", "done", "error", "summary"};
+    s["events"] = Array{"tools", "start", "progress", "notice", "done", "error", "summary"};
     Object codes;
     codes["0"] = "success";
     codes["1"] = "failed";
@@ -408,26 +411,9 @@ int main(int argc, char* argv[]) {
             site_resolved = true;
             if (audio) task.kind = dlcore::DownloadKind::Audio;
         } else if (dlcore::protocols::sites::x_status_id(url)) {
-            auto xv = dlcore::protocols::sites::resolve_x(*http, url, "https://cdn.syndication.twimg.com/", g_stop.get_token(), proxy);
-            if (!xv) {
-                ++failed;
-                const auto code = dlcore::error_code(xv.error());
-                max_exit = std::max(max_exit, dlcore::exit_code_for_error(code));
-                if (json_mode) {
-                    dlcore::json::Object e;
-                    e["event"] = "error"; e["url"] = url; e["code"] = std::string(code); e["message"] = xv.error();
-                    emit_ndjson(dlcore::json::Value(std::move(e)));
-                } else {
-                    std::cerr << "Failed: " << xv.error() << '\n';
-                }
-                spawn_hook(dlcore::modules::HookEvent::failed(task, xv.error()), url);
-                continue;
-            }
+            // The engine resolves X links itself: it tries the video's variants best first
+            // and moves on to the next one when a variant cannot be fetched.
             site_resolved = true;
-            effective_url = xv.value().url;
-            if (!out_name && xv.value().title) {
-                task.suggested_name = *xv.value().title + (xv.value().is_hls ? ".m3u8" : ".mp4");
-            }
         } else if (dlcore::protocols::sites::facebook_reel_id(url)) {
             auto fb = dlcore::protocols::sites::resolve_facebook_reel(*http, url, std::nullopt, {}, g_stop.get_token(), proxy);
             if (!fb) {
@@ -482,6 +468,17 @@ int main(int argc, char* argv[]) {
         ctx.stop = g_stop.get_token();
         // Built-in site resolvers take precedence over resolver modules.
         if (!site_resolved) ctx.modules = registry;
+        ctx.on_notice = [&](const std::string& note) {
+            if (json_mode) {
+                dlcore::json::Object e;
+                e["event"] = "notice";
+                e["url"] = url;
+                e["message"] = note;
+                emit_ndjson(dlcore::json::Value(std::move(e)));
+            } else if (!quiet) {
+                std::cerr << '\n' << note << '\n';  // below the progress line
+            }
+        };
 
         const auto t0 = std::chrono::steady_clock::now();
         std::atomic<bool> done_flag{false};
