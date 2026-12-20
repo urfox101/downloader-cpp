@@ -406,6 +406,109 @@ void test_x_card_invalid_json() {
     }
 }
 
+// X's GraphQL API as the resolver sees it: guest token, then the tweet. Anything else, the
+// syndication API included, answers `syndication` (403 when empty, as since 2026-12).
+struct XApi {
+    std::string tweet;  // the body of TweetResultByRestId; empty: HTTP 404
+    std::string guest = R"({"guest_token":"2134608080688337193"})";  // empty: HTTP 403
+    std::string syndication{};
+
+    std::shared_ptr<FakeHttp> http() const {
+        return std::make_shared<FakeHttp>([api = *this](const HttpRequest& req, std::stop_token) -> Result<HttpResponse> {
+            auto answer = [](const std::string& body, std::uint16_t status) {
+                return Result<HttpResponse>::ok(body.empty() ? make_response(status, {}, "") : make_response(200, {}, body));
+            };
+            if (req.url == "https://api.x.com/1.1/guest/activate.json") return answer(api.guest, 403);
+            if (req.url.starts_with("https://api.x.com/graphql/")) return answer(api.tweet, 404);
+            return answer(api.syndication, 403);
+        });
+    }
+};
+
+constexpr const char* kXPost = "https://x.com/azakhary/status/2133998121222836352/video/1";
+
+std::string x_graphql(const std::string& result) { return R"({"data":{"tweetResult":{"result":)" + result + "}}}"; }
+
+// "extended_entities" of a post with one video, trimmed from a real answer (2026-12).
+std::string x_entities(const std::string& name) {
+    return R"("extended_entities":{"media":[{"type":"video","video_info":{"variants":[)"
+           R"({"content_type":"application/x-mpegURL","url":"https://video.twimg.com/)" + name + R"(/pl/p.m3u8?tag=29"},)"
+           R"({"bitrate":2176000,"content_type":"video/mp4","url":"https://video.twimg.com/)" + name + R"(/vid/avc1/1280x720/b.mp4?tag=29"},)"
+           R"({"bitrate":10368000,"content_type":"video/mp4","url":"https://video.twimg.com/)" + name + R"(/vid/avc1/1920x1080/a.mp4?tag=29"}]}}]})";
+}
+
+// REGRESSION (sites.cpp resolve_x): the syndication API, the only source until 0.13.0, began to
+// answer 403 for every post. The GraphQL API with a guest token now comes first.
+void test_x_graphql_guest() {
+    const auto http = XApi{x_graphql(R"({"__typename":"Tweet","legacy":{"full_text":"After the hands demo\nmore",)" +
+                                     x_entities("own") + "}}")}.http();
+    const auto x = protocols::sites::resolve_x(*http, kXPost);
+    PT_CHECK_MSG(x.is_ok(), (x ? std::string() : x.error()));
+    if (!x) return;
+    PT_CHECK(x_labels(x.value()) == (std::vector<std::string>{"1080p", "720p", "HLS"}));
+    PT_CHECK(x.value().url == "https://video.twimg.com/own/vid/avc1/1920x1080/a.mp4?tag=29");
+    PT_CHECK(x.value().title == "After the hands demo");
+
+    const auto reqs = http->requests();
+    PT_CHECK_MSG(reqs.size() == 2, reqs.size() << " requests");
+    if (reqs.size() != 2) return;
+    PT_CHECK(reqs[0].method == "POST" && reqs[0].authorization && reqs[0].authorization->starts_with("Bearer "));
+    PT_CHECK(reqs[1].method == "GET" && reqs[1].authorization == reqs[0].authorization);
+    PT_CHECK(reqs[1].url.find("%22tweetId%22%3A%222133998121222836352%22") != std::string::npos);
+    PT_CHECK(reqs[1].headers.size() == 1 && reqs[1].headers[0].first == "X-Guest-Token" &&
+             reqs[1].headers[0].second == "2134608080688337193");
+}
+
+// The other places a GraphQL tweet keeps its video: the wrapper around a post with limited
+// actions, an ad's card (binding_values is a key/value list here), a quoted post, a repost.
+void test_x_graphql_shapes() {
+    const std::string post = R"({"__typename":"Tweet","legacy":{"full_text":"t",)" + x_entities("v") + "}}";
+    const std::string limited = R"({"__typename":"TweetWithVisibilityResults","tweet":)" + post + "}";
+    const auto ad = json::parse(kXAdTweet);
+    PT_CHECK(static_cast<bool>(ad));
+    if (!ad) return;
+    const auto* unified = ad.value->get("card")->get("binding_values")->get("unified_card");
+    for (const std::string& result : {
+             limited,
+             R"({"legacy":{"full_text":"ad"},"card":{"legacy":{"binding_values":[{"key":"card_url","value":{"string_value":"u"}},)"
+             R"({"key":"unified_card","value":)" + json::dump_compact(*unified) + "}]}}}",
+             R"({"legacy":{"full_text":"q"},"quoted_status_result":{"result":)" + post + "}}",
+             R"({"legacy":{"full_text":"q"},"quoted_status_result":{"result":)" + limited + "}}",
+             R"({"legacy":{"full_text":"RT","retweeted_status_result":{"result":)" + post + "}}}"}) {
+        const auto x = protocols::sites::resolve_x(*XApi{x_graphql(result)}.http(), kXPost);
+        PT_CHECK_MSG(x && x.value().variants.front().label == "1080p", result << " -> " << (x ? x.value().url : x.error()));
+    }
+    const auto none = protocols::sites::resolve_x(*XApi{x_graphql(R"({"legacy":{"full_text":"words"}})")}.http(), kXPost);
+    PT_CHECK_MSG(!none && none.error() == "x: tweet has no video", (none ? none.value().url : none.error()));
+}
+
+// When the GraphQL API fails, the syndication API is asked; when both fail, the error says why.
+void test_x_graphql_failures() {
+    const std::string bad_token = R"({"guest_token":"1\r\nX-Evil: 1"})";
+    const std::string post = R"({"legacy":{)" + x_entities("v") + "}}";
+    struct Case { XApi api; const char* reason; };
+    for (Case c : {Case{XApi{x_graphql(post), ""}, "guest token: HTTP 403"},
+                   Case{XApi{x_graphql(post), bad_token}, "guest token: unexpected response"},
+                   Case{XApi{""}, "HTTP 404"},
+                   Case{XApi{"<html>"}, "invalid JSON"},
+                   Case{XApi{R"({"errors":[{"message":"x"}]})"}, "unexpected response"},
+                   Case{XApi{R"({"data":{"tweetResult":{}}})"}, "post not found"},
+                   Case{XApi{x_graphql("[]")}, "post withheld or deleted"},
+                   Case{XApi{x_graphql(R"({"__typename":"TweetTombstone"})")}, "post withheld or deleted"},
+                   Case{XApi{x_graphql(R"({"reason":"NsfwLoggedOut"})")}, "age-restricted post, X requires a login"},
+                   Case{XApi{x_graphql(R"({"reason":"Protected"})")}, "protected account, X requires a login"}}) {
+        const auto both = protocols::sites::resolve_x(*c.api.http(), kXPost);
+        const std::string want = std::string("x: tweet is unavailable (") + c.reason + ")";
+        PT_CHECK_MSG(!both && both.error() == want, want << " <> " << (both ? both.value().url : both.error()));
+
+        c.api.syndication = std::string(kXAdTweet);
+        const auto http = c.api.http();
+        const auto x = protocols::sites::resolve_x(*http, kXPost);
+        PT_CHECK_MSG(x && x.value().variants.front().label == "1080p", c.reason << " -> " << (x ? x.value().url : x.error()));
+        PT_CHECK(http->requests().back().url.starts_with("https://cdn.syndication.twimg.com/tweet-result?id=2133998121222836352&token="));
+    }
+}
+
 // Serves `data` as a server with Range support does.
 Result<HttpResponse> serve_ranged(const HttpRequest& req, const std::string& data) {
     const auto rr = requested_range(req);
@@ -901,6 +1004,9 @@ int main(int argc, char** argv) {
     s.test("x.quoted_tweet_card", test_x_quoted_tweet_card);
     s.test("x.card_untrusted_host_rejected", test_x_card_untrusted_host_rejected);
     s.test("x.card_invalid_json_has_no_video", test_x_card_invalid_json);
+    s.test("x.graphql_guest", test_x_graphql_guest);
+    s.test("x.graphql_shapes", test_x_graphql_shapes);
+    s.test("x.graphql_failures_fall_back", test_x_graphql_failures);
     s.isolated("engine.x_variant_fallback", 60000, [&] { test_x_variant_fallback(tmp.path()); });
     s.isolated("engine.x_restart_after_playlist_fallback", 60000, [&] { test_x_restart_after_playlist_fallback(tmp.path()); });
     s.isolated("engine.x_fixed_name_skips_playlist", 60000, [&] { test_x_fixed_name_skips_playlist(tmp.path()); });

@@ -438,7 +438,7 @@ int main(int argc, char* argv[]) {
         EXPECT(yt.value().audio->url == "https://cdn.example/audio.m4a");
 
         const auto xv = dlcore::protocols::sites::resolve_x(
-            *http, "https://x.com/someone/status/1234567890123456789", base);
+            *http, "https://x.com/someone/status/1234567890123456789", {base, base});
         EXPECT(xv.is_ok());
         EXPECT(xv.value().title == "Awesome C++20 clip");
         EXPECT(xv.value().url == "https://video.twimg.com/hd.mp4");

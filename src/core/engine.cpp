@@ -494,7 +494,7 @@ Outcome download_task(Task& task, std::mutex& task_mu, const EngineCtx& ctx) {
         task.user_agent = resolved.user_agent;
     } else if (protocols::sites::x_status_id(raw_url)) {
         auto xv = protocols::sites::resolve_x(
-            *ctx.http, raw_url, "https://cdn.syndication.twimg.com/", ctx.stop, ctx.proxy);
+            *ctx.http, raw_url, {}, ctx.stop, ctx.proxy);
         if (!xv) return fail_or_pause(xv.error());
         x_video = std::move(xv.value());
     } else if (protocols::sites::github_repo_ref(raw_url)) {
