@@ -811,45 +811,174 @@ std::vector<XVariant> x_tweet_variants(const json::Value& tweet) {
     return out;
 }
 
+// The web client's public bearer token and TweetResultByRestId query. X changes the query id
+// and the feature list now and then; yt-dlp's twitter.py tracks the current ones.
+constexpr std::string_view kXBearer =
+    "Bearer AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs"
+    "%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA";
+constexpr std::string_view kXTweetQuery = "graphql/2ICDjqPd81tulZcYrtpTuQ/TweetResultByRestId";
+constexpr std::string_view kXFeatures =
+    R"({"creator_subscriptions_tweet_preview_api_enabled":true,)"
+    R"("tweetypie_unmention_optimization_enabled":true,)"
+    R"("responsive_web_edit_tweet_api_enabled":true,)"
+    R"("graphql_is_translatable_rweb_tweet_is_translatable_enabled":true,)"
+    R"("view_counts_everywhere_api_enabled":true,)"
+    R"("longform_notetweets_consumption_enabled":true,)"
+    R"("responsive_web_twitter_article_tweet_consumption_enabled":false,)"
+    R"("tweet_awards_web_tipping_enabled":false,)"
+    R"("freedom_of_speech_not_reach_fetch_enabled":true,)"
+    R"("standardized_nudges_misinfo":true,)"
+    R"("tweet_with_visibility_results_prefer_gql_limited_actions_policy_enabled":true,)"
+    R"("longform_notetweets_rich_text_read_enabled":true,)"
+    R"("longform_notetweets_inline_media_enabled":true,)"
+    R"("responsive_web_graphql_exclude_directive_enabled":true,)"
+    R"("verified_phone_label_enabled":false,)"
+    R"("responsive_web_media_download_video_enabled":false,)"
+    R"("responsive_web_graphql_skip_user_profile_image_extensions_enabled":false,)"
+    R"("responsive_web_graphql_timeline_navigation_enabled":true,)"
+    R"("responsive_web_enhance_cards_enabled":false})";
+
+std::string with_trailing_slash(std::string_view base) {
+    std::string out(base);
+    if (!out.empty() && out.back() != '/') out.push_back('/');
+    return out;
+}
+
+// Sends `req` and parses the answer as a JSON object; the error is a short reason.
+Result<json::Value> x_fetch_json(
+    IHttpClient& http, HttpRequest req, std::stop_token stop, std::string_view proxy) {
+    req.user_agent = "Mozilla/5.0 (compatible; Downloader-Cpp/0.13.1)";
+    if (!proxy.empty()) req.proxy = proxy;
+    auto resp = http.send(req, stop);
+    if (!resp) return Result<json::Value>::err(resp.error());
+    if (!resp.value().is_success() || !resp.value().body) {
+        return Result<json::Value>::err("HTTP " + std::to_string(resp.value().status_code));
+    }
+    auto body = read_body_limited(*resp.value().body, kMaxApiBody, stop);
+    if (!body) return Result<json::Value>::err("failed to read the response");
+    auto parsed = json::parse(body.value());
+    if (!parsed || !parsed.value->is_object()) return Result<json::Value>::err("invalid JSON");
+    return Result<json::Value>::ok(std::move(*parsed.value));
+}
+
+// The value at a path of object keys, or null.
+const json::Value* json_at(const json::Value* v, std::initializer_list<std::string_view> path) {
+    for (const auto key : path) {
+        if (!v) return nullptr;
+        v = v->get(key);
+    }
+    return v;
+}
+
+// Skips the wrapper around a tweet with limited actions.
+const json::Value* x_unwrap(const json::Value* result) {
+    const auto* inner = result ? result->get("tweet") : nullptr;
+    return inner && inner->is_object() ? inner : result;
+}
+
+// A GraphQL tweet in the syndication shape that x_tweet_variants reads: "text",
+// "mediaDetails", "card" with binding_values as an object, and "quoted_tweet".
+json::Value x_from_graphql(const json::Value& result, bool with_quoted) {
+    const json::Value* tweet = x_unwrap(&result);
+    if (const auto* original = json_at(tweet, {"legacy", "retweeted_status_result", "result"})) {
+        tweet = x_unwrap(original);
+    }
+    json::Object out;
+    if (const auto* text = json_at(tweet, {"legacy", "full_text"})) out["text"] = *text;
+    if (const auto* media = json_at(tweet, {"legacy", "extended_entities", "media"})) {
+        out["mediaDetails"] = *media;
+    }
+    if (const auto* list = json_at(tweet, {"card", "legacy", "binding_values"}); list && list->as_array()) {
+        json::Object bindings;
+        for (const auto& entry : *list->as_array()) {
+            const auto* key = entry.get("key");
+            const auto* value = entry.get("value");
+            if (key && key->as_string() && value) bindings[std::string(*key->as_string())] = *value;
+        }
+        json::Object card;
+        card["binding_values"] = std::move(bindings);
+        out["card"] = std::move(card);
+    }
+    if (with_quoted) {
+        if (const auto* quoted = json_at(tweet, {"quoted_status_result", "result"})) {
+            out["quoted_tweet"] = x_from_graphql(*quoted, false);
+        }
+    }
+    return json::Value(std::move(out));
+}
+
+Result<json::Value> x_graphql_tweet(
+    IHttpClient& http, const std::string& id, std::string_view api_base, std::stop_token stop, std::string_view proxy) {
+    const std::string base = with_trailing_slash(api_base);
+    HttpRequest activate;
+    activate.method = "POST";
+    activate.url = base + "1.1/guest/activate.json";
+    activate.authorization = kXBearer;
+    activate.body = "";
+    const auto guest = x_fetch_json(http, std::move(activate), stop, proxy);
+    if (!guest) return Result<json::Value>::err("guest token: " + guest.error());
+    const auto* token = guest.value().get("guest_token");
+    // The token goes into a header, so nothing but digits is accepted.
+    if (!token || !token->as_string() || token->as_string()->empty() || !is_all_digits(*token->as_string())) {
+        return Result<json::Value>::err("guest token: unexpected response");
+    }
+
+    HttpRequest query;
+    query.url = base + std::string(kXTweetQuery) + "?variables=" +
+                percent_encode_filename(
+                    R"({"tweetId":")" + id +
+                    R"(","withCommunity":false,"includePromotedContent":false,"withVoice":false})") +
+                "&features=" + percent_encode_filename(kXFeatures);
+    query.authorization = kXBearer;
+    query.headers.emplace_back("X-Guest-Token", std::string(*token->as_string()));
+    const auto answer = x_fetch_json(http, std::move(query), stop, proxy);
+    if (!answer) return Result<json::Value>::err(answer.error());
+
+    const auto* found = json_at(&answer.value(), {"data", "tweetResult"});
+    if (!found || !found->is_object()) return Result<json::Value>::err("unexpected response");
+    const auto* result = found->get("result");
+    if (!result) return Result<json::Value>::err("post not found");
+    if (const auto* tweet = x_unwrap(result); tweet->get("legacy")) {
+        return Result<json::Value>::ok(x_from_graphql(*result, true));
+    }
+    const auto* reason = result->get("reason");
+    const std::string_view why = reason ? reason->as_string().value_or("") : "";
+    if (why.starts_with("Nsfw")) return Result<json::Value>::err("age-restricted post, X requires a login");
+    if (why == "Protected") return Result<json::Value>::err("protected account, X requires a login");
+    return Result<json::Value>::err("post withheld or deleted");
+}
+
 }  // namespace
 
 Result<XResolved> resolve_x(
     IHttpClient& http,
     std::string_view url,
-    std::string_view syndication_base,
+    const XEndpoints& endpoints,
     std::stop_token stop,
     std::string_view proxy) {
     const auto sid = x_status_id(url);
     if (!sid) {
         return Result<XResolved>::err("x: unsupported URL (status links only)");
     }
-    std::string base(syndication_base);
-    if (!base.empty() && base.back() != '/') base.push_back('/');
-    const std::string endpoint =
-        base + "tweet-result?id=" + *sid + "&token=" + x_syndication_token(*sid);
 
-    HttpRequest req;
-    req.method = "GET";
-    req.url = endpoint;
-    req.user_agent = "Mozilla/5.0 (compatible; Downloader-Cpp/0.13.0)";
-    if (!proxy.empty()) req.proxy = proxy;
-
-    auto resp = http.send(req, stop);
-    if (!resp) return Result<XResolved>::err(resp.error());
-    if (resp.value().status_code == 404 || !resp.value().is_success() || !resp.value().body) {
-        return Result<XResolved>::err("x: tweet is unavailable");
+    auto tweet = x_graphql_tweet(http, *sid, endpoints.api, stop, proxy);
+    if (!tweet) {
+        if (stop.stop_requested()) return Result<XResolved>::err("cancelled");
+        HttpRequest req;
+        req.url = with_trailing_slash(endpoints.syndication) + "tweet-result?id=" + *sid +
+                  "&token=" + x_syndication_token(*sid);
+        auto syndicated = x_fetch_json(http, std::move(req), stop, proxy);
+        if (!syndicated) {
+            // Only the GraphQL reason: the syndication API answers 403 whatever is wrong, and
+            // error_code() would take that for a missing login.
+            return Result<XResolved>::err("x: tweet is unavailable (" + tweet.error() + ")");
+        }
+        tweet = std::move(syndicated);
     }
-
-    auto body = read_body_limited(*resp.value().body, kMaxApiBody, stop);
-    if (!body) return Result<XResolved>::err("x: failed to read syndication response");
-
-    const auto parsed = json::parse(body.value());
-    if (!parsed || !parsed.value->is_object()) {
-        return Result<XResolved>::err("x: invalid syndication JSON");
-    }
+    const json::Value& post = tweet.value();
 
     std::optional<std::string> title;
-    if (const auto* txt = parsed.value->get("text"); txt && txt->as_string()) {
+    if (const auto* txt = post.get("text"); txt && txt->as_string()) {
         std::string first_line(*txt->as_string());
         if (const auto nl = first_line.find('\n'); nl != std::string::npos) first_line.resize(nl);
         first_line = trim_ascii(first_line);
@@ -857,9 +986,9 @@ Result<XResolved> resolve_x(
         if (!first_line.empty()) title = sanitize_filename(first_line);
     }
 
-    auto variants = x_tweet_variants(*parsed.value);
+    auto variants = x_tweet_variants(post);
     if (variants.empty()) {
-        if (const auto* quoted = parsed.value->get("quoted_tweet"); quoted && quoted->is_object()) {
+        if (const auto* quoted = post.get("quoted_tweet"); quoted && quoted->is_object()) {
             variants = x_tweet_variants(*quoted);
         }
     }

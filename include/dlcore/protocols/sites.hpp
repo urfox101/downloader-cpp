@@ -102,13 +102,19 @@ struct GitHubRepoResolved {
     std::string_view proxy = {},
     bool probe_streams = false);
 
-// X: the syndication API's tweet-result. The first video is taken from the tweet's "video"
-// and "mediaDetails", then from the media of its unified card (ads and promoted posts),
-// then the same way from the quoted tweet. Card media must be on https://*.twimg.com.
+struct XEndpoints {
+    std::string_view api = "https://api.x.com/";
+    std::string_view syndication = "https://cdn.syndication.twimg.com/";
+};
+
+// X: the web client's GraphQL API with a guest token, or the syndication API's tweet-result
+// when that fails. The first video is taken from the tweet's own media, then from the media
+// of its unified card (ads and promoted posts), then the same way from the quoted tweet.
+// Card media must be on https://*.twimg.com.
 [[nodiscard]] Result<XResolved> resolve_x(
     IHttpClient& http,
     std::string_view url,
-    std::string_view syndication_base = "https://cdn.syndication.twimg.com/",
+    const XEndpoints& endpoints = {},
     std::stop_token stop = {},
     std::string_view proxy = {});
 

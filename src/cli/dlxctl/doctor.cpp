@@ -289,6 +289,7 @@ CliResult<Output> run_doctor(const Globals& g, const Parsed& p) {
     checks.push_back(binaries_check());
     if (p.has("online")) {
         checks.push_back(site_check("net-youtube", "https://www.youtube.com"));
+        checks.push_back(site_check("net-twitter-api", "https://api.x.com"));
         checks.push_back(site_check("net-twitter-syndication", "https://cdn.syndication.twimg.com"));
     }
 
