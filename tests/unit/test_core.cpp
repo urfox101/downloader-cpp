@@ -671,6 +671,18 @@ void test_sites_and_torrent_parsers() {
     EXPECT(facebook_reel_id("https://fb.watch/abcXYZ123/") == "abcXYZ123");
     EXPECT(!facebook_reel_id("https://www.facebook.com/profile.php?id=123").has_value());
 
+    // Threads post and share links
+    for (const char* link : {"https://www.threads.com/@goosetria/post/DhKuwcyAiRk", "https://threads.net/@a.b_c/post/DhKuwcyAiRk/?xmt=AQG0",
+                             "https://www.threads.com/@goosetria/post/DhKuwcyAiRk/media", "https://www.threads.net/t/DhKuwcyAiRk"}) {
+        EXPECT(threads_link_code(link) == "DhKuwcyAiRk");
+    }
+    EXPECT(threads_link_code("https://www.threads.com/share/FZLzDUZXL") == "FZLzDUZXL");
+    for (const char* link : {"https://www.threads.com/@goosetria", "https://www.threads.com/", "https://www.threads.com/search?q=x",
+                             "https://www.threads.com/share", "https://www.threads.com/@a/post/bad%20code",
+                             "https://threads.com.evil.example/share/FZLzDUZXL", "ftp://www.threads.com/share/FZLzDUZXL"}) {
+        EXPECT(!threads_link_code(link).has_value());
+    }
+
     // Bencode round-trip & .torrent parsing
     const std::string payload = "Hello BitTorrent C++20!";
     dlcore::Sha1Hasher sh;

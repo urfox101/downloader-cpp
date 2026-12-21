@@ -383,6 +383,7 @@ void test_output_urls() {
     EXPECT(modules::builtin_protocol_handles("https://h/x.metalink", DownloadKind::Auto));
     EXPECT(modules::builtin_protocol_handles("https://h/x", DownloadKind::Video));
     EXPECT(modules::builtin_protocol_handles("https://www.youtube.com/watch?v=dQw4w9WgXcQ", DownloadKind::Auto));
+    EXPECT(modules::builtin_protocol_handles("https://www.threads.com/share/FZLzDUZXL", DownloadKind::Auto));
     EXPECT(!modules::builtin_protocol_handles("https://h/x.zip", DownloadKind::Auto));
 }
 

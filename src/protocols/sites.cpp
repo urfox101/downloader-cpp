@@ -69,6 +69,10 @@ inline constexpr std::array<InnerTubeClient, 3> kClients{{
 
 inline constexpr std::size_t kMaxApiBody = 4 * 1024 * 1024;
 inline constexpr std::uint32_t kMaxVideoHeight = 1080;
+// Facebook and Threads serve their full page only to a browser.
+inline constexpr const char* kBrowserUa =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 bool is_valid_yt_id(std::string_view id) noexcept {
     if (id.size() != 11) return false;
@@ -1147,14 +1151,10 @@ Result<FacebookResolved> resolve_facebook_reel(
         return Result<FacebookResolved>::err("facebook: unsupported URL (Reel or video links only)");
     }
 
-    constexpr const char* kFbUa =
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-        "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
-
     HttpRequest req;
     req.method = "GET";
     req.url = fetch_url_override.empty() ? std::string(url) : std::string(fetch_url_override);
-    req.user_agent = kFbUa;
+    req.user_agent = kBrowserUa;
     req.cookie = std::move(cookie);
     req.headers.emplace_back("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
     req.headers.emplace_back("Accept-Language", "en-US,en;q=0.9");
@@ -1196,7 +1196,7 @@ Result<FacebookResolved> resolve_facebook_reel(
     }
 
     FacebookResolved out;
-    out.user_agent = kFbUa;
+    out.user_agent = kBrowserUa;
     if (hd) {
         out.url = *hd;
         out.sd_url = sd;
@@ -1219,6 +1219,207 @@ Result<FacebookResolved> resolve_facebook_reel(
         out.title = "facebook_reel_" + *rid;
     }
     return Result<FacebookResolved>::ok(std::move(out));
+}
+
+namespace {
+
+struct ThreadsLink {
+    std::string_view code;
+    bool is_share{false};  // a share code: only its redirect tells the post's code
+};
+
+std::optional<ThreadsLink> parse_threads_path(std::string_view path) {
+    const auto segs = split_path(path);
+    ThreadsLink link;
+    if (segs.size() >= 3 && segs[0].size() > 1 && segs[0].front() == '@' && segs[1] == "post") {
+        link.code = segs[2];  // a tail such as /media is the same post
+    } else if (segs.size() == 2 && segs[0] == "t") {
+        link.code = segs[1];
+    } else if (segs.size() == 2 && segs[0] == "share") {
+        link.code = segs[1];
+        link.is_share = true;
+    } else {
+        return std::nullopt;
+    }
+    const bool valid = std::ranges::all_of(link.code, [](unsigned char c) {
+        return std::isalnum(c) || c == '-' || c == '_';
+    });
+    if (!valid) return std::nullopt;
+    return link;
+}
+
+bool is_threads_host(std::string_view host) {
+    return host == "threads.com" || host == "www.threads.com" || host == "threads.net" ||
+           host == "www.threads.net";
+}
+
+// The post with this code anywhere in `v`, or null. Its media keys tell a post from other
+// objects that only name the code.
+const json::Value* threads_find_post(const json::Value& v, std::string_view code) {
+    if (const auto* obj = v.as_object()) {
+        const auto* c = v.get("code");
+        if (c && c->as_string() == code && (v.get("video_versions") || v.get("carousel_media"))) {
+            return &v;
+        }
+        for (const auto& [key, child] : *obj) {
+            if (const auto* found = threads_find_post(child, code)) return found;
+        }
+    } else if (const auto* arr = v.as_array()) {
+        for (const auto& child : *arr) {
+            if (const auto* found = threads_find_post(child, code)) return found;
+        }
+    }
+    return nullptr;
+}
+
+// Adds the media's video, if it has one, to `out`; the first one added sets the URL.
+void threads_add_video(const json::Value& media, ThreadsResolved& out) {
+    const auto* versions = media.get("video_versions");
+    const auto* list = versions ? versions->as_array() : nullptr;
+    if (!list) return;
+    std::string best_url;
+    std::uint64_t best_width = 0;
+    std::uint64_t best_height = 0;
+    for (const auto& version : *list) {
+        const auto* u = version.get("url");
+        const auto url = u ? u->as_string() : std::nullopt;
+        if (!url) continue;
+        const auto parsed = parse_url(*url);
+        if (!parsed || parsed->scheme != "https" || parsed->host.empty()) continue;
+        const std::uint64_t width = parse_u64_field(version.get("width")).value_or(0);
+        // The versions of one video share its aspect ratio, so the width ranks them.
+        if (!best_url.empty() && width <= best_width) continue;
+        best_url = std::string(*url);
+        best_width = width;
+        best_height = parse_u64_field(version.get("height")).value_or(0);
+    }
+    if (best_url.empty()) return;
+    if (out.video_count++ > 0) return;
+    out.url = std::move(best_url);
+    out.height = best_height <= UINT32_MAX ? static_cast<std::uint32_t>(best_height) : 0;
+}
+
+void threads_add_post_videos(const json::Value& post, ThreadsResolved& out) {
+    threads_add_video(post, out);
+    const auto* carousel = post.get("carousel_media");
+    if (const auto* items = carousel ? carousel->as_array() : nullptr) {
+        for (const auto& item : *items) threads_add_video(item, out);
+    }
+}
+
+}  // namespace
+
+std::optional<std::string> threads_link_code(std::string_view url) {
+    const auto parsed = parse_url(url);
+    if (!parsed || (parsed->scheme != "http" && parsed->scheme != "https") ||
+        !is_threads_host(parsed->host)) {
+        return std::nullopt;
+    }
+    const auto link = parse_threads_path(parsed->path);
+    if (!link) return std::nullopt;
+    return std::string(link->code);
+}
+
+Result<ThreadsResolved> resolve_threads(
+    IHttpClient& http,
+    std::string_view url,
+    std::optional<std::string> cookie,
+    std::stop_token stop,
+    std::string_view proxy) {
+    if (!threads_link_code(url)) {
+        return Result<ThreadsResolved>::err("threads: unsupported URL (post or share links only)");
+    }
+
+    // Ask www.threads.com directly: threads.net and the bare domain redirect there, and a
+    // redirect to another origin drops the headers below. A tail such as /media is left out,
+    // as that page's post data has no caption.
+    const auto asked = parse_url(url);
+    const auto segs = split_path(asked->path);
+    HttpRequest req;
+    req.url = "https://www.threads.com";
+    for (std::size_t i = 0; i < std::min<std::size_t>(segs.size(), 3); ++i) {
+        req.url += "/" + std::string(segs[i]);
+    }
+    req.user_agent = kBrowserUa;
+    req.cookie = std::move(cookie);
+    // Without both of these Threads serves a shell page that has no post data.
+    req.headers.emplace_back("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
+    req.headers.emplace_back("Sec-Fetch-Mode", "navigate");
+    req.headers.emplace_back("Sec-Fetch-Dest", "document");
+    req.headers.emplace_back("Sec-Fetch-Site", "none");
+    req.headers.emplace_back("Accept-Language", "en-US,en;q=0.9");
+    if (!proxy.empty()) req.proxy = proxy;
+
+    auto resp = http.send(req, stop);
+    if (!resp) return Result<ThreadsResolved>::err(resp.error());
+    if (!resp.value().is_success() || !resp.value().body) {
+        return Result<ThreadsResolved>::err(
+            "threads: HTTP " + std::to_string(resp.value().status_code));
+    }
+
+    // A share link redirects to its post. A post that is gone redirects to the home page, and
+    // an unknown share code is not redirected at all.
+    const auto landed = parse_url(resp.value().final_url);
+    const auto link = landed && is_threads_host(landed->host) ? parse_threads_path(landed->path)
+                                                               : std::nullopt;
+    if (!link || link->is_share) {
+        return Result<ThreadsResolved>::err(
+            "threads: post not found (it may be deleted, private or the link is wrong)");
+    }
+
+    auto page = read_body_limited(*resp.value().body, 8 * 1024 * 1024, stop);
+    if (!page) return Result<ThreadsResolved>::err("threads: failed reading the post page");
+    const std::string_view html = page.value();
+
+    // The page holds many JSON scripts; parse only those that name the post and hold media.
+    const std::string code_field = "\"code\":\"" + std::string(link->code) + "\"";
+    constexpr std::string_view kScript = "<script type=\"application/json\"";
+    std::optional<json::Value> document;
+    const json::Value* post = nullptr;
+    for (std::size_t pos = 0; !post && (pos = html.find(kScript, pos)) != std::string_view::npos;) {
+        const auto open_end = html.find('>', pos);
+        if (open_end == std::string_view::npos) break;
+        const auto close = html.find("</script>", open_end);
+        if (close == std::string_view::npos) break;
+        const auto body = html.substr(open_end + 1, close - open_end - 1);
+        pos = close;
+        if (body.find(code_field) == std::string_view::npos ||
+            body.find("\"video_versions\"") == std::string_view::npos) {
+            continue;
+        }
+        document = json::parse(body).value;
+        if (document) post = threads_find_post(*document, link->code);
+    }
+    if (!post) {
+        return Result<ThreadsResolved>::err(
+            "threads: the page has no post data (the post may require a login)");
+    }
+
+    ThreadsResolved out;
+    threads_add_post_videos(*post, out);
+    if (out.url.empty()) {
+        const auto* share = json_at(post, {"text_post_app_info", "share_info"});
+        for (const std::string_view key : {"quoted_post", "quoted_attachment_post"}) {
+            const auto* quoted = share ? share->get(key) : nullptr;
+            if (quoted && out.url.empty()) threads_add_post_videos(*quoted, out);
+        }
+    }
+    if (out.url.empty()) return Result<ThreadsResolved>::err("threads: post has no video");
+
+    if (const auto* text = json_at(post, {"caption", "text"}); text && text->as_string()) {
+        std::string line = trim_ascii(*text->as_string());
+        if (const auto nl = line.find('\n'); nl != std::string::npos) line.resize(nl);
+        if (line.size() > 80) {
+            std::size_t cut = 80;
+            // Never cut inside a UTF-8 sequence: the rest would become '_' in the file name.
+            while (cut > 0 && (static_cast<unsigned char>(line[cut]) & 0xC0) == 0x80) --cut;
+            line.resize(cut);
+        }
+        line = trim_ascii(line);
+        if (!line.empty()) out.title = sanitize_filename(line);
+    }
+    if (!out.title) out.title = "threads_" + std::string(link->code);
+    return Result<ThreadsResolved>::ok(std::move(out));
 }
 
 }  // namespace dlcore::protocols::sites
