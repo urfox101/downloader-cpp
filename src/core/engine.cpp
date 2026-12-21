@@ -497,6 +497,23 @@ Outcome download_task(Task& task, std::mutex& task_mu, const EngineCtx& ctx) {
             *ctx.http, raw_url, {}, ctx.stop, ctx.proxy);
         if (!xv) return fail_or_pause(xv.error());
         x_video = std::move(xv.value());
+    } else if (protocols::sites::threads_link_code(raw_url)) {
+        auto post = protocols::sites::resolve_threads(
+            *ctx.http, raw_url, raw_cookie, ctx.stop, ctx.proxy);
+        if (!post) return fail_or_pause(post.error());
+        const auto& resolved = post.value();
+        std::lock_guard lock(task_mu);
+        task.resolved_url = resolved.url;
+        std::string note = "Threads: ";
+        note += resolved.height ? std::to_string(resolved.height) + "p MP4" : std::string("MP4");
+        if (resolved.video_count > 1) {
+            note += ", the first of " + std::to_string(resolved.video_count) + " videos in the post";
+        }
+        task.append_log(note);
+        if (!task.suggested_name && resolved.title) {
+            task.suggested_name = *resolved.title + ".mp4";
+            task.category = category_from_name(*task.suggested_name);
+        }
     } else if (protocols::sites::github_repo_ref(raw_url)) {
         auto archive = protocols::sites::resolve_github_repo(
             *ctx.http, raw_url, "https://api.github.com", ctx.stop, ctx.proxy);

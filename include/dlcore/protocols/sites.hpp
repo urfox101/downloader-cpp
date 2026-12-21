@@ -66,6 +66,13 @@ struct XResolved {
     std::vector<XVariant> variants;
 };
 
+struct ThreadsResolved {
+    std::string url;  // the largest progressive MP4 (video and sound in one file)
+    std::optional<std::string> title;
+    std::uint32_t height{0};       // 0: not given
+    std::size_t video_count{0};    // videos in the post; `url` is the first
+};
+
 struct GitHubRepoRef {
     std::string owner;
     std::string repo;
@@ -86,6 +93,8 @@ struct GitHubRepoResolved {
 [[nodiscard]] std::optional<std::string> x_status_id(std::string_view url);
 [[nodiscard]] std::string x_syndication_token(std::string_view status_id);
 [[nodiscard]] std::optional<std::string> facebook_reel_id(std::string_view url);
+// The code of a Threads post link (/@user/post/<CODE>, /t/<CODE>) or share link (/share/<CODE>).
+[[nodiscard]] std::optional<std::string> threads_link_code(std::string_view url);
 [[nodiscard]] std::optional<GitHubRepoRef> github_repo_ref(std::string_view url);
 
 // Online resolvers (injectable base URL for deterministic loopback tests). `proxy` is the
@@ -123,6 +132,16 @@ struct XEndpoints {
     std::string_view url,
     std::optional<std::string> cookie = std::nullopt,
     std::string_view fetch_url_override = {},
+    std::stop_token stop = {},
+    std::string_view proxy = {});
+
+// Threads: the post's JSON embedded in its public page (no login needed). The first video is
+// taken from the post itself (its carousel included), then from the post it quotes; related
+// posts and replies on the same page are never used.
+[[nodiscard]] Result<ThreadsResolved> resolve_threads(
+    IHttpClient& http,
+    std::string_view url,
+    std::optional<std::string> cookie = std::nullopt,
     std::stop_token stop = {},
     std::string_view proxy = {});
 

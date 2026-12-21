@@ -1,7 +1,7 @@
 ﻿; Build with scripts\build-installer.ps1 after compiling the Release payload.
 
 #ifndef AppVersion
-  #define AppVersion "0.13.1"
+  #define AppVersion "0.14.0"
 #endif
 #ifndef SrcDir
   #define SrcDir "..\build-release-win64"

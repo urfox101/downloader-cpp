@@ -640,6 +640,7 @@ void test_github_repo_urls() {
         (void)youtube_video_id(u);
         (void)x_status_id(u);
         (void)facebook_reel_id(u);
+        (void)threads_link_code(u);
         (void)github_repo_ref(u);
         return {};
     }, 2.0);

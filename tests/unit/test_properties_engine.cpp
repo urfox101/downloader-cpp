@@ -232,7 +232,7 @@ void test_pause_during_failing_probe(const std::filesystem::path& tmp) {
     struct Case { const char* url; bool http_error; };
     for (const Case c : {Case{"http://fake.test/file.bin", false}, Case{"http://fake.test/file.bin", true},
                          Case{"https://www.youtube.com/watch?v=dQw4w9WgXcQ", false}, Case{"https://x.com/user/status/1234567890123456789", false},
-                         Case{"https://www.facebook.com/reel/987654321098765", true}}) {
+                         Case{"https://www.facebook.com/reel/987654321098765", true}, Case{"https://www.threads.com/share/FZLzDUZXL", false}}) {
         auto http = std::make_shared<FakeHttp>([c](const HttpRequest&, std::stop_token stop) -> Result<HttpResponse> {
             const auto t0 = Clock::now();
             while (!stop.stop_requested() && Clock::now() - t0 < std::chrono::seconds(10)) std::this_thread::sleep_for(std::chrono::milliseconds(5));
@@ -274,7 +274,7 @@ void test_pause_during_failing_probe(const std::filesystem::path& tmp) {
 void test_resolvers_use_proxy(const std::filesystem::path& tmp) {
     const std::string proxy = "http://proxy.test:3128";
     for (const char* url : {"https://www.youtube.com/watch?v=dQw4w9WgXcQ", "https://x.com/user/status/1234567890123456789",
-                            "https://www.facebook.com/reel/987654321098765", "http://fake.test/file.bin"}) {
+                            "https://www.facebook.com/reel/987654321098765", "https://www.threads.com/share/FZLzDUZXL", "http://fake.test/file.bin"}) {
         auto http = std::make_shared<FakeHttp>([](const HttpRequest&, std::stop_token) -> Result<HttpResponse> {
             return Result<HttpResponse>::ok(make_response(500, {}, ""));
         });
@@ -285,6 +285,140 @@ void test_resolvers_use_proxy(const std::filesystem::path& tmp) {
             PT_CHECK_MSG(q.proxy && *q.proxy == proxy, url << ": request to " << q.url << " bypassed the proxy");
         }
     }
+}
+
+// -------------------------------------------------------------------- Threads ---
+
+std::string threads_versions(const std::string& name) {
+    return R"("video_versions":[{"height":360,"type":103,"url":"https://cdn.test/)" + name + R"(-360.mp4","width":640},)"
+           R"({"height":720,"type":101,"url":"https:\/\/cdn.test\/)" + name + R"(-720.mp4?a=1\u0026b=2","width":1280},)"
+           R"({"height":2000,"type":102,"url":"http://cdn.test/)" + name + R"(-plain.mp4","width":4000}])";
+}
+
+std::string threads_script(const std::string& json) {
+    return R"(<script type="application/json" nonce="n" data-sjs>)" + json + "</script>";
+}
+
+// A post page trimmed from a real one (2026-12): a related post's video comes before the
+// post's own data, and other scripts name the post without its media.
+std::string threads_page(const std::string& post_fields) {
+    return "<html>" + threads_script(R"({"params":{"code":"DhKuwcyAiRk"}})") +
+           threads_script(R"({"relatedPosts":[{"post":{"code":"DhIVr2MjQnC",)" + threads_versions("related") +
+                          R"(,"parent":{"code":"DhKuwcyAiRk"}}}]})") +
+           threads_script(R"({"require":[["x",[{"data":{"media":{"code":"DhKuwcyAiRk",)" + post_fields + "}}}]]]}") + "</html>";
+}
+
+constexpr const char* kThreadsPost = "https://www.threads.com/@goosetria/post/DhKuwcyAiRk";
+
+Result<protocols::sites::ThreadsResolved> resolve_threads_page(
+    std::string body, std::string final_url = std::string(kThreadsPost) + "?xmt=AQG0", const char* url = "https://www.threads.com/share/FZLzDUZXL") {
+    FakeHttp http([&](const HttpRequest&, std::stop_token) -> Result<HttpResponse> {
+        auto resp = make_response(200, {}, body);
+        resp.final_url = final_url;
+        return Result<HttpResponse>::ok(std::move(resp));
+    });
+    auto r = protocols::sites::resolve_threads(http, url);
+    for (const auto& q : http.requests()) {
+        // Threads leaves the post data out of the page without both of these.
+        auto has = [&](std::string_view name, std::string_view value) {
+            return std::any_of(q.headers.begin(), q.headers.end(), [&](const auto& h) { return h.first == name && h.second.find(value) != std::string::npos; });
+        };
+        PT_CHECK(has("Accept", "text/html") && has("Sec-Fetch-Mode", "navigate"));
+    }
+    return r;
+}
+
+// Only the linked post's media counts: its own video, its carousel, then the post it quotes.
+void test_threads_post_video() {
+    const auto own = resolve_threads_page(threads_page(threads_versions("own") + R"(,"carousel_media":null,"caption":{"text":"First line.\nSecond"})"));
+    PT_CHECK_MSG(own.is_ok(), (own ? std::string() : own.error()));
+    if (own) {
+        PT_CHECK_MSG(own.value().url == "https://cdn.test/own-720.mp4?a=1&b=2", own.value().url);
+        PT_CHECK(own.value().height == 720 && own.value().video_count == 1);
+        PT_CHECK_MSG(own.value().title == "First line", own.value().title.value_or("<none>"));
+    }
+
+    const std::string carousel = R"("video_versions":null,"caption":null,"carousel_media":[{"code":"A","video_versions":null},{"code":"B",)" +
+                                 threads_versions("second") + R"(},{"code":"C",)" + threads_versions("third") + "}]";
+    const auto album = resolve_threads_page(threads_page(carousel));
+    PT_CHECK(album.is_ok() && album.value().url == "https://cdn.test/second-720.mp4?a=1&b=2" && album.value().video_count == 2);
+    PT_CHECK(album.is_ok() && album.value().title == "threads_DhKuwcyAiRk");
+
+    const std::string share = R"("text_post_app_info":{"share_info":{"quoted_attachment_post":null,"quoted_post":{"code":"Q",)" + threads_versions("quoted") + "}}}";
+    const auto quoted = resolve_threads_page(threads_page(R"("video_versions":null,)" + share));
+    PT_CHECK(quoted.is_ok() && quoted.value().url == "https://cdn.test/quoted-720.mp4?a=1&b=2");
+    const auto both = resolve_threads_page(threads_page(threads_versions("own") + "," + share));
+    PT_CHECK(both.is_ok() && both.value().url == "https://cdn.test/own-720.mp4?a=1&b=2" && both.value().video_count == 1);
+
+    // A long caption is cut between characters, not inside one.
+    std::string cjk;
+    for (int i = 0; i < 40; ++i) cjk += "\xE4\xB8\xAD";
+    const auto cut = resolve_threads_page(threads_page(threads_versions("own") + R"(,"caption":{"text":")" + cjk + R"("})"));
+    PT_CHECK(cut.is_ok() && cut.value().title == cjk.substr(0, 78));
+}
+
+// REGRESSION (sites.cpp resolve_threads): a threads.net link was requested as it is; its
+// redirect to www.threads.com is cross-origin, which drops the headers the page depends on.
+void test_threads_asks_canonical_url() {
+    struct Case { const char* url; const char* want; };
+    for (const Case c : {Case{"https://www.threads.net/t/DhKuwcyAiRk", "https://www.threads.com/t/DhKuwcyAiRk"},
+                         Case{"http://threads.com/share/FZLzDUZXL/?x=1#y", "https://www.threads.com/share/FZLzDUZXL"},
+                         Case{"https://www.threads.com/@goosetria/post/DhKuwcyAiRk/media?xmt=AQG0", kThreadsPost}}) {
+        FakeHttp http([](const HttpRequest&, std::stop_token) { return Result<HttpResponse>::ok(make_response(500, {}, "")); });
+        const auto r = protocols::sites::resolve_threads(http, c.url);
+        PT_CHECK(!r && r.error() == "threads: HTTP 500");
+        const auto reqs = http.requests();
+        PT_CHECK_MSG(reqs.size() == 1 && reqs.front().url == c.want, c.url << " -> " << (reqs.empty() ? "" : reqs.front().url));
+    }
+}
+
+void test_threads_failures() {
+    struct Case { std::string body; std::string final_url; const char* want; };
+    const std::string good = threads_page(threads_versions("own"));
+    for (const auto& c : {
+             Case{threads_page(R"("video_versions":null,"carousel_media":null)"), kThreadsPost, "threads: post has no video"},
+             Case{threads_page(R"("video_versions":"x","carousel_media":{"a":1},"text_post_app_info":[])"), kThreadsPost, "threads: post has no video"},
+             Case{good, "https://www.threads.com/?error=invalid_post", "threads: post not found"},
+             Case{good, "https://www.threads.com/share/FZLzDUZXL", "threads: post not found"},
+             Case{good, "https://evil.example/@goosetria/post/DhKuwcyAiRk", "threads: post not found"},
+             Case{"<html></html>", kThreadsPost, "threads: the page has no post data"},
+             Case{threads_script(R"({"code":"DhKuwcyAiRk","video_versions":[)"), kThreadsPost, "threads: the page has no post data"},
+             Case{R"(<script type="application/json">{"code":"DhKuwcyAiRk","video_versions":[]})", kThreadsPost, "threads: the page has no post data"},
+         }) {
+        const auto r = resolve_threads_page(c.body, c.final_url);
+        PT_CHECK_MSG(!r && r.error().starts_with(c.want), c.want << " -> " << (r ? r.value().url : r.error()));
+    }
+}
+
+// The whole download: the page, then the MP4, named after the caption. The page's cookie is
+// not sent to the CDN.
+void test_threads_download(const std::filesystem::path& tmp) {
+    const std::string data = payload(3000);
+    auto http = std::make_shared<FakeHttp>([&](const HttpRequest& req, std::stop_token) -> Result<HttpResponse> {
+        const bool page = req.url == "https://www.threads.com/share/FZLzDUZXL";
+        PT_CHECK_MSG(req.cookie.has_value() == page, "cookie on " << req.url);
+        if (!page && !req.url.starts_with("https://cdn.test/own-720.mp4")) return Result<HttpResponse>::ok(make_response(404, {}, ""));
+        auto resp = make_response(200, {}, page ? threads_page(threads_versions("own") + R"(,"caption":{"text":"My clip"})") : data);
+        resp.final_url = page ? kThreadsPost : req.url;
+        return Result<HttpResponse>::ok(std::move(resp));
+    });
+    Task task;
+    task.id = 1;
+    task.url = "https://www.threads.com/share/FZLzDUZXL";
+    task.cookie = "sessionid=secret";
+    task.dir = tmp / "threads";
+    task.connections = 1;
+    std::filesystem::create_directories(task.dir);
+    std::mutex mu;
+    EngineCtx ctx;
+    ctx.http = http;
+    ctx.retries = 0;
+    ctx.auto_verify = false;
+    const auto out = download_task(task, mu, ctx);
+    PT_CHECK_MSG(out == Outcome::Completed, task.error.value_or(""));
+    PT_CHECK(task.final_path().filename() == "My clip.mp4" && task.category == Category::Video);
+    PT_CHECK(read_file(task.final_path()) == data);
+    PT_CHECK(std::find(task.log.begin(), task.log.end(), "Threads: 720p MP4") != task.log.end());
 }
 
 // ------------------------------------------------------------------------ X ---
@@ -1000,6 +1134,10 @@ int main(int argc, char** argv) {
     s.isolated("engine.content_range_checked", 60000, [&] { test_lying_content_range(tmp.path()); });
     s.isolated("engine.pause_during_failing_request_stays_paused", 60000, [&] { test_pause_during_failing_probe(tmp.path()); });
     s.test("engine.site_resolvers_use_proxy", [&] { test_resolvers_use_proxy(tmp.path()); });
+    s.test("threads.post_video", test_threads_post_video);
+    s.test("threads.asks_canonical_url", test_threads_asks_canonical_url);
+    s.test("threads.failures", test_threads_failures);
+    s.test("engine.threads_download", [&] { test_threads_download(tmp.path()); });
     s.test("x.unified_card_variants", test_x_unified_card_variants);
     s.test("x.quoted_tweet_card", test_x_quoted_tweet_card);
     s.test("x.card_untrusted_host_rejected", test_x_card_untrusted_host_rejected);

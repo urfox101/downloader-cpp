@@ -414,6 +414,9 @@ int main(int argc, char* argv[]) {
             // The engine resolves X links itself: it tries the video's variants best first
             // and moves on to the next one when a variant cannot be fetched.
             site_resolved = true;
+        } else if (dlcore::protocols::sites::threads_link_code(url)) {
+            // The engine resolves Threads links itself.
+            site_resolved = true;
         } else if (dlcore::protocols::sites::facebook_reel_id(url)) {
             auto fb = dlcore::protocols::sites::resolve_facebook_reel(*http, url, std::nullopt, {}, g_stop.get_token(), proxy);
             if (!fb) {

@@ -33,6 +33,7 @@ std::vector<Capability> capabilities() {
         {"YouTube video & audio (InnerTube C++20)", true, "ANDROID_VR / ANDROID / IOS single-video resolver"},
         {"X (Twitter) post video (C++20)", true, "Syndication API MP4/HLS resolver"},
         {"Facebook Reel / video (C++20)", true, "Relay JSON HD/SD MP4 resolver (reel, share/r, fb.watch)"},
+        {"Threads post video (C++20)", true, "Embedded post JSON MP4 resolver (post and share links)"},
         {"Integrity verification (pure C++20)", true, "MD5, SHA-1, SHA-256, SHA-512, BLAKE2b-512"},
     };
 }

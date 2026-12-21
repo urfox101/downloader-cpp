@@ -664,7 +664,7 @@ bool builtin_protocol_handles(std::string_view url, DownloadKind kind) {
     const std::string ext = lower_extension(url);
     if (ext == "torrent" || ext == "metalink" || ext == "meta4" || ext == "m3u8") return true;
     return protocols::sites::youtube_video_id(url).has_value() || protocols::sites::x_status_id(url).has_value() ||
-           protocols::sites::facebook_reel_id(url).has_value();
+           protocols::sites::facebook_reel_id(url).has_value() || protocols::sites::threads_link_code(url).has_value();
 }
 
 Result<void> check_output_url(std::string_view url) {
