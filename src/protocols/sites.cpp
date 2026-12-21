@@ -851,7 +851,7 @@ std::string with_trailing_slash(std::string_view base) {
 // Sends `req` and parses the answer as a JSON object; the error is a short reason.
 Result<json::Value> x_fetch_json(
     IHttpClient& http, HttpRequest req, std::stop_token stop, std::string_view proxy) {
-    req.user_agent = "Mozilla/5.0 (compatible; Downloader-Cpp/0.13.1)";
+    req.user_agent = "Mozilla/5.0 (compatible; Downloader-Cpp/0.14.0)";
     if (!proxy.empty()) req.proxy = proxy;
     auto resp = http.send(req, stop);
     if (!resp) return Result<json::Value>::err(resp.error());
